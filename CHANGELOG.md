@@ -5,6 +5,7 @@
 ### Fixed
 
 - `queue-check`'s "unbacked done claim" no longer reads "Done-check", "Done line" or "Done command" as a done word; like "Done check" they name the plan section.
+- Rollover handoffs now carry a fixed line above Main's note: where the note contradicts the system prompt or the live banner, the system prompt wins.
 
 ## 0.3.25
 
