@@ -1253,8 +1253,8 @@ export function openWaits(p: Plan, plans: Plan[], rank: Map<string, number>): nu
 // result, or queue-check fails the plan; entries without a date or dated before it are grandfathered.
 export const DONE_CLAIM_SINCE = "2026-11-01";
 
-// "Done check" is a plan section name, not a claim.
-const DONE_WORD_SRC = String.raw`(?:done(?!\s+check)|completed?|nothing left|finished)`;
+// "Done check" (also "Done-check", "Done line", "Done command") names the plan section, not a claim.
+const DONE_WORD_SRC = String.raw`(?:done(?![\s-]+(?:check|line|command)\b)|completed?|nothing left|finished)`;
 const NOT_DONE = /\b(?:not|never)\s+(?:done|completed?|finished)\b/i;
 // A reviewer's PLAN/CODE REVIEW entry critiques a plan; it claims no phase done.
 const REVIEW_ENTRY = /\b(?:PLAN|CODE) REVIEW:/;
