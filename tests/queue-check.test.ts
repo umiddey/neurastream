@@ -138,6 +138,7 @@ test("only an entry that says a phase is done is judged: reviews, section names 
 	expect(doneProblems(`- ${DONE_CLAIM_SINCE} 10:02 RevX: PLAN REVIEW: FAIL — P1 lacks a Done check\n  Findings: none`)).toEqual([]);
 	// "Done check" alone is a section name, even beside a phase id.
 	expect(doneProblems(`- ${DONE_CLAIM_SINCE} Planner: P1 verify fixed; Done check unchanged\n  Findings: none`)).toEqual([]);
+	expect(doneProblems(`- ${DONE_CLAIM_SINCE} Planner: P1 verifies use the Done-check command; P2 Done line unchanged\n  Findings: none`)).toEqual([]);
 	// a done word in another sentence than the phase id is not a claim about it.
 	expect(doneProblems(`- ${DONE_CLAIM_SINCE} Main: owner repin done. Next P1 starts\n  Findings: none`)).toEqual([]);
 	// a real claim stays judged, also with a second phase named first.

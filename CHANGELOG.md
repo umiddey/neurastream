@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `queue-check`'s "unbacked done claim" no longer reads "Done-check", "Done line" or "Done command" as a done word; like "Done check" they name the plan section.
+
 ## 0.3.25
 
 ### Fixed
