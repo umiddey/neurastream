@@ -99,6 +99,10 @@ export function withUnanswered(resume: string, messages: readonly OwnerMessage[]
 	return un.length === 0 ? resume : `${unansweredPrompt(un)}\n\n${resume}`;
 }
 
+/** Fixed line above every handoff note: the note is old memory, the system prompt and live banner are current. */
+export const HANDOFF_PRECEDENCE =
+	"Where this note contradicts the system prompt or the live per-prompt banner (tier, push rules, limits), the system prompt wins.";
+
 /**
  * The first user message of the new session: header, Main's note, generated state, owner message.
  * Every `(from: \`cmd\`)` in the note is listed under "## Numbers to re-run" right after it — re-run
@@ -112,6 +116,7 @@ export function buildHandoff(p: HandoffInput): string {
 		`${HANDOFF_PREFIX} ${p.previousSessionFile}. Its full history stays there; this session continues from the handoff below.`,
 		"",
 		"## Main's handoff note (verbatim)",
+		HANDOFF_PRECEDENCE,
 		note,
 		...(numbers.length > 0
 			? ["", "## Numbers to re-run", "re-run these before repeating any number", ...numbers.map((c) => `- \`${c}\``)]

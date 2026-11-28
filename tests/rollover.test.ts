@@ -3,7 +3,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { loadConfig } from "../src/core/config.ts";
-import { buildHandoff, holdsBlock, MAX_NOTE_AGE_MS, noteRequest, notePath, ownerText, rolloverState, spawnRefusal, unansweredOwnerMessages, withUnanswered } from "../src/core/rollover.ts";
+import { buildHandoff, HANDOFF_PRECEDENCE, holdsBlock, MAX_NOTE_AGE_MS, noteRequest, notePath, ownerText, rolloverState, spawnRefusal, unansweredOwnerMessages, withUnanswered } from "../src/core/rollover.ts";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -113,6 +113,7 @@ describe("buildHandoff", () => {
 				"Previous session file: /s/old.jsonl. Its full history stays there; this session continues from the handoff below.",
 				"",
 				"## Main's handoff note (verbatim)",
+				HANDOFF_PRECEDENCE,
 				"## In progress",
 				"writing the test",
 				"",
@@ -144,6 +145,7 @@ describe("buildHandoff", () => {
 				"Previous session file: /p. Its full history stays there; this session continues from the handoff below.",
 				"",
 				"## Main's handoff note (verbatim)",
+				HANDOFF_PRECEDENCE,
 				"## Done",
 				"Suite green, 162 obligations (from: `gateforge obligations | head -3`).",
 				"Follow-up queued (from: `neurastream metrics ci`).",
