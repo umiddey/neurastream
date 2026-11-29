@@ -72,6 +72,7 @@ describe("guards.rate_limit config", () => {
 			"hit your limit",
 			"quota_exhausted",
 			"quota exceeded",
+			"quota reached",
 		]);
 		expect(loaded.guards.rate_limit.probe_interval_s).toBe(300);
 		expect(loaded.guards.rate_limit.max_probes).toBe(288);

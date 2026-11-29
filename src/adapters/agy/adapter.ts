@@ -50,6 +50,7 @@ import {
 	subagentLaunchSpecFrom,
 	subSpawnBlockReason,
 	writeJsonConfigObject,
+	applyHookChatCommand,
 } from "../shared.ts";
 
 /** Hook command wired into Antigravity's SessionStart lifecycle. */
@@ -403,7 +404,9 @@ export function handleAgyHook(
 		const payload = parseHookPayload(stdinText);
 		if (isDuplicateAgyPrompt(payload, cfg)) return { code: 0, stdout: "{}" };
 		const prompt = extractHookPrompt(payload);
-		const text = checkInject({ inject: prompt, agent: "main" }, cfg).inject;
+		const cmdNote = applyHookChatCommand(prompt, cfg);
+		const injected = checkInject({ inject: prompt, agent: "main" }, cfg).inject;
+		const text = [cmdNote, injected].filter(Boolean).join("\n");
 		return {
 			code: 0,
 			stdout: text ? JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: text } }] }) : "{}",

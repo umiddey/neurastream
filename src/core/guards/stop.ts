@@ -109,11 +109,13 @@ export function checkInject(e: InjectEvent, cfg: Config): Decision {
 	};
 }
 
-// Plans still responsible for: open plans (parked "WAITING on owner" excluded) plus queue problems.
+// Plans still responsible for: open plans (parked "WAITING on owner", awaiting merge, or waiting on
+// another open plan excluded) plus queue problems.
 export function openQueue(paths: q.QueuePaths, reviewAgents: string[] = []): string[] {
-	const open = q
-		.activePlans(paths)
-		.filter(p => !p.waiting && !q.awaitingMerge(p, paths))
+	const plans = q.activePlans(paths);
+	const rank = new Map(plans.map((p, i) => [p.file, i + 1]));
+	const open = plans
+		.filter(p => !p.waiting && !q.awaitingMerge(p, paths) && q.openWaits(p, plans, rank).length === 0)
 		.map(p => p.file);
 	for (const prob of q.queueProblems(paths, reviewAgents)) open.push(`${prob.where}: ${prob.problem}`);
 	const unique: string[] = [];

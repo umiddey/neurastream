@@ -460,6 +460,7 @@ export function handleCodexHook(
 		env,
 		defaultId: "codex",
 		toolMap: CODEX_TOOL_MAP,
+		nativeSpawnTools: ["spawn_agent"],
 		extraPaths: extractPatchPaths,
 		fallbackSessionId: (payload) => str(payload.session_id) ?? str(payload.thread_id),
 		formatPreToolDeny: (reason) => JSON.stringify({ decision: "deny", reason }),

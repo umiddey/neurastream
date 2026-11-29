@@ -145,7 +145,7 @@ guards:
   idle_stops: 3   # idle stops before the guard intervenes
   plan_offer: 'want me to (write|make) a plan|should i plan|shall i plan|if you want, i(''ll)? plan|plan it or|\bi will\b|\bi(''|’)ll\b'   # refused: don't promise or offer it — do it now, or write the plan and index it
   rate_limit:
-    patterns: ["429", "rate_limit", "rate limit", "overloaded", "529", "usage limit", "limit reached", "hit your limit", "quota_exhausted", "quota exceeded"]   # error-text substrings (case-insensitive) that mark a provider rate limit
+    patterns: ["429", "rate_limit", "rate limit", "overloaded", "529", "usage limit", "limit reached", "hit your limit", "quota_exhausted", "quota exceeded", "quota reached"]   # error-text substrings (case-insensitive) that mark a provider rate limit
     slack_s: 15            # added on top of every wait
     probe_interval_s: 300  # probe the provider this often (s) while it names no reset
     max_probes: 288        # probes before the episode gives up (288 x 300 s = 24 h)

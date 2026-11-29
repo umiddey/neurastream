@@ -196,7 +196,7 @@ test("after A's claim expires B can spawn on and edit the plan", () => {
 	expect(claims().list()[0]!.since).toBe(later);
 });
 
-test("a sub of A is refused once its Main no longer holds the claim", () => {
+test("Main A task launch is refused once B holds the claim; B Main launches; sub task launches are always refused", () => {
 	const cfg = buildCfg();
 	fresh();
 	as("a");
@@ -207,16 +207,23 @@ test("a sub of A is refused once its Main no longer holds the claim", () => {
 	as("b");
 	refresh();
 	expect(checkSpawn(spawnEv(), cfg)).toMatchObject({ allow: true }); // B takes it over
-	// A's sub launch is refused: its Main no longer holds the claim.
+	// A's Main task launch is refused: it no longer holds the claim.
 	as("a");
 	refresh();
-	const sub = checkTool(taskEv(), cfg);
-	expect(sub.allow).toBe(false);
-	expect(sub.reason).toContain(`plan ${PLAN} is held by Main b since ${strftime(later, "%H:%M")}`);
-	// B's own sub still launches.
+	const mainA = checkTool({ ...taskEv(), agent: "main", agentId: "a" }, cfg);
+	expect(mainA.allow).toBe(false);
+	expect(mainA.reason).toContain(`plan ${PLAN} is held by Main b since ${strftime(later, "%H:%M")}`);
+	// Subagents cannot spawn regardless of who holds the claim.
+	const subA = checkTool(taskEv(), cfg);
+	expect(subA.allow).toBe(false);
+	expect(subA.reason).toContain("only Main may spawn subagents");
+	// B's Main task launch still passes; B's sub task launch is refused.
 	as("b");
 	refresh();
-	expect(checkTool(taskEv(), cfg).allow).toBe(true);
+	expect(checkTool({ ...taskEv(), agent: "main", agentId: "b" }, cfg).allow).toBe(true);
+	const subB = checkTool(taskEv(), cfg);
+	expect(subB.allow).toBe(false);
+	expect(subB.reason).toContain("only Main may spawn subagents");
 });
 
 test("env unset means id main, and the claim is recorded for main", () => {

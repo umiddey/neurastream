@@ -101,6 +101,31 @@ function runsCloser(input: Record<string, unknown>): boolean {
 	});
 }
 
+/**
+ * Detects whether a tool input invokes `neurastream spawn` (launch or `stop`) in any shell
+ * segment, while allowing read-only `neurastream spawn list` and `neurastream spawn read`.
+ *
+ * Args:
+ *     input (Record<string, unknown>): Tool input object to inspect
+ *
+ * Returns:
+ *     boolean: True when any command segment invokes a mutating `neurastream spawn` command
+ */
+function runsSpawner(input: Record<string, unknown>): boolean {
+	const text = Object.values(input).filter((v): v is string => typeof v === "string").join("\n");
+	return text.split(/&&|\|\||;|\||\n|\$\(|`/).some(seg => {
+		const words = seg.trim().split(/\s+/).filter(Boolean).map(w => w.replace(/^["'(]+|["')]+$/g, ""));
+		let i = 0;
+		while (i < words.length && (LAUNCHERS[words[i] ?? ""] === true || /^\w+=/.test(words[i] ?? "") || /(^|\/)main\.ts$/.test(words[i] ?? ""))) {
+			if (bin(words[i]) === "neurastream") break;
+			i++;
+		}
+		const seq = words.slice(i).map(bin);
+		if (seq[0] === "neurastream") seq.shift();
+		return seq[0] === "spawn" && seq[1] !== "list" && seq[1] !== "read";
+	});
+}
+
 const bin = (w: string | undefined) => (w ?? "").replace(/^["']+|["']+$/g, "").split("/").pop() ?? "";
 
 // P5g (plan 20261027_0915): the shell text a call would really run — bash's command line, eval's
@@ -218,8 +243,21 @@ function pathArgs(input: Record<string, unknown>): Record<string, unknown> {
 	return out;
 }
 
-// Subagent half of a tool call (the original plan-guard checkCall without the main return).
-// `cap` is the sub's hard call cap: its recorded per-spawn budget, else the global sub_max_calls.
+/**
+ * Evaluates subagent-specific tool rules (commit diff-check, closer/spawner CLI blocks, redaction
+ * placeholder protection, delegated planner scope, call budget, and phase-0 blockers).
+ *
+ * Args:
+ *     e (ToolEvent): Incoming pre-tool event for a subagent
+ *     input (Record<string, unknown>): Normalized tool input arguments
+ *     paths (string[]): Resolved paths referenced by the call
+ *     writes (string[]): Resolved paths mutated by the call
+ *     cfg (Config): Loaded configuration
+ *     cap (number): Effective hard call cap for this subagent
+ *
+ * Returns:
+ *     string | null: Refusal reason when blocked, or null when allowed
+ */
 function subRules(e: ToolEvent, input: Record<string, unknown>, paths: string[], writes: string[], cfg: Config, cap: number): string | null {
 	// P6 (plan 20261024_1915): a sub's `git commit` is scanned first — its staged diff must not add
 	// the removal comments diff-check flags. Detected through GIT_ADD_OR_COMMIT (the predicate
@@ -243,6 +281,9 @@ function subRules(e: ToolEvent, input: Record<string, unknown>, paths: string[],
 	// Closing and cancelling are Main's decisions: a shell that runs the tool is refused; one that only names its path is not.
 	if (cfg.guards.shell_tools.includes(e.tool) && runsCloser(input))
 		return 'queue-close and queue-cancel are Main\'s; report in your plan\'s "## Progress" instead.';
+	// Spawning or stopping subagents is Main's responsibility only: subs cannot run `neurastream spawn` (except read-only list/read).
+	if (cfg.guards.shell_tools.includes(e.tool) && runsSpawner(input))
+		return 'only Main may spawn or stop subagents; report what is needed in your plan\'s "## Progress" instead.';
 	// The read tool prints a placeholder for a value it hid, never the value (I-20261027-158,
 	// I-20261027-160: one copy silently broke the shipped config template). Writing that text back
 	// is refused; the file that produces one and the tests that exercise it are the exceptions.
@@ -425,6 +466,17 @@ export function checkTool(e: ToolEvent, cfg: Config, runs?: RunSource): Decision
 	return tuned(checkToolRules(e, cfg, runs), cfg);
 }
 
+/**
+ * Evaluates pre-tool guard rules for both Main and subagent callers.
+ *
+ * Args:
+ *     e (ToolEvent): Incoming pre-tool event
+ *     cfg (Config): Loaded configuration
+ *     runs (RunSource | undefined): Optional run source for team-cap accounting
+ *
+ * Returns:
+ *     Decision: Guard allow/deny decision with optional context injection
+ */
 function checkToolRules(e: ToolEvent, cfg: Config, runs?: RunSource): Decision {
 	const lock = e.agent === "sub" ? reviewLockProblem(e, cfg) : null;
 	if (lock) {
@@ -522,13 +574,17 @@ function checkToolRules(e: ToolEvent, cfg: Config, runs?: RunSource): Decision {
 		log(cfg.paths.plan_guard_log, `BLOCK sub:${e.agentId} tool=${e.tool} ${why} rule=sub.rule`);
 		return deny(`plan-guard: ${why}`, "sub.rule");
 	}
-	// A sub's own launch passes the same spawn gates as Main's (plan 20261028_1600 P4i).
-	let launch: string | null = null;
-	if (e.tool === "task") launch = taskLaunch(input, cfg, e.runningJobs, "sub", runs);
-	else if (cfg.guards.shell_tools.includes(e.tool)) launch = bypassLaunch(String(input?.command ?? input?.code ?? ""), cfg, "sub", runs);
-	if (launch) {
-		log(cfg.paths.plan_guard_log, `BLOCK ${e.agent}:${e.agentId} tool=${e.tool} ${launch} rule=sub.launch`);
-		return deny(`plan-guard: ${launch}`, "sub.launch");
+	// Subagents may never spawn nested subagents via `task` or `bypass_spawn` shell commands.
+	if (e.tool === "task") {
+		log(cfg.paths.plan_guard_log, `BLOCK ${e.agent}:${e.agentId} tool=${e.tool} sub-spawn refused rule=sub.launch`);
+		return deny('plan-guard: only Main may spawn subagents; report what is needed in your plan\'s "## Progress" instead.', "sub.launch");
+	}
+	if (cfg.guards.shell_tools.includes(e.tool)) {
+		const cmd = String(input?.command ?? input?.code ?? "");
+		if (cfg.guards.bypass_spawn.some(entry => bypassRegExp(entry).test(cmd))) {
+			log(cfg.paths.plan_guard_log, `BLOCK ${e.agent}:${e.agentId} tool=${e.tool} bypass-spawn refused rule=sub.launch`);
+			return deny('plan-guard: only Main may spawn subagents; report what is needed in your plan\'s "## Progress" instead.', "sub.launch");
+		}
 	}
 	const n = e.calls + 1;
 	// The warn band has the global width (sub_max_calls - sub_warn_calls) ending at the cap;

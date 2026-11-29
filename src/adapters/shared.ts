@@ -4,9 +4,10 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { OwnerTurn, Run, RunSource, TraceRun, TraceSource, TraceUsage } from "../core/adapter.ts";
-import { currentTier } from "../core/autonomy.ts";
+import { chatGo, chatPlanner, chatTier, currentTier } from "../core/autonomy.ts";
+import { strftime } from "../core/clock.ts";
 import type { Config } from "../core/config.ts";
 import {
 	checkInject,
@@ -19,6 +20,10 @@ import {
 	openQueue,
 	readWindow,
 } from "../core/guards.ts";
+import { chatApprove } from "../core/plan-approval.ts";
+import { recordOut, resetEpochFromText } from "../core/provider-state.ts";
+import * as q from "../core/queue/lib.ts";
+import { rateLimited } from "../core/rate-limit.ts";
 import type { SpawnProfile } from "../core/runner.ts";
 import {
 	buildSessionStartContext,
@@ -573,6 +578,17 @@ export function runAdapterDoctorCli(
 /** Wake prompt delivered when Main's per-turn call or edit-window cap resets with plans open. */
 export const LIMIT_WAKE_TEXT = "main-guard: the call/edit limit has reset — continue the queue where you stopped.";
 
+/** Wake prompt delivered when Main's provider quota or rate limit resets with plans open. */
+export const PROVIDER_LIMIT_WAKE_TEXT =
+	"main-guard: the provider cooldown has reset — continue the queue where you stopped.";
+
+/** Rate-limit snippet extracted from Main's `herdr` pane scrollback tail. */
+export interface PaneRateLimitMatch {
+	snippet: string;
+	sig: string;
+	retryAfterMs: number | null;
+}
+
 /** Injectable dependencies and options for `startPaneLimitWake`. */
 export interface PaneLimitWakeOptions {
 	cfg: Config | (() => Config);
@@ -580,6 +596,8 @@ export interface PaneLimitWakeOptions {
 	pollMs?: number;
 	nowMs?: () => number;
 	exec?: (args: string[], env: NodeJS.ProcessEnv) => { code: number; stdout: string };
+	harness?: string;
+	provider?: string;
 }
 
 /** Handle returned by `startPaneLimitWake` to stop polling or drive a synchronous tick in tests. */
@@ -587,6 +605,9 @@ export interface PaneLimitWake {
 	stop(): void;
 	tick(): void;
 }
+
+const ANSI_CSI_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, "g");
+const BARE_PROMPT_RE = /^[>$%❯#]+$/;
 
 function defaultHerdrSyncExec(args: string[], env: NodeJS.ProcessEnv): { code: number; stdout: string } {
 	try {
@@ -624,6 +645,120 @@ function parseHerdrPaneId(stdout: string): string | undefined {
 	}
 }
 
+/**
+ * Extracts terminal output text from `herdr pane read` stdout (JSON envelope or plain text).
+ *
+ * Args:
+ *     stdout (string): Raw stdout returned by `herdr pane read`
+ *
+ * Returns:
+ *     string: Extracted terminal tail text
+ */
+function parseHerdrPaneReadText(stdout: string): string {
+	const trimmed = stdout.trim();
+	if (!trimmed.startsWith("{")) return stdout;
+	try {
+		const parsed = asObj(JSON.parse(trimmed));
+		const result = asObj(parsed?.result);
+		const readObj = asObj(result?.read);
+		if (typeof readObj?.text === "string") return readObj.text;
+		if (typeof result?.text === "string") return result.text;
+		if (typeof parsed?.text === "string") return parsed.text;
+	} catch {
+		return stdout;
+	}
+	return stdout;
+}
+
+/**
+ * Extracts the current `agent_status` for `paneId` from `herdr agent list` JSON stdout,
+ * returning `"unknown"` when absent or unparseable.
+ *
+ * Args:
+ *     stdout (string): Raw stdout returned by `herdr agent list`
+ *     paneId (string): Target pane identifier
+ *
+ * Returns:
+ *     string: Agent lifecycle status (`"working"`, `"idle"`, etc.) or `"unknown"`
+ */
+function parseHerdrPaneStatus(stdout: string, paneId: string): string {
+	const trimmed = stdout.trim();
+	if (!trimmed.startsWith("{")) return "unknown";
+	try {
+		const parsed = asObj(JSON.parse(trimmed));
+		const result = asObj(parsed?.result);
+		const agents = result?.agents;
+		if (!Array.isArray(agents)) return "unknown";
+		for (const item of agents) {
+			const row = asObj(item);
+			if (!row || str(row.pane_id) !== paneId) continue;
+			return str(row.agent_status) ?? str(row.status) ?? "unknown";
+		}
+		return "unknown";
+	} catch {
+		return "unknown";
+	}
+}
+
+/**
+ * Resolves a single unambiguous provider slug for `startPaneLimitWake` from `opts.provider` or
+ * `cfg.spawn.profiles` entries matching `opts.harness`.
+ *
+ * Args:
+ *     cfg (Config): Loaded neurastream configuration
+ *     opts (PaneLimitWakeOptions): Pane wake options carrying optional `provider` and `harness`
+ *
+ * Returns:
+ *     string | undefined: Unambiguous provider slug, or undefined when none/ambiguous
+ */
+function resolveProviderForWake(cfg: Config, opts: PaneLimitWakeOptions): string | undefined {
+	const explicit = str(opts.provider)?.trim();
+	if (explicit) return explicit;
+	const harness = str(opts.harness)?.trim();
+	if (!harness) return undefined;
+	const providers = new Set<string>();
+	for (const profile of Object.values(cfg.spawn.profiles)) {
+		if (profile.harness?.trim() !== harness) continue;
+		const p = profile.provider?.trim();
+		if (p) providers.add(p);
+	}
+	return providers.size === 1 ? [...providers][0] : undefined;
+}
+
+/**
+ * Scans Main's recent pane tail from bottom to top for the newest line matching
+ * `cfg.guards.rate_limit`, collecting that line and up to two following context lines.
+ *
+ * Args:
+ *     tail (string): Terminal output tail from `herdr pane read`
+ *     cfg (Config): Loaded neurastream configuration
+ *
+ * Returns:
+ *     PaneRateLimitMatch | null: Matched snippet, dedup signature, and optional `retryAfterMs`, or null
+ */
+export function extractPaneRateLimit(tail: string, cfg: Config): PaneRateLimitMatch | null {
+	const lines = tail.split(/\r?\n/).map((line) => line.replace(ANSI_CSI_RE, "").trim());
+	for (let i = lines.length - 1; i >= 0; i--) {
+		const line = lines[i];
+		if (!line || line.includes("main-guard:")) continue;
+		if (!rateLimited("error", line, cfg.guards.rate_limit)) continue;
+		const collected = [line];
+		for (let offset = 1; offset <= 2 && i + offset < lines.length; offset++) {
+			const next = lines[i + offset];
+			if (!next || BARE_PROMPT_RE.test(next) || next.includes("main-guard:")) continue;
+			collected.push(next);
+		}
+		const snippet = collected.join("\n");
+		const hit = rateLimited("error", snippet, cfg.guards.rate_limit);
+		return {
+			snippet,
+			sig: snippet,
+			retryAfterMs: hit?.retryAfterMs ?? null,
+		};
+	}
+	return null;
+}
+
 function hasOpenQueuePlans(cfg: Config): boolean {
 	try {
 		return openQueue(cfg.paths, cfg.review.agents).length > 0;
@@ -640,12 +775,12 @@ function stillLimitCapped(cfg: Config): boolean {
 
 /**
  * Starts a lightweight unref'd limit-wake poller for `HERDR_ENV=1` Main sessions so that when
- * Main hits its per-turn call cap or edit-window cap with open plans, one continuation prompt
- * (`LIMIT_WAKE_TEXT`) is delivered into Main's `herdr` pane upon window reset (and cancelled
- * automatically if `mainCalls`/edit-window resets early).
+ * Main hits its per-turn call/edit-window cap or a provider quota/rate limit with open plans,
+ * one continuation prompt is delivered into Main's `herdr` pane upon reset (and cancelled
+ * automatically on early reset or manual resume).
  *
  * Args:
- *     opts (PaneLimitWakeOptions): Config provider, environment, poll interval, clock, and exec seam
+ *     opts (PaneLimitWakeOptions): Config provider, environment, poll interval, clock, exec seam, and harness/provider metadata
  *
  * Returns:
  *     PaneLimitWake: Handle with `stop()` and `tick()`
@@ -660,6 +795,7 @@ export function startPaneLimitWake(opts: PaneLimitWakeOptions): PaneLimitWake {
 	const nowMs = opts.nowMs ?? Date.now;
 	const exec = opts.exec ?? defaultHerdrSyncExec;
 	const pollMs = opts.pollMs ?? 15_000;
+	const providerWakeEnabled = Boolean(str(opts.harness) || str(opts.provider));
 
 	let cachedPaneId = str(env.HERDR_PANE_ID);
 	const resolvePaneId = (): string | undefined => {
@@ -669,7 +805,27 @@ export function startPaneLimitWake(opts: PaneLimitWakeOptions): PaneLimitWake {
 		return cachedPaneId;
 	};
 
+	const deliverWakeText = (paneId: string, text: string): void => {
+		const promptRes = exec(["agent", "prompt", paneId, text], env);
+		if (promptRes.code !== 0) {
+			exec(["pane", "send-text", paneId, text], env);
+			exec(["pane", "send-keys", paneId, "Enter"], env);
+		}
+	};
+
+	const queryPaneStatus = (paneId: string): string => {
+		const res = exec(["agent", "list"], env);
+		return res.code === 0 ? parseHerdrPaneStatus(res.stdout, paneId) : "unknown";
+	};
+
+	const readPaneTail = (paneId: string): string | null => {
+		const res = exec(["pane", "read", paneId, "--source", "recent", "--lines", "15"], env);
+		return res.code === 0 ? parseHerdrPaneReadText(res.stdout) : null;
+	};
+
 	let wakeAt: number | null = null;
+	let providerWakeAt: number | null = null;
+	let handledRateLimitSig: string | null = null;
 	let stopped = false;
 
 	const tick = (): void => {
@@ -686,19 +842,66 @@ export function startPaneLimitWake(opts: PaneLimitWakeOptions): PaneLimitWake {
 			}
 			return;
 		}
-		if (wakeAt === null) return;
-		if (!stillLimitCapped(cfg) || now < wakeAt) {
+		if (wakeAt !== null) {
+			if (!stillLimitCapped(cfg) || now < wakeAt) {
+				wakeAt = null;
+				return;
+			}
 			wakeAt = null;
+			if (!hasOpenQueuePlans(cfg)) return;
+			const paneId = resolvePaneId();
+			if (!paneId) return;
+			deliverWakeText(paneId, LIMIT_WAKE_TEXT);
 			return;
 		}
-		wakeAt = null;
-		if (!hasOpenQueuePlans(cfg)) return;
+
+		if (!providerWakeEnabled) return;
+		if (!hasOpenQueuePlans(cfg)) {
+			providerWakeAt = null;
+			return;
+		}
 		const paneId = resolvePaneId();
 		if (!paneId) return;
-		const promptRes = exec(["agent", "prompt", paneId, LIMIT_WAKE_TEXT], env);
-		if (promptRes.code !== 0) {
-			exec(["pane", "send-text", paneId, LIMIT_WAKE_TEXT], env);
-			exec(["pane", "send-keys", paneId, "Enter"], env);
+
+		if (providerWakeAt !== null) {
+			if (queryPaneStatus(paneId) === "working") {
+				providerWakeAt = null;
+				return;
+			}
+			if (now < providerWakeAt) return;
+			providerWakeAt = null;
+			if (!hasOpenQueuePlans(cfg)) return;
+			deliverWakeText(paneId, PROVIDER_LIMIT_WAKE_TEXT);
+			return;
+		}
+
+		const tail = readPaneTail(paneId);
+		if (tail === null) return;
+		const match = extractPaneRateLimit(tail, cfg);
+		if (!match) {
+			handledRateLimitSig = null;
+			return;
+		}
+		if (match.sig === handledRateLimitSig) return;
+		if (queryPaneStatus(paneId) === "working") return;
+
+		const parsedEpoch = resetEpochFromText(
+			match.snippet,
+			{ pattern: cfg.quota.reset_pattern, zone: cfg.quota.reset_tz },
+			Math.floor(now / 1000),
+		);
+		const slackMs = cfg.guards.rate_limit.slack_s * 1000;
+		const candidateWakeAt =
+			parsedEpoch !== null && parsedEpoch * 1000 > now
+				? parsedEpoch * 1000 + slackMs
+				: now + (match.retryAfterMs ?? cfg.guards.rate_limit.probe_interval_s * 1000) + slackMs;
+
+		providerWakeAt = candidateWakeAt;
+		handledRateLimitSig = match.sig;
+
+		const provider = resolveProviderForWake(cfg, opts);
+		if (provider) {
+			recordOut(cfg, provider, Math.floor(providerWakeAt / 1000), "main-pane-rate-limit", Math.floor(now / 1000));
 		}
 	};
 
@@ -711,6 +914,8 @@ export function startPaneLimitWake(opts: PaneLimitWakeOptions): PaneLimitWake {
 			if (stopped) return;
 			stopped = true;
 			wakeAt = null;
+			providerWakeAt = null;
+			handledRateLimitSig = null;
 			clearInterval(timer);
 		},
 	};
@@ -730,7 +935,7 @@ export function startPaneLimitWake(opts: PaneLimitWakeOptions): PaneLimitWake {
  */
 export async function spawnHarnessMain(bin: string, args: string[], cfg?: Config): Promise<number> {
 	const env: NodeJS.ProcessEnv = { ...process.env, NEURASTREAM_MAIN_LAUNCHER: "1", NEURASTREAM_HARNESS: bin };
-	const wake = cfg ? startPaneLimitWake({ cfg, env }) : null;
+	const wake = cfg ? startPaneLimitWake({ cfg, env, harness: bin }) : null;
 	const { promise, resolve } = Promise.withResolvers<number>();
 	let settled = false;
 	const finish = (code: number): void => {
@@ -898,6 +1103,19 @@ export function nativeSpawnBlockReason(rawTool: string): string {
 }
 
 /**
+ * Builds the refusal reason when a subagent invokes a harness-native subagent tool.
+ *
+ * Args:
+ *     rawTool (string): Native subagent tool name blocked by the hook
+ *
+ * Returns:
+ *     string: Actionable refusal message enforcing Main-only subagent spawning
+ */
+export function subSpawnBlockReason(rawTool: string): string {
+	return `plan-guard: subagents may not spawn subagents ("${rawTool}" is Main-only). Report what is needed in your plan's "## Progress" instead.`;
+}
+
+/**
  * Extracts owner prompt text from a `UserPromptSubmit` hook payload (`prompt`, `userPrompt`,
  * `user_prompt`, or `message`).
  *
@@ -917,6 +1135,41 @@ export function extractHookPrompt(payload: Record<string, unknown>): string {
 	if (direct) return direct;
 	const msg = asObj(payload.message);
 	return msg ? (str(msg.content) ?? str(msg.text) ?? "") : "";
+}
+
+/**
+ * Applies interactive owner chat commands (`unlock`, `unlock N`, `lock`, `tier`, `planner`,
+ * `go_phrase`, `approve`) for native harness `user-prompt` / `PreInvocation` hooks when
+ * `cfg.guards.chat_unlock` is enabled.
+ *
+ * Args:
+ *     prompt (string): Raw owner prompt text from the hook payload
+ *     cfg (Config): Active NeuraStream config
+ *
+ * Returns:
+ *     string | null: Confirmation note to inject into context if a command matched, else `null`
+ */
+export function applyHookChatCommand(prompt: string, cfg: Config): string | null {
+	if (!cfg.guards.chat_unlock) return null;
+	const t = chatTier(prompt, cfg, "interactive");
+	if (t.applied && t.tier !== undefined) return `Owner set autonomy tier to ${t.tier} in chat.`;
+	const p = chatPlanner(prompt, cfg, "interactive");
+	if (p.applied && p.planner !== undefined) return `Owner set planner mode to ${p.planner} in chat.`;
+	const g = chatGo(prompt, cfg, "interactive");
+	if (g.applied && g.minutes !== undefined) {
+		return `Owner approved ${cfg.autonomy.go_phrase} in chat for ${g.minutes} min.`;
+	}
+	const a = chatApprove(prompt, cfg, "interactive");
+	if (a.applied) return `Owner approved ${basename(a.plan)} in chat.`;
+	if (a.problem !== undefined) return a.problem;
+	const u = q.chatUnlock(prompt, cfg, "interactive");
+	if (u.applied) {
+		if (u.command === "unlock" && u.minutes !== undefined && u.until !== undefined) {
+			return `Owner unlocked the guards in chat for ${u.minutes} min (until ${strftime(u.until, "%H:%M")}).`;
+		}
+		if (u.command === "lock") return "Owner locked the guards again in chat.";
+	}
+	return null;
 }
 
 /**
@@ -955,7 +1208,9 @@ export function handleStandardHook(opts: {
 	if (event === "user-prompt") {
 		if (!isHookActive(env) || !cfg || hookAgent(env) !== "main") return { code: 0, stdout: "" };
 		const prompt = extractHookPrompt(parseHookPayload(stdinText));
-		const text = checkInject({ inject: prompt, agent: "main" }, cfg).inject;
+		const cmdNote = applyHookChatCommand(prompt, cfg);
+		const injected = checkInject({ inject: prompt, agent: "main" }, cfg).inject;
+		const text = [cmdNote, injected].filter(Boolean).join("\n");
 		if (!text) return { code: 0, stdout: "" };
 		return {
 			code: 0,
@@ -968,8 +1223,13 @@ export function handleStandardHook(opts: {
 		const payload = parseHookPayload(stdinText);
 		const rawTool = str(payload.tool_name) ?? str(payload.tool) ?? "";
 		const agent = hookAgent(env);
-		if (agent === "main" && env.HERDR_ENV === "1" && opts.nativeSpawnTools?.includes(rawTool)) {
-			return { code: 0, stdout: opts.formatPreToolDeny(nativeSpawnBlockReason(rawTool)) };
+		if (opts.nativeSpawnTools?.includes(rawTool)) {
+			if (agent === "sub") {
+				return { code: 0, stdout: opts.formatPreToolDeny(subSpawnBlockReason(rawTool)) };
+			}
+			if (agent === "main" && env.HERDR_ENV === "1") {
+				return { code: 0, stdout: opts.formatPreToolDeny(nativeSpawnBlockReason(rawTool)) };
+			}
 		}
 		const toolInput = asObj(payload.tool_input) ?? asObj(payload.input) ?? {};
 		const cwd = str(payload.cwd) ?? process.cwd();

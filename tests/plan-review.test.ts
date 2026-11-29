@@ -480,7 +480,7 @@ test("an invalid config.yml keeps the last good config and logs one line", () =>
 	expect(logged[0]).toContain("keeping the last good config");
 });
 
-// --- P4i: a sub's own spawn passes the same gates as Main's (Allowed, plan review, shell bypass) ---
+// --- Main-only spawning: subagents cannot spawn via task or bypass_spawn even with PASS + Allowed ---
 
 const subEvent = (tool: string, input: Record<string, unknown>) => ({
 	tool,
@@ -495,45 +495,48 @@ const subEvent = (tool: string, input: Record<string, unknown>) => ({
 });
 const bypassCfg = { ...gcfg, guards: { ...gcfg.guards, bypass_spawn: ["opencode run"] } };
 
-test("a sub task naming an agent outside Allowed is denied", () => {
+test("a sub task naming an agent outside Allowed is denied as Main-only", () => {
 	const d = checkTool(subEvent("task", { context: "", tasks: [{ agent: "rogue", name: "t1", task: "x" }] }), gcfg);
-	expect(d).toMatchObject({ allow: false, reason: expect.stringContaining("not in") });
+	expect(d).toMatchObject({ allow: false, reason: expect.stringContaining("only Main may spawn subagents") });
 });
 
-test("a sub task naming a plan with no reviewer PASS is denied", () => {
+test("a sub task naming a plan with no reviewer PASS is denied as Main-only", () => {
 	rmSync(REVIEWS, { force: true });
 	const input = { tasks: [{ agent: "worker", name: "t1", task: `Work ${LOCKED} on P1` }] };
 	expect(checkTool(subEvent("task", input), gcfg)).toMatchObject({
 		allow: false,
-		reason: expect.stringContaining("no current reviewer PASS"),
+		reason: expect.stringContaining("only Main may spawn subagents"),
 	});
 });
 
-test("a sub task naming a plan with a current PASS and an Allowed agent is allowed", () => {
+test("a sub task naming a plan with a current PASS and an Allowed agent is still denied (Main-only)", () => {
 	expect(reviewerEdit(PASS_ENTRY).allow).toBe(true);
 	freshProgress();
 	rmSync(join(GSTATE, "incidents.jsonl"), { force: true });
 	const input = { tasks: [{ agent: "worker", name: "t1", task: `Work ${LOCKED} on P1` }] };
-	expect(checkTool(subEvent("task", input), gcfg)).toMatchObject({ allow: true });
+	expect(checkTool(subEvent("task", input), gcfg)).toMatchObject({
+		allow: false,
+		reason: expect.stringContaining("only Main may spawn subagents"),
+	});
 });
 
-test("a sub cannot spawn a plan review: the review exemption is Main's only", () => {
+test("a sub cannot spawn a plan review (Main-only)", () => {
 	rmSync(REVIEWS, { force: true });
 	freshProgress();
 	const input = { tasks: [{ agent: "reviewer", name: "r1", task: `Plan review: ${LOCKED}\nScope: whole plan\nReview P1 against its phases.` }] };
 	expect(checkTool(subEvent("task", input), gcfg)).toMatchObject({
 		allow: false,
-		reason: expect.stringContaining("no current reviewer PASS"),
+		reason: expect.stringContaining("only Main may spawn subagents"),
 	});
 });
 
-test("a sub's shell launch of a bypass agent naming an unreviewed plan is denied", () => {
+test("a sub's shell launch of a bypass agent is denied as Main-only", () => {
 	rmSync(REVIEWS, { force: true });
 	freshProgress();
 	const input = { command: `opencode run "Work ${LOCKED} on P1"` };
 	expect(checkTool(subEvent("bash", input), bypassCfg)).toMatchObject({
 		allow: false,
-		reason: expect.stringContaining("no current reviewer PASS"),
+		reason: expect.stringContaining("only Main may spawn subagents"),
 	});
 });
 

@@ -63,25 +63,40 @@ export interface HarnessAdapter {
 	handleHook?(event: string, stdinText: string, cfg: Config | undefined, env?: NodeJS.ProcessEnv): { code: number; stdout: string };
 }
 
-const ADAPTERS: Record<string, HarnessAdapter> = {
-	[ompAdapter.name]: ompAdapter,
-	[agyAdapter.name]: agyAdapter,
-	[claudeAdapter.name]: claudeAdapter,
-	[codexAdapter.name]: codexAdapter,
-};
+let adaptersCache: Record<string, HarnessAdapter> | null = null;
+
+/**
+ * Lazily builds and caches the harness adapter map so circular module imports
+ * between `hook-bridge.ts`, `shared.ts`, and adapter modules cannot hit top-level TDZ.
+ *
+ * Returns:
+ *     Record<string, HarnessAdapter>: Map of harness names to adapter instances
+ */
+function adaptersMap(): Record<string, HarnessAdapter> {
+	if (!adaptersCache) {
+		adaptersCache = {
+			[ompAdapter.name]: ompAdapter,
+			[agyAdapter.name]: agyAdapter,
+			[claudeAdapter.name]: claudeAdapter,
+			[codexAdapter.name]: codexAdapter,
+		};
+	}
+	return adaptersCache;
+}
 
 /** The adapter the config names (`harness:`; without a config, the shipped default). An unknown
  *  name throws, so a typo fails loudly instead of silently reading another harness's files. */
 export function getAdapter(cfg?: Pick<Config, "harness">): HarnessAdapter {
 	const name = cfg?.harness ?? "omp";
-	const adapter = ADAPTERS[name];
-	if (!adapter) throw new Error(`unknown harness "${name}"; known: ${Object.keys(ADAPTERS).join(", ")}`);
+	const adapters = adaptersMap();
+	const adapter = adapters[name];
+	if (!adapter) throw new Error(`unknown harness "${name}"; known: ${Object.keys(adapters).join(", ")}`);
 	return adapter;
 }
 
 /** Every registered harness with the command it runs (setup checks those are on PATH). */
 export function harnessBins(): Pick<HarnessAdapter, "name" | "bin">[] {
-	return Object.values(ADAPTERS);
+	return Object.values(adaptersMap());
 }
 
 /**
@@ -91,5 +106,5 @@ export function harnessBins(): Pick<HarnessAdapter, "name" | "bin">[] {
  *     HarnessAdapter[]: All registered harness adapters
  */
 export function allAdapters(): HarnessAdapter[] {
-	return Object.values(ADAPTERS);
+	return Object.values(adaptersMap());
 }

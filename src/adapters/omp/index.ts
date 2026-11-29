@@ -564,9 +564,12 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 	});
 
 	// The spawn event carries no brief, so the plan gate runs at the task tool call (original
-	// behaviour); here only the allow-list and the task-only rule apply, with the original texts.
-	pi.on("before_subagent_spawn", (event, _ctx) => {
+	// behaviour); here only the allow-list, task-only rule, and Main-only guard apply.
+	pi.on("before_subagent_spawn", (event, ctx) => {
 		cfg = freshPlannerConfig(freshConfig);
+		if (process.env.NEURASTREAM_ROLE === "sub" || asCtx(ctx).kind === "sub") {
+			return { block: true, reason: "plan-guard: only Main may spawn subagents." };
+		}
 		const agent = asString(asRecord(event).agent);
 		const kind = asString(asRecord(event).invocationKind);
 		if (!q.allowedAgents(cfg.paths.subagents).has(agent))

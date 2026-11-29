@@ -7,7 +7,7 @@ import { allAdapters, getAdapter, type HarnessAdapter } from "../adapters/index.
 import { MultiRunSource } from "../core/adapter.ts";
 import { nowSec } from "../core/clock.ts";
 import { ConfigError, loadConfig, type Config } from "../core/config.ts";
-import { checkSpawn } from "../core/guards.ts";
+import { checkSpawn, reviewSpawnEnd } from "../core/guards.ts";
 import { defaultRunner } from "../core/mr-sweep.ts";
 import { agentProvider, agentRole, reachableAgentsForRole, recordOut, resetEpochFromText } from "../core/provider-state.ts";
 import { readIndex } from "../core/queue/lib.ts";
@@ -560,12 +560,14 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 			if (blocked && !rateLimitHit) {
 				keepPane = true;
 			}
+			const reviewNote = !failed ? reviewSpawnEnd(agentId, cfg) : null;
 			if (parsed.json) {
 				deps.out(
 					JSON.stringify({
 						ok: !failed,
 						...(blocked ? { blocked: true } : {}),
 						...(rateLimitHit ? { rateLimited: true } : {}),
+						...(reviewNote ? { reviewNote } : {}),
 						agent: resolvedProfile.agent,
 						name: handle.name,
 						harness: activeHarness,
@@ -581,6 +583,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 			} else {
 				if (output.trim() !== "") deps.out(output.replace(/\n$/, ""));
 				else deps.out(`${handle.name} finished (${sent.state ?? "done"})`);
+				if (reviewNote) deps.err(reviewNote);
 				if (rateLimitHit) deps.err(`spawn: ${handle.name} hit rate limit`);
 				else if (blocked) deps.err(`spawn: ${handle.name} is blocked and requires input`);
 			}

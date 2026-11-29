@@ -829,3 +829,52 @@ test("startPaneLimitWake delivers once on reset in HERDR_ENV=1, falls back to pa
 	cancelWake.stop();
 	expect(cancelCalls).toEqual([]);
 });
+
+test("user-prompt chat unlock/lock works in agy and claude, and Stop ignores plans waiting on a WAITING plan", () => {
+	const sb = createHookSandbox("chat-unlock-waits-on");
+	sb.cfg.guards.chat_unlock = true;
+	const protectedCall = JSON.stringify({
+		conversationId: "conv-unlock",
+		workspacePaths: [sb.repoDir],
+		toolCall: { name: "write_file", args: { Path: sb.indexFile, Content: "x" } },
+	});
+
+	// Initially locked: protected INDEX.md write is denied
+	const locked = JSON.parse(agyAdapter.handleHook?.("pre-tool", protectedCall, sb.cfg, sb.mainEnv)?.stdout ?? "{}") as {
+		decision: string;
+	};
+	expect(locked.decision).toBe("deny");
+
+	// Typing `unlock 30` in agy PreInvocation unlocks guards and allows the protected edit
+	const unlockRes = agyAdapter.handleHook?.(
+		"user-prompt",
+		JSON.stringify({ lastUserInput: "unlock 30", conversationId: "conv-unlock" }),
+		sb.cfg,
+		sb.mainEnv,
+	);
+	expect(unlockRes?.stdout).toContain("Owner unlocked the guards in chat for 30 min");
+	const unlocked = JSON.parse(agyAdapter.handleHook?.("pre-tool", protectedCall, sb.cfg, sb.mainEnv)?.stdout ?? "{}") as {
+		decision: string;
+	};
+	expect(unlocked.decision).toBe("allow");
+
+	// Typing `lock` in claude UserPromptSubmit locks guards again
+	const lockRes = claudeAdapter.handleHook?.("user-prompt", JSON.stringify({ prompt: "lock" }), sb.cfg, sb.mainEnv);
+	expect(lockRes?.stdout).toContain("Owner locked the guards again in chat.");
+	const relocked = JSON.parse(agyAdapter.handleHook?.("pre-tool", protectedCall, sb.cfg, sb.mainEnv)?.stdout ?? "{}") as {
+		decision: string;
+	};
+	expect(relocked.decision).toBe("deny");
+
+	// Stop allows exit when plan A is WAITING on owner and plan B has `Waits on: <plan A>`
+	const planA = sb.planFile;
+	const planB = join(sb.repoDir, "docs/plans/20261129_hook_waiter.md");
+	writeFileSync(planA, `${readFileSync(planA, "utf8")}\nWAITING on owner: confirm deploy\n`);
+	writeFileSync(
+		planB,
+		`# Waiter Plan\n\nWorktree: -\nBranch: feat/waiter\nWaits on: ${planA}\n\n## Goal\n- Wait on A.\n\n## Forbidden\n- Never skip.\n\n## Blockers\n- no-push\n\n## Phases\n- [ ] P1 go — verify: \`true\`\n\n## Done check\n\`true\`\n\n## Progress\nStatus: open\n`,
+	);
+	writeFileSync(sb.indexFile, `${planA}\n${planB}\n`);
+	const stopAllowed = agyAdapter.handleHook?.("stop", "{}", sb.cfg, sb.mainEnv);
+	expect(JSON.parse(stopAllowed?.stdout ?? "{}")).toEqual({});
+});

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.28
+
+### Added
+
+- Unconditionally block nested subagent spawning across core guards (`src/core/guards/tool.ts`), `neurastream spawn` CLI (`NEURASTREAM_ROLE=sub`), and all four harness adapters (`omp`, `agy`, `claude`, `codex`).
+- Provider-quota pane-tail auto-wake in `startPaneLimitWake` (`src/adapters/shared.ts`) for `agy`, `claude`, and `codex` Main panes under `herdr`, plus `"quota reached"` default rate-limit pattern.
+- Native harness chat commands (`unlock`, `unlock N`, `lock`, `tier`, `planner`, `go_phrase`, `approve`) wired via `applyHookChatCommand` in `handleStandardHook("user-prompt")` and `handleAgyHook("user-prompt" | "pre-invocation")`.
+
+### Fixed
+
+- `neurastream spawn` now calls `reviewSpawnEnd(agentId, cfg)` on successful completion so non-`omp` reviewers (`agy`, `claude`, `codex`) record `PLAN REVIEW: PASS` / `NEEDS WORK` verdicts in `plan-reviews.json`, and records the explicit task name in `staffing.json`.
+- `openQueue` now excludes plans whose `Waits on:` target is still open (including `WAITING on owner`), preventing Stop-hook and limit-wake loops on dependent plans.
+- `AGY_TOOL_MAP` now maps Antigravity CLI 1.5.20 tool names (`read_file`, `edit_file`, `write_file`), and `liveHerdrSubagents` treats staffed panes holding a live heavy-run lock as active.
+
 ## 0.3.27
 
 ### Added

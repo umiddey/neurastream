@@ -317,7 +317,7 @@ console.log(JSON.stringify(out));
 	expect(noteOf(out[3])).toBe("plan-guard: before you edit this plan, re-read: src/a.ts"); // first grep hit names the plan
 });
 
-test("spawn outside the allow-list: before_subagent_spawn refuses; listed agent via task passes; other kinds refuse", () => {
+test("spawn outside the allow-list: before_subagent_spawn refuses; listed agent via task passes for Main; other kinds and subs refuse", () => {
 	fresh();
 	const out = adapterRun(`${REGISTER}
 const out = [];
@@ -331,7 +331,8 @@ console.log(JSON.stringify(out));
 	expect(reasonOf(out[0])).toBe(`main-guard: agent "ghost" is not in "## Allowed" of ${SUBAGENTS}.`);
 	expect(out[1]).toBeUndefined();
 	expect(reasonOf(out[2])).toBe("main-guard: spawn implementers with the task tool (the plan gate checks its brief).");
-	expect(out[3]).toBeUndefined(); // subs never go through the spawn gate
+	expect(isBlocked(out[3])).toBe(true);
+	expect(reasonOf(out[3])).toBe("plan-guard: only Main may spawn subagents.");
 });
 
 test("6th counted change in the window: adapter blocks like the CLI; .md stays free; owner message resets", () => {
