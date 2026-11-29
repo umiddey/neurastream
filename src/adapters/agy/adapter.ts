@@ -48,6 +48,7 @@ import {
 	statMtimeSec,
 	str,
 	subagentLaunchSpecFrom,
+	subSpawnBlockReason,
 	writeJsonConfigObject,
 } from "../shared.ts";
 
@@ -65,9 +66,12 @@ export const AGY_STOP_CMD = "neurastream adapter hook agy stop";
 
 const AGY_TOOL_MAP: Record<string, string> = {
 	run_command: "bash",
+	write_file: "write",
 	write_to_file: "write",
+	edit_file: "edit",
 	replace_file_content: "edit",
 	multi_replace_file_content: "edit",
+	read_file: "read",
 	view_file: "read",
 	view_file_outline: "read",
 	view_code_item: "read",
@@ -412,8 +416,13 @@ export function handleAgyHook(
 		const toolCall = asObj(payload.toolCall) ?? {};
 		const rawTool = typeof toolCall.name === "string" ? toolCall.name : typeof payload.tool === "string" ? payload.tool : "";
 		const agent = hookAgent(env);
-		if (agent === "main" && env.HERDR_ENV === "1" && rawTool === "invoke_subagent") {
-			return { code: 0, stdout: JSON.stringify({ decision: "deny", reason: nativeSpawnBlockReason(rawTool) }) };
+		if (rawTool === "invoke_subagent") {
+			if (agent === "sub") {
+				return { code: 0, stdout: JSON.stringify({ decision: "deny", reason: subSpawnBlockReason(rawTool) }) };
+			}
+			if (agent === "main" && env.HERDR_ENV === "1") {
+				return { code: 0, stdout: JSON.stringify({ decision: "deny", reason: nativeSpawnBlockReason(rawTool) }) };
+			}
 		}
 		const rawArgs = asObj(toolCall.args) ?? asObj(payload.args) ?? {};
 		const ws = Array.isArray(payload.workspacePaths) ? payload.workspacePaths : [];
