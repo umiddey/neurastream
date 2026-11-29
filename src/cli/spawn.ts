@@ -30,6 +30,7 @@ export interface SpawnDeps {
 	getRunner?: (name: string) => AgentRunner;
 	knownRunners?: () => string[];
 	cwd?: () => string;
+	env?: NodeJS.ProcessEnv;
 	out?: (line: string) => void;
 	err?: (line: string) => void;
 }
@@ -369,9 +370,10 @@ function nextSameRoleAgent(cfg: Config, failedAgent: string, now: number): strin
 
 /**
  * Executes `neurastream spawn` and its management subcommands (`list`, `read`, `stop`).
- * Enforces core `checkSpawn` gates before resolving the spawn profile, adapter launch spec,
- * subagent environment, and configured `AgentRunner`. Automatically fails over once to the
- * next reachable same-role agent when a helper hits a rate limit.
+ * Refuses mutating launch and `stop` calls when `NEURASTREAM_ROLE === "sub"`, enforces core
+ * `checkSpawn` gates for Main before resolving the spawn profile, adapter launch spec, subagent
+ * environment, and configured `AgentRunner`, and automatically fails over once to the next
+ * reachable same-role agent when a helper hits a rate limit.
  *
  * Args:
  *     args (string[]): CLI arguments after `spawn`
@@ -388,6 +390,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 		getRunner: injectedDeps.getRunner ?? getRunner,
 		knownRunners: injectedDeps.knownRunners ?? knownRunners,
 		cwd: injectedDeps.cwd ?? (() => process.cwd()),
+		env: injectedDeps.env ?? process.env,
 		out: injectedDeps.out ?? ((line) => console.log(line)),
 		err: injectedDeps.err ?? ((line) => console.error(line)),
 	};
@@ -395,6 +398,14 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 	if (args.length === 0 || args[0] === "--help" || args[0] === "-h" || args[0] === "help") {
 		deps.out(SPAWN_USAGE);
 		return args.length === 0 ? 2 : 0;
+	}
+
+	const sub = args[0];
+	if (sub !== "list" && sub !== "read" && deps.env.NEURASTREAM_ROLE === "sub") {
+		const reason = "neurastream spawn: only Main may spawn or stop subagents (NEURASTREAM_ROLE=sub)";
+		if (args.includes("--json")) deps.out(JSON.stringify({ ok: false, allow: false, reason }));
+		else deps.err(reason);
+		return 2;
 	}
 
 	let cfg: Config;
@@ -405,7 +416,6 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 		return 1;
 	}
 
-	const sub = args[0];
 	if (sub === "list") return runList(args.slice(1), cfg, deps);
 	if (sub === "read") return runRead(args.slice(1), cfg, deps);
 	if (sub === "stop") return runStop(args.slice(1), cfg, deps);
