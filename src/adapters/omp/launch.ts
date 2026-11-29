@@ -232,7 +232,11 @@ export async function runMainLauncher(args: string[], cfg: Config, opts: LaunchO
 		for (;;) {
 			const started = Date.now();
 			// The env, not a flag: the child inherits it, so an omp started from inside Main stays guarded.
-			const code = await runChild(proxy.cmd, [...proxy.prefix, ...runArgs], { ...process.env, [MAIN_ENV]: "1" });
+			const code = await runChild(proxy.cmd, [...proxy.prefix, ...runArgs], {
+				...process.env,
+				[MAIN_ENV]: "1",
+				NEURASTREAM_HARNESS: "omp",
+			});
 			const req = readRequest(started, cfg);
 			if (req === null) return code;
 			const installed = packageVersion(packageJsonPath());

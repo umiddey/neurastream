@@ -4,6 +4,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
 import path from "node:path";
 import type { Decision } from "../adapter.ts";
+import { currentTier } from "../autonomy.ts";
 import type { Claim, Unreachable } from "../claims.ts";
 import { nowSec, strftime } from "../clock.ts";
 import type { Config } from "../config.ts";
@@ -176,6 +177,28 @@ export function mainCallsCapOn(cfg: Config, tier: string): boolean {
 /** When the counted calls expire, in ms since epoch (the wake arms on this clock); null when none are counted. */
 export function mainCallsResetMs(w: EditWindow): number | null {
 	return w.mainCalls > 0 ? ((w.mainCallsStart ?? 0) + MAIN_CALLS_RESET_SEC) * 1000 : null;
+}
+
+/**
+ * Returns the latest future reset timestamp (ms since epoch) of any Main call or edit-window cap
+ * currently holding Main at `now`, or `null` when no limit is holding Main.
+ *
+ * Args:
+ *     cfg (Config): Loaded configuration
+ *     now (number): Reference epoch timestamp in milliseconds
+ *
+ * Returns:
+ *     number | null: Latest pending reset timestamp in ms, or null when uncapped
+ */
+export function nextLimitResetMs(cfg: Config, now = Date.now()): number | null {
+	const w = readWindow(cfg.paths);
+	const tier = currentTier(cfg);
+	const resets: number[] = [];
+	const calls = mainCallsResetMs(w);
+	if (mainCallsCapOn(cfg, tier) && w.mainCalls >= cfg.guards.main_max_calls && calls !== null && calls > now) resets.push(calls);
+	const edits = editWindowEndMs(w, cfg);
+	if (w.used.length >= mainEditLimit(cfg, tier) && edits > now) resets.push(edits);
+	return resets.length > 0 ? Math.max(...resets) : null;
 }
 
 /** Main's terminal hand-back (the adapter's agent_end without willContinue): the turn is over, so

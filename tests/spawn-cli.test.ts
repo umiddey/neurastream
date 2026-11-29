@@ -1,0 +1,609 @@
+// Unit tests for `neurastream spawn` CLI, `ompAdapter.subagentLaunchSpec`, and `omp` NEURASTREAM_ROLE=sub mode.
+// All tests run in an isolated sandbox HOME with mock runners / extension hosts — never touching live HOME or herdr.
+
+import { afterAll, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { getAdapter, type HarnessAdapter } from "../src/adapters/index.ts";
+import ompExtension, { createOmpAdapter, type ExtensionHost } from "../src/adapters/omp/index.ts";
+import { asCtx, isMain } from "../src/adapters/omp/types.ts";
+import { parseMainArgs, runMain } from "../src/cli/commands.ts";
+import { helpText } from "../src/cli/dispatch.ts";
+import { runSpawn } from "../src/cli/spawn.ts";
+import { loadConfig, type Config } from "../src/core/config.ts";
+import { nowSec, strftime } from "../src/core/clock.ts";
+import type { AgentRunner, RunnerAgentInfo, SpawnHandle, SpawnLaunchSpec } from "../src/core/runner.ts";
+
+const REPO = join(import.meta.dir, "..");
+const TMP = mkdtempSync(join(tmpdir(), "neurastream-home-spawn-cli-"));
+const HOME = join(TMP, "home");
+const TOY = join(TMP, "repo");
+const PLAN = join(TOY, "docs/plans/20261129_toy.md");
+const AGENT_DIR = join(HOME, ".config/neurastream");
+const STATE = join(HOME, ".local/state/queue");
+const INDEX = join(AGENT_DIR, "INDEX.md");
+const SUBAGENTS = join(AGENT_DIR, "notes/subagents.md");
+
+const savedQueueEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith("QUEUE_")));
+for (const k of Object.keys(savedQueueEnv)) delete process.env[k];
+
+afterAll(() => {
+	for (const k of Object.keys(process.env)) if (k.startsWith("QUEUE_")) delete process.env[k];
+	Object.assign(process.env, savedQueueEnv);
+	rmSync(TMP, { recursive: true, force: true });
+});
+
+const PLAN_TEXT = `# Toy Spawn Plan
+
+Worktree: -
+Branch: feat/toy
+
+## Goal
+- Exercise spawn CLI and subagent env mode.
+
+## Forbidden
+- Never skip tests.
+
+## Blockers
+- deny-command test\\.skip
+- no-push
+
+## Phases
+- [ ] P1 implement helper flow — verify: \`bun test\`
+
+## Done check
+\`bun test\`
+
+## Code read by Main
+- src/a.ts
+
+## Progress
+Status: open
+
+- 2026-11-29 00:00 Main: started.
+`;
+
+function setupSandbox(extraYaml = ""): Config {
+	rmSync(HOME, { recursive: true, force: true });
+	rmSync(TOY, { recursive: true, force: true });
+	mkdirSync(join(TOY, "docs/plans"), { recursive: true });
+	mkdirSync(join(TOY, "src"), { recursive: true });
+	mkdirSync(join(AGENT_DIR, "blockers"), { recursive: true });
+	mkdirSync(join(AGENT_DIR, "notes"), { recursive: true });
+	mkdirSync(STATE, { recursive: true });
+	writeFileSync(join(STATE, "incidents-daily.json"), `${JSON.stringify({ date: strftime(nowSec(), "%Y-%m-%d") })}\n`);
+	writeFileSync(join(STATE, "incident-scan.json"), `${JSON.stringify({ lastScan: nowSec() + 86400, mainTs: 0 })}\n`);
+	writeFileSync(join(TOY, "AGENTS.md"), "# Repo Rules\n\n- Stay deterministic.\n");
+	writeFileSync(join(TOY, "src/a.ts"), "export const a = 1;\n");
+	writeFileSync(PLAN, PLAN_TEXT);
+	writeFileSync(INDEX, `${PLAN}\n`);
+	writeFileSync(SUBAGENTS, "## Allowed\n\n- `omp-coder`\n");
+	writeFileSync(join(AGENT_DIR, "CANCELLED.md"), "");
+	for (const b of ["deny-command", "deny-path", "deny-text", "no-push"]) {
+		const text = readFileSync(join(REPO, "blockers", b), "utf8").replace(
+			"../src/core/blockers.ts",
+			join(REPO, "src/core/blockers.ts"),
+		);
+		writeFileSync(join(AGENT_DIR, "blockers", b), text);
+		chmodSync(join(AGENT_DIR, "blockers", b), 0o755);
+	}
+	const cfgPath = join(AGENT_DIR, "config.yml");
+	writeFileSync(
+		cfgPath,
+		`paths:
+  home: "${HOME}"
+  work_roots: ["${TOY}"]
+  config_dir: "${AGENT_DIR}"
+  agent_dir: "${AGENT_DIR}"
+  score_state: "${join(HOME, ".local/state/agent-score")}"
+  queue_state: "${STATE}"
+  queue_index: "${INDEX}"
+  blockers: "${join(AGENT_DIR, "blockers")}"
+  notes: "${join(AGENT_DIR, "notes")}"
+  ranking_board: "${join(AGENT_DIR, "notes/subagent-ranking.md")}"
+  subagents: "${SUBAGENTS}"
+  cancelled: "${join(AGENT_DIR, "CANCELLED.md")}"
+  unlock: "${join(AGENT_DIR, ".guard-unlock")}"
+  guard_log: "${join(HOME, "main-guard.log")}"
+  plan_guard_log: "${join(HOME, "plan-guard.log")}"
+guards:
+  ledger_command: "true"
+review:
+  agents: []
+  plan: false
+${extraYaml}
+`,
+	);
+	spawnSync("git", ["init", "-q"], { cwd: TOY });
+	return loadConfig({ file: cfgPath, home: HOME, env: {} });
+}
+
+type Handler = (event: unknown, ctx: unknown) => unknown;
+
+function recordingHost(): {
+	events: Map<string, Handler[]>;
+	commands: Map<string, unknown>;
+	emit(event: string, payload: unknown, ctx: unknown): Promise<unknown[]>;
+} & ExtensionHost {
+	const events = new Map<string, Handler[]>();
+	const commands = new Map<string, unknown>();
+	return {
+		events,
+		commands,
+		on(event: string, cb: Handler): void {
+			events.set(event, [...(events.get(event) ?? []), cb]);
+		},
+		registerCommand(name: string, opts: { description?: string; handler: (args: unknown, ctx: unknown) => unknown }): void {
+			commands.set(name, opts);
+		},
+		sendUserMessage(): void {},
+		sendMessage(): void {},
+		async emit(event: string, payload: unknown, ctx: unknown): Promise<unknown[]> {
+			const out: unknown[] = [];
+			for (const cb of events.get(event) ?? []) {
+				const r = await cb(payload, ctx);
+				if (r !== undefined) out.push(r);
+			}
+			return out;
+		},
+	};
+}
+
+function fakeRunner(opts: { sendState?: "idle" | "done" | "blocked"; readOutput?: string; agents?: RunnerAgentInfo[] } = {}): {
+	runner: AgentRunner;
+	calls: { op: string; arg?: unknown }[];
+} {
+	const calls: { op: string; arg?: unknown }[] = [];
+	const handle: SpawnHandle = {
+		runner: "herdr",
+		target: "omp-coder",
+		name: "omp-coder",
+		paneId: "w1:p42",
+		kind: "omp",
+		cwd: TOY,
+	};
+	return {
+		calls,
+		runner: {
+			name: "herdr",
+			async start(spec: SpawnLaunchSpec) {
+				calls.push({ op: "start", arg: spec });
+				return { ...handle, name: spec.name, target: spec.name, kind: spec.kind, cwd: spec.cwd };
+			},
+			async send(target, brief, sendOpts) {
+				calls.push({ op: "send", arg: { target, brief, sendOpts } });
+				return opts.sendState ? { state: opts.sendState } : { state: "idle" };
+			},
+			async wait(target, waitOpts) {
+				calls.push({ op: "wait", arg: { target, waitOpts } });
+				return { state: "idle" };
+			},
+			async read(target, readOpts) {
+				calls.push({ op: "read", arg: { target, readOpts } });
+				return opts.readOutput ?? "finished P1 cleanly";
+			},
+			async list() {
+				calls.push({ op: "list" });
+				return opts.agents ?? [{ name: "omp-coder", kind: "omp", paneId: "w1:p42", state: "working", cwd: TOY }];
+			},
+			async stop(target) {
+				calls.push({ op: "stop", arg: target });
+			},
+		},
+	};
+}
+
+test("ompAdapter.subagentLaunchSpec builds omp args with optional model and env", () => {
+	const adapter = getAdapter({ harness: "omp" });
+	expect(
+		adapter.subagentLaunchSpec?.({
+			agent: "omp-coder",
+			harness: "omp",
+			runner: "herdr",
+			model: "zai/glm-5",
+			direction: "right",
+			startTimeoutMs: 30000,
+			timeoutMs: 600000,
+			args: ["--no-skills"],
+			env: { EXTRA: "1" },
+		}),
+	).toEqual({
+		kind: "omp",
+		args: ["--model", "zai/glm-5", "--no-skills"],
+		env: { EXTRA: "1" },
+	});
+});
+
+test("omp types: NEURASTREAM_ROLE=sub forces isMain=false and populates subagent context", () => {
+	const prevRole = process.env.NEURASTREAM_ROLE;
+	const prevId = process.env.NEURASTREAM_AGENT_ID;
+	process.env.NEURASTREAM_ROLE = "sub";
+	process.env.NEURASTREAM_AGENT_ID = "omp-coder";
+	try {
+		expect(isMain({})).toBe(false);
+		expect(isMain({ agent: { kind: "main", id: "main" } })).toBe(false);
+		expect(asCtx({ cwd: TOY })).toEqual({
+			hasAgent: true,
+			kind: "sub",
+			id: "omp-coder",
+			cwd: TOY,
+		});
+		expect(asCtx({ agent: { kind: "main", id: "main" }, cwd: TOY })).toEqual({
+			hasAgent: true,
+			kind: "sub",
+			id: "omp-coder",
+			cwd: TOY,
+		});
+	} finally {
+		if (prevRole === undefined) delete process.env.NEURASTREAM_ROLE;
+		else process.env.NEURASTREAM_ROLE = prevRole;
+		if (prevId === undefined) delete process.env.NEURASTREAM_AGENT_ID;
+		else process.env.NEURASTREAM_AGENT_ID = prevId;
+	}
+});
+
+test("ompExtension activates on NEURASTREAM_ROLE=sub, enforces sub guards, and skips Main-only hooks", async () => {
+	const cfg = setupSandbox();
+	const adapterFile = join(REPO, "src/adapters/omp/index.ts");
+	const env: NodeJS.ProcessEnv = {
+		...process.env,
+		HOME,
+		QUEUE_AGENT: AGENT_DIR,
+		QUEUE_STATE: STATE,
+		QUEUE_INDEX: INDEX,
+		QUEUE_BLOCKERS: cfg.paths.blockers,
+		QUEUE_SUBAGENTS: SUBAGENTS,
+		QUEUE_CANCELLED: cfg.paths.cancelled,
+		QUEUE_UNLOCK: cfg.paths.unlock,
+		MAIN_GUARD_LOG: cfg.paths.guard_log,
+		PLAN_GUARD_LOG: cfg.paths.plan_guard_log,
+		MAIN_GUARD_LEDGER: "true",
+		NEURASTREAM_ROLE: "sub",
+		NEURASTREAM_AGENT_ID: "omp-coder",
+		NEURASTREAM_PLAN: PLAN,
+	};
+	delete env.NEURASTREAM_MAIN_LAUNCHER;
+
+	// Prove activation in a clean child process without NEURASTREAM_MAIN_LAUNCHER.
+	const probeScript = `
+		const m = await import(${JSON.stringify(adapterFile)});
+		const handlers = new Map();
+		const host = {
+			on(ev, cb) { handlers.set(ev, [...(handlers.get(ev) ?? []), cb]); },
+			registerCommand() {},
+			sendUserMessage() {},
+			sendMessage() {},
+		};
+		m.default(host);
+		const ctx = { cwd: ${JSON.stringify(TOY)} };
+		for (const cb of handlers.get("session_start") ?? []) await cb({}, ctx);
+		const startOut = [];
+		for (const cb of handlers.get("before_agent_start") ?? []) startOut.push(await cb({ prompt: "Do P1", systemPrompt: ["base"] }, ctx));
+		const badCall = [];
+		for (const cb of handlers.get("tool_call") ?? []) badCall.push(await cb({ toolName: "bash", input: { command: "git push origin main" }, toolCallId: "t1" }, ctx));
+		const goodCall = [];
+		for (const cb of handlers.get("tool_call") ?? []) goodCall.push(await cb({ toolName: "bash", input: { command: "bun test" }, toolCallId: "t2" }, ctx));
+		const stopOut = [];
+		for (const cb of handlers.get("session_stop") ?? []) stopOut.push(await cb({}, ctx));
+		console.log(JSON.stringify({
+			hookCount: handlers.size,
+			startOut,
+			badCall,
+			goodCall,
+			stopOut,
+		}));
+	`;
+	const res = spawnSync(process.execPath, ["-e", probeScript], { env, encoding: "utf8" });
+	expect(res.status).toBe(0);
+	const out = JSON.parse(res.stdout.trim()) as {
+		hookCount: number;
+		startOut: { systemPrompt?: string[]; message?: { customType: string; content: string } }[];
+		badCall: { block?: boolean; reason?: string }[];
+		goodCall: unknown[];
+		stopOut: unknown[];
+	};
+	expect(out.hookCount).toBeGreaterThanOrEqual(4);
+	// Subagent gets Repo rules + burden rule, NOT Main's systemPrompt or Main's queue summary.
+	expect(out.startOut[0]?.systemPrompt).toBeUndefined();
+	expect(out.startOut[0]?.message?.customType).toBe("main-guard.rules");
+	expect(out.startOut[0]?.message?.content).toContain("# Repo Rules");
+	// Subagent tool call is blocked by plan blocker (`no-push`).
+	expect(out.badCall[0]?.block).toBe(true);
+	expect(out.badCall[0]?.reason).toContain("blocked by plan");
+	// Benign command is allowed.
+	expect(out.goodCall.filter((x) => x !== null && x !== undefined)).toEqual([]);
+	// Main session_stop does not block a subagent.
+	expect(out.stopOut.filter((x) => x !== null && x !== undefined)).toEqual([]);
+	// Main's session.lock was never acquired by subagent session_start.
+	expect(existsSync(join(STATE, "mains/main/session.lock"))).toBe(false);
+
+	// Also ensure in-process reference imports don't go unused and recordingHost works cleanly.
+	expect(typeof ompExtension).toBe("function");
+	expect(recordingHost().events.size).toBe(0);
+});
+
+test("neurastream spawn: refuses unallowed agent or missing plan with exit 2 before invoking runner", async () => {
+	const cfg = setupSandbox();
+	const { runner, calls } = fakeRunner();
+	const out: string[] = [];
+	const err: string[] = [];
+
+	const badAgent = await runSpawn(["--agent", "rogue-agent", "--plan", PLAN, "--brief", "Do P1"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: (l) => out.push(l),
+		err: (l) => err.push(l),
+	});
+	expect(badAgent).toBe(2);
+	expect(err.join("\n")).toContain('not in "## Allowed"');
+	expect(calls).toHaveLength(0);
+
+	err.length = 0;
+	const noPlan = await runSpawn(["--agent", "omp-coder", "--brief", "just hack something", "--json"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: (l) => out.push(l),
+		err: (l) => err.push(l),
+	});
+	expect(noPlan).toBe(2);
+	const blockedJson = JSON.parse(out.at(-1)!) as { ok: boolean; allow: boolean; reason: string };
+	expect(blockedJson.ok).toBe(false);
+	expect(blockedJson.allow).toBe(false);
+	expect(blockedJson.reason).toContain("an implementer needs an open plan");
+	expect(calls).toHaveLength(0);
+});
+
+test("neurastream spawn: happy path runs start -> send(wait) -> read -> stop with subagent env", async () => {
+	const cfg = setupSandbox(`spawn:
+  profiles:
+    omp-coder:
+      harness: omp
+      runner: herdr
+      model: zai/glm-5
+      direction: down
+      args: ["--no-skills"]
+      env:
+        PROFILE_VAR: "yes"
+`);
+	const { runner, calls } = fakeRunner({ readOutput: "P1 complete: all tests pass" });
+	const out: string[] = [];
+	const err: string[] = [];
+	const briefFile = join(TMP, "brief.txt");
+	writeFileSync(briefFile, "Implement P1 for the toy plan.");
+
+	const code = await runSpawn(
+		["--agent", "omp-coder", "--plan", PLAN, "--cwd", TOY, "--brief-file", briefFile, "--json"],
+		{
+			loadConfig: () => cfg,
+			getRunner: () => runner,
+			out: (l) => out.push(l),
+			err: (l) => err.push(l),
+		},
+	);
+	expect(code).toBe(0);
+	expect(err).toEqual([]);
+	expect(calls.map((c) => c.op)).toEqual(["start", "send", "read", "stop"]);
+
+	const startSpec = calls[0]!.arg as SpawnLaunchSpec;
+	expect(startSpec).toEqual({
+		name: "omp-coder",
+		kind: "omp",
+		cwd: TOY,
+		direction: "down",
+		startTimeoutMs: 30000,
+		args: ["--model", "zai/glm-5", "--no-skills"],
+		env: {
+			PROFILE_VAR: "yes",
+			NEURASTREAM_ROLE: "sub",
+			NEURASTREAM_AGENT_ID: "omp-coder",
+			NEURASTREAM_PLAN: PLAN,
+		},
+	});
+
+	const payload = JSON.parse(out[0]!) as {
+		ok: boolean;
+		name: string;
+		paneId: string;
+		keptPane: boolean;
+		output: string;
+	};
+	expect(payload).toMatchObject({
+		ok: true,
+		name: "omp-coder",
+		paneId: "w1:p42",
+		keptPane: false,
+		output: "P1 complete: all tests pass",
+	});
+});
+
+test("neurastream spawn: --no-wait and --keep-pane leave pane open; blocked state exits 1", async () => {
+	// --no-wait keeps pane open and skips read/stop
+	const cfgAsync = setupSandbox();
+	const asyncRun = fakeRunner();
+	const asyncOut: string[] = [];
+	const asyncCode = await runSpawn(
+		["--agent", "omp-coder", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1", "--no-wait", "--json"],
+		{
+			loadConfig: () => cfgAsync,
+			getRunner: () => asyncRun.runner,
+			out: (l) => asyncOut.push(l),
+			err: () => {},
+		},
+	);
+	expect(asyncCode).toBe(0);
+	expect(asyncRun.calls.map((c) => c.op)).toEqual(["start", "send"]);
+	expect(JSON.parse(asyncOut[0]!).keptPane).toBe(true);
+
+	// --keep-pane waits and reads, skips stop
+	const cfgKeep = setupSandbox();
+	const keepRun = fakeRunner({ readOutput: "kept output" });
+	const keepOut: string[] = [];
+	const keepCode = await runSpawn(
+		["--agent", "omp-coder", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1", "--keep-pane"],
+		{
+			loadConfig: () => cfgKeep,
+			getRunner: () => keepRun.runner,
+			out: (l) => keepOut.push(l),
+			err: () => {},
+		},
+	);
+	expect(keepCode).toBe(0);
+	expect(keepRun.calls.map((c) => c.op)).toEqual(["start", "send", "read"]);
+	expect(keepOut).toEqual(["kept output"]);
+
+	// blocked state exits 1 and keeps pane open for inspection/unblocking
+	const cfgBlocked = setupSandbox();
+	const blockedRun = fakeRunner({ sendState: "blocked", readOutput: "Allow command? [y/N]" });
+	const blockedOut: string[] = [];
+	const blockedCode = await runSpawn(
+		["--agent", "omp-coder", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1", "--json"],
+		{
+			loadConfig: () => cfgBlocked,
+			getRunner: () => blockedRun.runner,
+			out: (l) => blockedOut.push(l),
+			err: () => {},
+		},
+	);
+	expect(blockedCode).toBe(1);
+	expect(blockedRun.calls.map((c) => c.op)).toEqual(["start", "send", "read"]);
+	expect(JSON.parse(blockedOut[0]!)).toMatchObject({ ok: false, blocked: true, status: "blocked", keptPane: true });
+});
+
+test("neurastream spawn list, read, and stop management subcommands", async () => {
+	const cfg = setupSandbox();
+	const { runner, calls } = fakeRunner({ readOutput: "line 1\nline 2\n" });
+	const out: string[] = [];
+
+	expect(await runSpawn(["list", "--json"], { loadConfig: () => cfg, getRunner: () => runner, out: (l) => out.push(l), err: () => {} })).toBe(0);
+	expect(JSON.parse(out.at(-1)!)).toEqual([{ name: "omp-coder", kind: "omp", paneId: "w1:p42", state: "working", cwd: TOY }]);
+
+	out.length = 0;
+	expect(
+		await runSpawn(["read", "omp-coder", "--lines", "40"], {
+			loadConfig: () => cfg,
+			getRunner: () => runner,
+			out: (l) => out.push(l),
+			err: () => {},
+		}),
+	).toBe(0);
+	expect(out).toEqual(["line 1\nline 2"]);
+
+	out.length = 0;
+	expect(await runSpawn(["stop", "w1:p42"], { loadConfig: () => cfg, getRunner: () => runner, out: (l) => out.push(l), err: () => {} })).toBe(0);
+	expect(out).toEqual(["stopped w1:p42"]);
+
+	expect(calls).toEqual([
+		{ op: "list" },
+		{ op: "read", arg: { target: "omp-coder", readOpts: { lines: 40 } } },
+		{ op: "stop", arg: "w1:p42" },
+	]);
+});
+
+test("omp before_subagent_spawn blocks native task tool under HERDR_ENV=1 unless profile uses runner: native", () => {
+	const cfg = setupSandbox();
+	cfg.spawn.profiles["native-scout"] = { harness: "omp", runner: "native" };
+	writeFileSync(cfg.paths.subagents, "## Allowed\n- `omp-coder`\n- `native-scout`\n");
+
+	const handlers = new Map<string, (...args: unknown[]) => unknown>();
+	const host: ExtensionHost = {
+		on(event, cb) {
+			handlers.set(event, cb);
+		},
+		registerCommand() {},
+		sendUserMessage() {},
+		sendMessage() {},
+	};
+	createOmpAdapter(host, cfg, () => cfg);
+	const spawnHandler = handlers.get("before_subagent_spawn")!;
+
+	const prevHerdr = process.env.HERDR_ENV;
+	process.env.HERDR_ENV = "1";
+	try {
+		const blocked = spawnHandler({ agent: "omp-coder", invocationKind: "task" }, {}) as { block?: boolean; reason?: string } | undefined;
+		expect(blocked?.block).toBe(true);
+		expect(blocked?.reason).toContain("neurastream spawn --agent omp-coder");
+
+		const allowedNative = spawnHandler({ agent: "native-scout", invocationKind: "task" }, {});
+		expect(allowedNative).toBeUndefined();
+	} finally {
+		if (prevHerdr === undefined) delete process.env.HERDR_ENV;
+		else process.env.HERDR_ENV = prevHerdr;
+	}
+});
+
+test("parseMainArgs parses --harness forms, stops at --, and rejects missing values", () => {
+	expect(parseMainArgs([])).toEqual({ rest: [] });
+	expect(parseMainArgs(["--model", "sonnet", "hello"])).toEqual({ rest: ["--model", "sonnet", "hello"] });
+	expect(parseMainArgs(["--harness", "claude", "--model", "sonnet"])).toEqual({
+		harness: "claude",
+		rest: ["--model", "sonnet"],
+	});
+	expect(parseMainArgs(["--harness=codex", "--full-auto"])).toEqual({
+		harness: "codex",
+		rest: ["--full-auto"],
+	});
+	// Last --harness before `--` wins, and `--` stops option scanning verbatim
+	expect(parseMainArgs(["--harness", "agy", "--harness=claude", "--", "--harness", "omp", "--flag"])).toEqual({
+		harness: "claude",
+		rest: ["--", "--harness", "omp", "--flag"],
+	});
+	expect(parseMainArgs(["--harness"])).toEqual({ error: "--harness requires a value" });
+	expect(parseMainArgs(["--harness="])).toEqual({ error: "--harness requires a value" });
+	expect(parseMainArgs(["--harness", "--model"])).toEqual({ error: "--harness requires a value" });
+});
+
+test("runMain selects adapter from --harness or cfg.harness, forwards args, and returns 2 on invalid input", async () => {
+	const cfg = setupSandbox("harness: omp\n");
+	const launched: { name: string; args: string[]; cfgHarness: string }[] = [];
+	const errors: string[] = [];
+
+	const fakeGetAdapter = (c?: Pick<Config, "harness">): HarnessAdapter => {
+		const real = getAdapter(c);
+		return {
+			...real,
+			async launchMain(args: string[], effectiveCfg: Config): Promise<number> {
+				launched.push({ name: real.name, args, cfgHarness: effectiveCfg.harness });
+				return 0;
+			},
+		};
+	};
+
+	expect(
+		await runMain(["--harness", "claude", "--model", "claude-sonnet-4-6", "--", "--harness", "ignored"], {
+			loadConfig: () => cfg,
+			getAdapter: fakeGetAdapter,
+			err: (l) => errors.push(l),
+		}),
+	).toBe(0);
+	expect(launched).toEqual([
+		{ name: "claude", args: ["--model", "claude-sonnet-4-6", "--", "--harness", "ignored"], cfgHarness: "claude" },
+	]);
+	expect(errors).toEqual([]);
+
+	// Without --harness, falls back to cfg.harness
+	launched.length = 0;
+	expect(
+		await runMain(["--continue"], {
+			loadConfig: () => ({ ...cfg, harness: "codex" }),
+			getAdapter: fakeGetAdapter,
+			err: (l) => errors.push(l),
+		}),
+	).toBe(0);
+	expect(launched).toEqual([{ name: "codex", args: ["--continue"], cfgHarness: "codex" }]);
+
+	// Missing --harness value -> exit 2
+	errors.length = 0;
+	expect(await runMain(["--harness"], { loadConfig: () => cfg, getAdapter: fakeGetAdapter, err: (l) => errors.push(l) })).toBe(2);
+	expect(errors[0]).toContain("--harness requires a value");
+
+	// Unknown harness -> exit 2
+	errors.length = 0;
+	expect(
+		await runMain(["--harness", "nope"], { loadConfig: () => cfg, getAdapter: fakeGetAdapter, err: (l) => errors.push(l) }),
+	).toBe(2);
+	expect(errors[0]).toContain('unknown harness "nope"');
+
+	expect(helpText()).toContain("neurastream main [--harness <omp|agy|claude|codex>] [args]");
+});

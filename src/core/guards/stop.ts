@@ -197,9 +197,10 @@ export function checkStop(e: StopEvent, cfg: Config): Decision {
 	// running subagent's brief names it (staffing ∩ live ledger); unrelated live subagents release
 	// nothing. Valve (20261031_2320): like the incident block above, empty stops count toward
 	// cfg.guards.idle_stops; a stop with calls in between resets the count and re-locks.
+	const liveAll = [...new Set([...liveSubagents(e.ledgerText), ...(e.liveAgents ?? [])])];
 	const locked = q.activePlans(cfg.paths).filter(p => p.status === "open" && q.autoCloseCandidate(p) && q.lastCloseFailed(p.file, cfg.paths));
 	if (locked.length) {
-		const staffed = staffedPlans(readStaffing(cfg.paths), liveSubagents(e.ledgerText));
+		const staffed = staffedPlans(readStaffing(cfg.paths), liveAll);
 		const unworked = locked.filter(s => !staffed.includes(s.file));
 		if (unworked.length) {
 			if (state.callsSinceStop === 0) state.idleStops++;
@@ -222,9 +223,8 @@ export function checkStop(e: StopEvent, cfg: Config): Decision {
 		}
 	}
 	if (open.length === 0) return { ...ALLOW, state };
-	const live = liveSubagents(e.ledgerText);
-	if (live.length > 0) {
-		log(cfg.paths.guard_log, `ALLOW stop: live subagents: ${live.join(", ")}`);
+	if (liveAll.length > 0) {
+		log(cfg.paths.guard_log, `ALLOW stop: live subagents: ${liveAll.join(", ")}`);
 		return { ...ALLOW, state };
 	}
 	if (state.callsSinceStop === 0) state.idleStops++;

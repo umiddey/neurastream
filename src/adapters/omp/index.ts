@@ -37,6 +37,7 @@ import { readPressure } from "../../core/pressure.ts";
 import * as q from "../../core/queue/lib.ts";
 import { burdenRule, repoRules, rulesChanged } from "../../core/repo-rules.ts";
 import { notePath, ownerText, spawnRefusal } from "../../core/rollover.ts";
+import { resolveSpawnProfile } from "../../core/runner.ts";
 import { loadKnownSecrets, redactSecrets, redactSummary } from "../../core/secret-redact.ts";
 import { realTailscale } from "../../core/tailscale.ts";
 import { remoteStoreFor } from "../../core/team-client.ts";
@@ -268,7 +269,7 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 	// P2 d: the first seam — a mode fact another writer left behind is reverted before any handler runs.
 	cfg = freshPlannerConfig(freshConfig);
 	const getCfg = (): Config => cfg;
-	seedInboxFloor(cfg);
+	if (process.env.NEURASTREAM_ROLE !== "sub") seedInboxFloor(cfg);
 	// Main's rules ride its system prompt each turn; they are never written into the owner's AGENTS.md.
 	const mainRules = renderBlock(cfg);
 
@@ -527,7 +528,9 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 			// A subagent's first turn is the only one carrying its brief, and the plan the brief
 			// names is the repo whose rules it needs — the same index match the plan gate makes.
 			const plans = q.readIndex(cfg.paths.queue_index);
-			const content = unhanded(asString(c.id) || "sub", plans.find(file => prompt.includes(file)) ?? null);
+			const envPlan = process.env.NEURASTREAM_PLAN;
+			const matchedPlan = plans.find(file => prompt.includes(file)) ?? (envPlan && plans.includes(envPlan) ? envPlan : null);
+			const content = unhanded(asString(c.id) || "sub", matchedPlan);
 			return content ? { message: { customType: "main-guard.rules", content, display: false } } : undefined;
 		}
 		rateLimit.onOwnerPrompt();
@@ -570,6 +573,15 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 			return { block: true, reason: `main-guard: agent "${agent}" is not in "## Allowed" of ${cfg.paths.subagents}.` };
 		if (kind !== "task")
 			return { block: true, reason: "main-guard: spawn implementers with the task tool (the plan gate checks its brief)." };
+		if (process.env.HERDR_ENV === "1") {
+			const profile = resolveSpawnProfile(agent, cfg);
+			if (profile.runner !== "native") {
+				return {
+					block: true,
+					reason: `main-guard: "${agent}" is configured for runner "${profile.runner}" (harness "${profile.harness}"). Spawn it via bash: neurastream spawn --agent ${agent} --plan <plan.md> --cwd <worktree> --brief "<brief>"`,
+				};
+			}
+		}
 		return undefined;
 	});
 
@@ -965,7 +977,8 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 	});
 
 	pi.on("session_shutdown", (_e, ctx) => {
-		if (isMain(ctx) && cfg.recall.topics_model !== "") {
+		if (!isMain(ctx)) return;
+		if (cfg.recall.topics_model !== "") {
 			spawnTopics(cfg, ctx, ["recall", "topics", "--close"]);
 		}
 		// omp is really shutting down: the exit-grace fallback must not fire. A clean shutdown is also
@@ -1008,10 +1021,9 @@ export function reset(): void {
 
 /** package.json omp.extensions entry. */
 export default function ompExtension(pi: ExtensionHost): void {
-	// The one switch (MAIN_ENV): plain `omp` runs nothing of neurastream — no hook, no command,
-	// no config read. `neurastream main` sets it for its child (launch.ts), so anything the Main
-	// session spawns inherits it and stays guarded.
-	if (process.env[MAIN_ENV] !== "1") return;
+	// The switches: `neurastream main` sets MAIN_ENV=1, while an external runner spawning an omp
+	// helper sets NEURASTREAM_ROLE=sub. Plain `omp` sets neither and runs nothing of neurastream.
+	if (process.env[MAIN_ENV] !== "1" && process.env.NEURASTREAM_ROLE !== "sub") return;
 	const initial = loadConfig();
 	createOmpAdapter(pi, initial, reloadingConfig(initial, configFile(), () => loadConfig(), line => adapterLog(initial, line)));
 }

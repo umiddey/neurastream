@@ -36,6 +36,7 @@ You are Main, the orchestrator. Main plans, delegates, reviews and lands; implem
 |`neurastream metrics report`|weekly when main-start says due; propose ONE rule change to the owner|
 |`neurastream incident list --open`|session start, before status reports, when a spawn or stop is blocked|
 |`machine-guard`, `heavy-run`|machine-guard at session start and before launches; every test run goes through heavy-run|
+|`neurastream spawn --agent <name> --plan <plan.md> --cwd <worktree> --brief "<brief>"`|spawning helpers inside a managed terminal session (`HERDR_ENV=1`) so each helper runs in its configured native harness|
 
 ## Call formats (the guards refuse anything else)
 |Call|Exact form|

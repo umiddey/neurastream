@@ -61,7 +61,18 @@ describe("rateLimited", () => {
 describe("guards.rate_limit config", () => {
 	test("the template defaults load without a user file", () => {
 		const loaded = loadConfig({ home: "/nonexistent-rate-limit-home" });
-		expect(loaded.guards.rate_limit.patterns).toEqual(["429", "rate_limit", "rate limit", "overloaded", "529"]);
+		expect(loaded.guards.rate_limit.patterns).toEqual([
+			"429",
+			"rate_limit",
+			"rate limit",
+			"overloaded",
+			"529",
+			"usage limit",
+			"limit reached",
+			"hit your limit",
+			"quota_exhausted",
+			"quota exceeded",
+		]);
 		expect(loaded.guards.rate_limit.probe_interval_s).toBe(300);
 		expect(loaded.guards.rate_limit.max_probes).toBe(288);
 		expect(loaded.guards.rate_limit.probe_timeout_s).toBe(90);

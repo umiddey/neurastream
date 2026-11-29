@@ -25,7 +25,9 @@ import { wipSnapshot } from "../core/wip-snapshot.ts";
 import { withHeartbeat } from "../core/heartbeat.ts";
 import { runtime } from "./runtime.ts";
 import { claimCli } from "./claim.ts";
-import { getAdapter } from "../adapters/index.ts";
+import { allAdapters, getAdapter, type HarnessAdapter } from "../adapters/index.ts";
+import { MultiRunSource, type RunSource } from "../core/adapter.ts";
+import { ConfigError, loadConfig, type Config } from "../core/config.ts";
 
 export const PORTED = [
 	"agent-score",
@@ -79,19 +81,120 @@ function runCliDoctor(): Promise<string> {
 	return promise;
 }
 
-export async function runMain(args: string[]): Promise<number> {
-	const cfg = runtime().cfg;
-	return getAdapter(cfg).launchMain(args, cfg);
+/**
+ * Builds a combined `RunSource` with the primary configured adapter first followed by all other
+ * registered adapters so ledger and score commands see runs across harnesses while preserving
+ * primary `mainSession()` delegation.
+ *
+ * Args:
+ *     cfg (Config): Loaded neurastream configuration
+ *
+ * Returns:
+ *     RunSource: Merged RunSource across registered adapters
+ */
+function combinedRunSource(cfg: Config): RunSource {
+	const primary = getAdapter(cfg);
+	const others = allAdapters().filter((a) => a.name !== primary.name);
+	return new MultiRunSource([primary, ...others].map((a) => a.runSource(cfg)));
+}
+
+/** Injectable seams for `runMain` tests. */
+export interface MainDeps {
+	loadConfig?: () => Config;
+	getAdapter?: (cfg?: Pick<Config, "harness">) => HarnessAdapter;
+	err?: (line: string) => void;
+}
+
+/**
+ * Splits `--harness <name>` / `--harness=<name>` from `neurastream main` arguments, stopping
+ * option scanning at `--` and forwarding all remaining arguments verbatim to `launchMain`.
+ *
+ * Args:
+ *     args (string[]): Raw CLI arguments passed to `neurastream main`
+ *
+ * Returns:
+ *     { harness?: string; rest: string[] } | { error: string }: Parsed harness override and forwarded args, or a syntax error
+ */
+export function parseMainArgs(args: string[]): { harness?: string; rest: string[] } | { error: string } {
+	let harness: string | undefined;
+	const rest: string[] = [];
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i] ?? "";
+		if (arg === "--") {
+			rest.push(...args.slice(i));
+			break;
+		}
+		if (arg === "--harness") {
+			const next = args[i + 1];
+			if (next === undefined || !next.trim() || next.startsWith("-")) {
+				return { error: "--harness requires a value" };
+			}
+			harness = next;
+			i++;
+			continue;
+		}
+		if (arg.startsWith("--harness=")) {
+			const val = arg.slice("--harness=".length);
+			if (!val.trim()) return { error: "--harness requires a value" };
+			harness = val;
+			continue;
+		}
+		rest.push(arg);
+	}
+	return harness !== undefined ? { harness, rest } : { rest };
+}
+
+/**
+ * Launches Main in the harness selected by `--harness` (or `cfg.harness`), forwarding remaining flags verbatim.
+ *
+ * Args:
+ *     args (string[]): CLI arguments passed after `neurastream main`
+ *     deps (MainDeps): Optional injectable seams for testing
+ *
+ * Returns:
+ *     Promise<number>: Process exit code (2 on missing `--harness` value or unknown harness)
+ */
+export async function runMain(args: string[], deps: MainDeps = {}): Promise<number> {
+	const errLog = deps.err ?? ((line: string) => console.error(line));
+	const parsed = parseMainArgs(args);
+	if ("error" in parsed) {
+		errLog(`neurastream main: ${parsed.error}`);
+		return 2;
+	}
+	const resolveAdapter = deps.getAdapter ?? getAdapter;
+	if (parsed.harness !== undefined) {
+		try {
+			resolveAdapter({ harness: parsed.harness });
+		} catch (err) {
+			errLog(err instanceof Error ? err.message : String(err));
+			return 2;
+		}
+	}
+	let cfg: Config;
+	try {
+		cfg = (deps.loadConfig ?? (() => loadConfig()))();
+	} catch (err) {
+		errLog(err instanceof ConfigError ? err.message : String(err));
+		return 1;
+	}
+	let adapter: HarnessAdapter;
+	try {
+		adapter = resolveAdapter(parsed.harness ? { harness: parsed.harness } : cfg);
+	} catch (err) {
+		errLog(err instanceof Error ? err.message : String(err));
+		return 2;
+	}
+	return adapter.launchMain(parsed.rest, { ...cfg, harness: adapter.name });
 }
 
 export async function runPorted(cmd: string, args: string[]): Promise<number> {
 	const rt = runtime();
 	switch (cmd) {
 		case "agent-score":
-			return agentScore(args, rt.cfg, rt.source, getAdapter(rt.cfg).scoreTraces(rt.cfg));
+			return agentScore(args, rt.cfg, combinedRunSource(rt.cfg), getAdapter(rt.cfg).scoreTraces(rt.cfg));
 		case "agent-ledger":
 			if (args.includes("--cap")) syncHarnessOut(rt.cfg, getAdapter(rt.cfg).providers(rt.cfg));
-			return agentLedger(args, rt.cfg, rt.source);
+			return agentLedger(args, rt.cfg, combinedRunSource(rt.cfg));
 		case "brief-lint":
 			return briefLint(args, rt.cfg);
 		case "oc-run":

@@ -376,8 +376,12 @@ export function ompRunSource(root: string, cfg: Config): RunSource {
 	};
 }
 
+function ompSessionsRoot(cfg: Config): string {
+	return ((!cfg.adapter?.name || cfg.adapter.name === "omp") && cfg.adapter?.sessions) || join(cfg.paths.home, ".omp", "agent", "sessions");
+}
+
 export function defaultRunSource(cfg: Config): RunSource {
-	return ompRunSource(cfg.adapter?.sessions || join(cfg.paths.home, ".omp", "agent", "sessions"), cfg);
+	return ompRunSource(ompSessionsRoot(cfg), cfg);
 }
 
 /** The text of a user message: a string, or the text parts joined. */
@@ -444,7 +448,7 @@ export function ompOwnerTurns(root: string, since: number): OwnerTurn[] {
 }
 
 export function defaultOwnerTurns(cfg: Config, since: number): OwnerTurn[] {
-	return ompOwnerTurns(cfg.adapter?.sessions || join(cfg.paths.home, ".omp", "agent", "sessions"), since);
+	return ompOwnerTurns(ompSessionsRoot(cfg), since);
 }
 
 /**

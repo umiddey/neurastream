@@ -12,7 +12,7 @@ import { nowSec } from "../core/clock.ts";
 import { postReply } from "../core/notify.ts";
 import { log } from "../core/guards.ts";
 import { loadKnownSecrets, redactSecrets, redactSummary } from "../core/secret-redact.ts";
-import { getAdapter } from "../adapters/index.ts";
+import { getAdapter, type HarnessAdapter } from "../adapters/index.ts";
 import { GUARD_USAGE, runGuard } from "./guard.ts";
 import { runInit } from "./init.ts";
 import { realSetupDeps, runSetup } from "./setup.ts";
@@ -38,6 +38,7 @@ import { allowAgents, denyAgents, invalidSlugs } from "../core/subagents.ts";
 import { runLabels } from "./labels.ts";
 import { runRules } from "./rules.ts";
 import { runDiffCheck } from "./diff-check.ts";
+import { runSpawn } from "./spawn.ts";
 
 const BINS = [
 	"agent-score",
@@ -75,8 +76,10 @@ export function helpText(): string {
 		"  neurastream setup [--yes]",
 		"                                guided first run: detect this machine, ask in groups, install, doctor",
 		"                                (--yes: take the detected settings without asking)",
-		"  neurastream adapter install omp",
-		"                                link the omp extension under this HOME",
+		"  neurastream adapter install <omp|agy|claude|codex>",
+		"                                link the omp extension or install harness hooks under this HOME",
+		"  neurastream adapter hook <name> <event>",
+		"                                translate native harness hook stdin/stdout to neurastream guards",
 		"  neurastream uninstall [--purge] [--yes]",
 		"                                inverse of init/install: removes our bins, the plugin link,",
 		"                                template-identical pins and the AGENTS.md block (--purge adds",
@@ -111,7 +114,12 @@ export function helpText(): string {
 		"                                `off --purge` also deletes graphify-out/ and uninstalls graphifyy",
 		"  neurastream guard <event> --json",
 		`                                (${GUARD_USAGE.slice(GUARD_USAGE.indexOf("(") + 1, -1)})`,
-		"  neurastream main [args]       run omp under the launcher (automatic session rollover)",
+		"  neurastream main [--harness <omp|agy|claude|codex>] [args]",
+		"                                run Main under the chosen or configured harness (omp includes automatic session rollover)",
+		"  neurastream spawn --agent <profile> [--plan <path>] [--cwd <dir>] (--brief <text> | --brief-file <path>) [--no-wait] [--keep-pane] [--json]",
+		"                                spawn a guarded subagent in a managed runner pane",
+		"  neurastream spawn list | read <target> | stop <pane_id>",
+		"                                inspect or stop runner-managed helper panes",
 		"  neurastream metrics <cmd>     self-metrics: report, features, releases, ci, false-alarm, rule (see README)",
 		"  neurastream pressure          machine pressure now: level, the sample, the line Main would read",
 		"  neurastream incident <cmd>    incidents Main must act on: list, add, plan, dismiss (see README)",
@@ -194,7 +202,21 @@ export async function run(cmd: string, args: string[]): Promise<number> {
 	if (cmd === "pages") return runPages(args);
 	if (cmd === "notes") return runNotes(args);
 	if (cmd === "diagram") return runDiagram(args);
-	if (cmd === "adapter") return getAdapter().install(args);
+	if (cmd === "adapter") {
+		if (args[0] === "hook") {
+			return runAdapterHook(args.slice(1));
+		}
+		if (args[0] === "install" && args.length === 2 && args[1]) {
+			try {
+				return getAdapter({ harness: args[1] }).install(args);
+			} catch (err) {
+				console.error(err instanceof Error ? err.message : String(err));
+				return 2;
+			}
+		}
+		return getAdapter().install(args);
+	}
+	if (cmd === "spawn") return runSpawn(args);
 	if (cmd === "setup") return runSetup(args, realSetupDeps(async () => runNotify(["test"])));
 	if (cmd === "config" && ["set", "get", "list"].includes(args[0] ?? "")) return runConfigKeys(args);
 	if (cmd === "wip") return runWip(args);
@@ -211,13 +233,14 @@ export async function run(cmd: string, args: string[]): Promise<number> {
 	}
 	if (cmd === "doctor") {
 		for (const warning of pagesDoctor()) console.warn(`warning: ${warning}`);
+		let cfg: Config | undefined;
 		try {
-			const cfg = loadConfig();
+			cfg = loadConfig();
 			const was = enforceReadOnlyIndex(cfg.paths.queue_index);
 			if (was) console.warn(`warning: ${cfg.paths.queue_index} — was ${was}, set 0444 (the plan index is read-only on disk)`);
 			console.log(watchDoctorLine(watchHealth(cfg, Date.now())));
 		} catch {} // a broken config is doctor's own report; the adapter doctor names it
-		return getAdapter().doctor();
+		return getAdapter(cfg).doctor();
 	}
 	if (cmd === "notify") return runNotify(args);
 	if (cmd === "redact") return runRedact(args);
@@ -497,4 +520,54 @@ function runAgents(args: string[]): number {
 	}
 	console.log(`file: ${file}`);
 	return 0;
+}
+
+/**
+ * Translates a native harness hook invocation (`neurastream adapter hook <name> <event>`)
+ * using a fast-path no-op when neither `NEURASTREAM_ROLE=sub` nor `NEURASTREAM_MAIN_LAUNCHER=1` is active.
+ *
+ * Args:
+ *     args (string[]): Command arguments (`[<name>, <event>]`)
+ *
+ * Returns:
+ *     number: Process exit code returned by the adapter hook handler
+ */
+function runAdapterHook(args: string[]): number {
+	const [name, event] = args;
+	if (args.length !== 2 || !name || !event) {
+		console.error("usage: neurastream adapter hook <name> <event>");
+		return 2;
+	}
+	let adapter: HarnessAdapter;
+	try {
+		adapter = getAdapter({ harness: name });
+	} catch (err) {
+		console.error(err instanceof Error ? err.message : String(err));
+		return 2;
+	}
+	if (!adapter.handleHook) {
+		console.error(`adapter "${name}" does not support hook handling`);
+		return 2;
+	}
+	const active = process.env.NEURASTREAM_ROLE === "sub" || process.env.NEURASTREAM_MAIN_LAUNCHER === "1";
+	const subUserPrompt = event === "user-prompt" && process.env.NEURASTREAM_ROLE === "sub";
+	let res: { code: number; stdout: string };
+	if (!active || subUserPrompt) {
+		res = adapter.handleHook(event, "", undefined, process.env);
+	} else {
+		let stdinText = "";
+		try {
+			stdinText = readFileSync(0, "utf8");
+		} catch {}
+		let cfg: Config;
+		try {
+			cfg = loadConfig();
+		} catch (err) {
+			console.error(err instanceof ConfigError ? err.message : String(err));
+			return 1;
+		}
+		res = adapter.handleHook(event, stdinText, cfg, process.env);
+	}
+	if (res.stdout) process.stdout.write(res.stdout.endsWith("\n") ? res.stdout : `${res.stdout}\n`);
+	return res.code;
 }

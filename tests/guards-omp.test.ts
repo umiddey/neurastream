@@ -122,7 +122,7 @@ queue:
 // sandbox config.yml in the child: env beats config.
 // The launcher flag is what `neurastream main` sets; without it the extension registers nothing.
 function envFor(): NodeJS.ProcessEnv {
-	const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("QUEUE_")));
+	const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("QUEUE_") && !k.startsWith("HERDR_")));
 	return { ...env, HOME, QUEUE_CLOSE_BIN: join(HOME, "close-stub"), NEURASTREAM_MAIN_LAUNCHER: "1" };
 }
 

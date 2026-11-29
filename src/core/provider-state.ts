@@ -13,7 +13,9 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path";
 import type { Config } from "./config.ts";
 import { nowSec, strftime } from "./clock.ts";
-import { parseWhen, wallToEpoch } from "./reset-time.ts";
+import { allowedAgents } from "./queue/lib.ts";
+import { parseWhen, wallToEpoch, type WallTime } from "./reset-time.ts";
+import { SPAWN_ROLES, type SpawnRole } from "./runner.ts";
 
 /** One recorded out-until: `until`/`at` are epoch seconds. */
 export interface OutRecord {
@@ -126,35 +128,420 @@ export function pinModel(cfg: Config, agent: string): string | null {
 }
 
 /**
- * The first reset time a text names, as epoch seconds, or null when it names none we can trust.
- * Reuses parseWhen/wallToEpoch: the wall time comes from capture group 1, the zone from group 2
- * when the text names one (Z/UTC/GMT, ±HH:MM) and `rule.zone` otherwise. reset-time.ts cannot
- * grow an export for this (the plan freezes that file), so the ±HH:MM arithmetic sits here.
+ * Resolves an agent's provider from `spawn.profiles[agent].provider`, falling back to the
+ * provider prefix of its pin file's `model:` line when unconfigured.
+ *
+ * Args:
+ *     cfg (Config): Loaded configuration
+ *     agent (string): Agent or profile name
+ *
+ * Returns:
+ *     string | null: Provider slug, or null when neither profile nor pin names one
  */
-export function resetEpochFromText(text: string, rule: { pattern: string; zone: string }): number | null {
-	let pattern: RegExp;
+export function agentProvider(cfg: Config, agent: string): string | null {
+	const explicit = cfg.spawn.profiles[agent]?.provider?.trim();
+	if (explicit) return explicit;
+	return providerOfModel(pinModel(cfg, agent));
+}
+
+/**
+ * Resolves an agent's functional role from `spawn.profiles[agent].role`, defaulting to
+ * `"reviewer"` when listed in `review.agents` and `"implementer"` otherwise.
+ *
+ * Args:
+ *     cfg (Config): Loaded configuration
+ *     agent (string): Agent or profile name
+ *
+ * Returns:
+ *     SpawnRole: Resolved role (`"implementer" | "planner" | "reviewer"`)
+ */
+export function agentRole(cfg: Config, agent: string): SpawnRole {
+	const explicit = cfg.spawn.profiles[agent]?.role;
+	if (explicit) return explicit;
+	return cfg.review.agents.includes(agent) ? "reviewer" : "implementer";
+}
+
+function reachableAgentsByRole(cfg: Config, now: number): { byRole: Record<SpawnRole, string[]>; hasSignal: boolean } {
+	const byRole: Record<SpawnRole, string[]> = {
+		implementer: [],
+		planner: [],
+		reviewer: [],
+	};
+	const candidates = [...new Set([...cfg.ledger.prefer, ...Object.keys(cfg.spawn.profiles)])];
+	if (candidates.length === 0) return { byRole, hasSignal: false };
+	const allowed = allowedAgents(cfg.paths.subagents);
+	let hasSignal = false;
+	for (const agent of candidates) {
+		if (allowed.size > 0 && !allowed.has(agent)) continue;
+		const profile = cfg.spawn.profiles[agent];
+		const provider = agentProvider(cfg, agent);
+		const explicitRole = profile?.role;
+		if (provider === null && explicitRole === undefined) continue;
+		hasSignal = true;
+		if (provider !== null && outUntil(cfg, provider, now) !== null) continue;
+		byRole[agentRole(cfg, agent)].push(agent);
+	}
+	return { byRole, hasSignal };
+}
+
+/**
+ * Returns currently reachable agents for a given role in `ledger.prefer` order followed by
+ * remaining configured profiles, excluding agents whose provider is currently recorded out.
+ *
+ * Args:
+ *     cfg (Config): Loaded configuration
+ *     role (SpawnRole): Target role (`"implementer" | "planner" | "reviewer"`)
+ *     now (number): Current unix epoch seconds
+ *
+ * Returns:
+ *     string[]: Reachable agent names for the role
+ */
+export function reachableAgentsForRole(cfg: Config, role: SpawnRole, now: number = nowSec()): string[] {
+	return reachableAgentsByRole(cfg, now).byRole[role];
+}
+
+/**
+ * Formats a single summary line of currently reachable agents grouped by role
+ * (`implementer`, `planner`, `reviewer`) in `ledger.prefer` order followed by configured profiles.
+ * Returns null when no profile or `ledger.prefer` entry defines a provider or role, or none are reachable.
+ *
+ * Args:
+ *     cfg (Config): Loaded configuration
+ *     now (number): Current unix epoch seconds
+ *
+ * Returns:
+ *     string | null: Formatted `reachable: ...` line, or null when unavailable
+ */
+export function reachableAgentsLine(cfg: Config, now: number = nowSec()): string | null {
+	const { byRole, hasSignal } = reachableAgentsByRole(cfg, now);
+	if (!hasSignal) return null;
+	const parts: string[] = [];
+	for (const role of SPAWN_ROLES) {
+		if (byRole[role].length > 0) parts.push(`${role}: ${byRole[role].join(", ")}`);
+	}
+	if (parts.length === 0) return null;
+	return `reachable: ${parts.join(" · ")}`;
+}
+
+const HUMAN_MONTHS: Record<string, number> = {
+	jan: 1,
+	january: 1,
+	feb: 2,
+	february: 2,
+	mar: 3,
+	march: 3,
+	apr: 4,
+	april: 4,
+	may: 5,
+	jun: 6,
+	june: 6,
+	jul: 7,
+	july: 7,
+	aug: 8,
+	august: 8,
+	sep: 9,
+	sept: 9,
+	september: 9,
+	oct: 10,
+	october: 10,
+	nov: 11,
+	november: 11,
+	dec: 12,
+	december: 12,
+};
+
+const DURATION_UNITS_SEC: Record<string, number> = {
+	d: 86400,
+	day: 86400,
+	days: 86400,
+	h: 3600,
+	hr: 3600,
+	hrs: 3600,
+	hour: 3600,
+	hours: 3600,
+	m: 60,
+	min: 60,
+	mins: 60,
+	minute: 60,
+	minutes: 60,
+	s: 1,
+	sec: 1,
+	secs: 1,
+	second: 1,
+	seconds: 1,
+};
+
+const ISO_RESET_RE = /\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?)(?:\.\d+)?\s*(Z|[+-]\d{2}:?\d{2})(?![A-Za-z0-9])/i;
+const RELATIVE_RESET_RE =
+	/(?:^|[\s(,.:;])(?:in|after)\s*~?\s*((?:\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)(?=\d|\s|$|[,.;:!?)\]])(?:\s*,?\s*(?:and\s+)?|\s*)?)+)/i;
+const RELATIVE_TOKEN_RE = /(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)(?=\d|\s|$|[,.;:!?)\]])/gi;
+const HUMAN_RESET_RE =
+	/\b(?:resets?(?:\s+(?:at|on))?|try\s+again(?:\s+(?:at|on))?|available(?:\s+(?:again\s+)?(?:at|on))?)\s+(?:(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?(?:\s*(?:,|at)\s*|\s+))?(?:(\d{1,2})(?::(\d{2})(?::(\d{2}))?)?\s*(am|pm)\b|(\d{1,2}):(\d{2})(?::(\d{2}))?\b)(?:\s*\(\s*(Z|UTC|GMT|[+-]\d{2}:?\d{2}|[A-Z]{2,5}|[A-Za-z_]+(?:\/[A-Za-z0-9_+-]+)+)\s*\)|\s+(Z|UTC|GMT|[+-]\d{2}:?\d{2}|[A-Za-z_]+(?:\/[A-Za-z0-9_+-]+)+))?/i;
+
+/**
+ * Validates that a wall-clock tuple represents an existing calendar date and time.
+ *
+ * Args:
+ *     wall (WallTime): Wall-clock components to validate
+ *
+ * Returns:
+ *     boolean: True when calendar date and clock fields are in valid range
+ */
+function isValidWall(wall: WallTime): boolean {
+	if (wall.mo < 1 || wall.mo > 12 || wall.d < 1 || wall.d > 31) return false;
+	if (wall.h < 0 || wall.h > 23 || wall.mi < 0 || wall.mi > 59 || wall.s < 0 || wall.s > 59) return false;
+	const check = new Date(Date.UTC(wall.y, wall.mo - 1, wall.d, wall.h, wall.mi, wall.s));
+	return (
+		check.getUTCFullYear() === wall.y &&
+		check.getUTCMonth() === wall.mo - 1 &&
+		check.getUTCDate() === wall.d &&
+		check.getUTCHours() === wall.h &&
+		check.getUTCMinutes() === wall.mi &&
+		check.getUTCSeconds() === wall.s
+	);
+}
+
+/**
+ * Converts a wall-clock time in an explicit zone (UTC, GMT, Z, ±HH:MM offset, or IANA zone)
+ * to unix epoch seconds.
+ *
+ * Args:
+ *     wall (WallTime): Wall-clock components
+ *     zone (string): Zone identifier or numeric UTC offset
+ *
+ * Returns:
+ *     number | null: Unix epoch seconds, or null if the wall time or zone is invalid
+ */
+function zoneToEpoch(wall: WallTime, zone: string): number | null {
+	if (!isValidWall(wall)) return null;
+	const z = zone.trim();
+	const upper = z.toUpperCase();
+	try {
+		if (upper === "Z" || upper === "UTC" || upper === "GMT") return wallToEpoch(wall, "UTC");
+		const offset = /^([+-])(\d{2}):?(\d{2})$/.exec(z);
+		if (offset) {
+			const hh = Number(offset[2]);
+			const mm = Number(offset[3]);
+			if (hh > 23 || mm > 59) return null;
+			const minutes = (hh * 60 + mm) * (offset[1] === "+" ? 1 : -1);
+			return Math.floor((Date.UTC(wall.y, wall.mo - 1, wall.d, wall.h, wall.mi, wall.s) - minutes * 60_000) / 1000);
+		}
+		return wallToEpoch(wall, z);
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Resolves the wall-clock components at `epochSec` in the given zone or offset.
+ *
+ * Args:
+ *     epochSec (number): Unix epoch seconds
+ *     zone (string): Zone identifier or numeric UTC offset
+ *
+ * Returns:
+ *     WallTime | null: Wall-clock components in `zone`, or null if `zone` is invalid
+ */
+function wallInZone(epochSec: number, zone: string): WallTime | null {
+	const z = zone.trim();
+	const upper = z.toUpperCase();
+	try {
+		const offset = /^([+-])(\d{2}):?(\d{2})$/.exec(z);
+		if (offset) {
+			const hh = Number(offset[2]);
+			const mm = Number(offset[3]);
+			if (hh > 23 || mm > 59) return null;
+			const minutes = (hh * 60 + mm) * (offset[1] === "+" ? 1 : -1);
+			const d = new Date(Math.floor(epochSec) * 1000 + minutes * 60_000);
+			return {
+				y: d.getUTCFullYear(),
+				mo: d.getUTCMonth() + 1,
+				d: d.getUTCDate(),
+				h: d.getUTCHours(),
+				mi: d.getUTCMinutes(),
+				s: d.getUTCSeconds(),
+			};
+		}
+		const targetZone = upper === "Z" || upper === "UTC" || upper === "GMT" ? "UTC" : z;
+		const parts = new Intl.DateTimeFormat("en-US", {
+			timeZone: targetZone,
+			hourCycle: "h23",
+			year: "numeric",
+			month: "numeric",
+			day: "numeric",
+			hour: "numeric",
+			minute: "numeric",
+			second: "numeric",
+		}).formatToParts(new Date(Math.floor(epochSec) * 1000));
+		const get = (type: string): number => Number(parts.find(p => p.type === type)?.value);
+		return {
+			y: get("year"),
+			mo: get("month"),
+			d: get("day"),
+			h: get("hour"),
+			mi: get("minute"),
+			s: get("second"),
+		};
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Parses an ISO-8601 timestamp with explicit `Z` or `±HH:MM` offset into unix epoch seconds.
+ *
+ * Args:
+ *     text (string): Error or status text
+ *
+ * Returns:
+ *     number | null: Unix epoch seconds, or null when no valid ISO-8601 timestamp is present
+ */
+function parseIsoResetEpoch(text: string): number | null {
+	const m = ISO_RESET_RE.exec(text);
+	if (!m?.[1] || !m[2]) return null;
+	const wall = parseWhen(m[1]);
+	if (!wall) return null;
+	return zoneToEpoch(wall, m[2]);
+}
+
+/**
+ * Parses a relative reset duration (`in ~42091 min`, `in 2 hours 15 minutes`, `after 4h23m12s`,
+ * `after 90 seconds`) relative to `now`.
+ *
+ * Args:
+ *     text (string): Error or status text
+ *     now (number): Reference unix epoch seconds
+ *
+ * Returns:
+ *     number | null: Unix epoch seconds (`floor(now) + durationSeconds`), or null when none matched
+ */
+function parseRelativeResetEpoch(text: string, now: number): number | null {
+	const m = RELATIVE_RESET_RE.exec(text);
+	if (!m?.[1]) return null;
+	let totalSec = 0;
+	let matched = false;
+	for (const tok of m[1].matchAll(RELATIVE_TOKEN_RE)) {
+		const num = Number(tok[1]);
+		const unit = (tok[2] ?? "").toLowerCase();
+		const mult = DURATION_UNITS_SEC[unit];
+		if (!Number.isFinite(num) || !mult) continue;
+		totalSec += num * mult;
+		matched = true;
+	}
+	if (!matched || totalSec <= 0) return null;
+	return Math.floor(now) + Math.round(totalSec);
+}
+
+/**
+ * Parses human-readable 12h/24h reset strings with optional month/day/year and optional zone,
+ * defaulting to the local timezone and rolling time-only timestamps forward by one day when past `now`.
+ *
+ * Args:
+ *     text (string): Error or status text
+ *     now (number): Reference unix epoch seconds
+ *
+ * Returns:
+ *     number | null: Unix epoch seconds, or null when no valid human reset timestamp is present
+ */
+function parseHumanResetEpoch(text: string, now: number): number | null {
+	const m = HUMAN_RESET_RE.exec(text);
+	if (!m) return null;
+	const monthName = m[1];
+	const dayStr = m[2];
+	const yearStr = m[3];
+	const h12Str = m[4];
+	const mi12Str = m[5];
+	const s12Str = m[6];
+	const ampm = m[7];
+	const h24Str = m[8];
+	const mi24Str = m[9];
+	const s24Str = m[10];
+	const explicitZone = (m[11] ?? m[12])?.trim();
+
+	let h: number;
+	let mi: number;
+	let s: number;
+	if (ampm && h12Str) {
+		const rawH = Number(h12Str);
+		mi = mi12Str ? Number(mi12Str) : 0;
+		s = s12Str ? Number(s12Str) : 0;
+		if (rawH < 1 || rawH > 12 || mi > 59 || s > 59) return null;
+		const lower = ampm.toLowerCase();
+		h = lower === "am" ? (rawH === 12 ? 0 : rawH) : (rawH === 12 ? 12 : rawH + 12);
+	} else if (h24Str && mi24Str) {
+		h = Number(h24Str);
+		mi = Number(mi24Str);
+		s = s24Str ? Number(s24Str) : 0;
+		if (h > 23 || mi > 59 || s > 59) return null;
+	} else {
+		return null;
+	}
+
+	const zone = explicitZone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+	const nowWall = wallInZone(now, zone);
+	if (!nowWall) return null;
+
+	if (monthName && dayStr) {
+		const mo = HUMAN_MONTHS[monthName.toLowerCase()];
+		const d = Number(dayStr);
+		if (!mo) return null;
+		if (yearStr) {
+			return zoneToEpoch({ y: Number(yearStr), mo, d, h, mi, s }, zone);
+		}
+		const thisYear = zoneToEpoch({ y: nowWall.y, mo, d, h, mi, s }, zone);
+		if (thisYear !== null && now - thisYear <= 180 * 86400) return thisYear;
+		return zoneToEpoch({ y: nowWall.y + 1, mo, d, h, mi, s }, zone);
+	}
+
+	const todayEpoch = zoneToEpoch({ y: nowWall.y, mo: nowWall.mo, d: nowWall.d, h, mi, s }, zone);
+	if (todayEpoch === null) return null;
+	if (todayEpoch > now) return todayEpoch;
+	const nextDay = new Date(Date.UTC(nowWall.y, nowWall.mo - 1, nowWall.d + 1));
+	return zoneToEpoch(
+		{ y: nextDay.getUTCFullYear(), mo: nextDay.getUTCMonth() + 1, d: nextDay.getUTCDate(), h, mi, s },
+		zone,
+	);
+}
+
+/**
+ * Extracts the first rate-limit reset time from provider output/error text as unix epoch seconds.
+ * Checks in order: configured `rule.pattern` (defaulting bare timestamps to `rule.zone`),
+ * ISO-8601 timestamps with explicit `Z` or `±HH:MM` offsets, relative durations (`in`/`after`),
+ * and human 12h/24h clock/date reset phrases (defaulting bare times to local zone with +24h rollover).
+ *
+ * Args:
+ *     text (string): Provider output or error text
+ *     rule ({ pattern: string; zone: string }): Configured reset pattern and default zone
+ *     now (number): Reference unix epoch seconds for relative and time-only rollover calculations
+ *
+ * Returns:
+ *     number | null: Parsed reset unix epoch seconds, or null when no valid reset time is found
+ */
+export function resetEpochFromText(text: string, rule: { pattern: string; zone: string }, now: number = nowSec()): number | null {
+	let pattern: RegExp | null = null;
 	try {
 		pattern = new RegExp(rule.pattern);
 	} catch {
-		return null;
+		pattern = null;
 	}
-	const m = pattern.exec(text);
-	if (!m) return null;
-	const wall = m[1] ? parseWhen(m[1]) : null;
-	if (!wall) return null;
-	const zone = (m[2] ?? "").trim();
-	try {
-		if (!zone || zone === rule.zone) return wallToEpoch(wall, rule.zone);
-		if (zone === "Z" || zone === "UTC" || zone === "GMT") return wallToEpoch(wall, "UTC");
-		const offset = /^([+-])(\d{2}):?(\d{2})$/.exec(zone);
-		if (offset) {
-			const minutes = (Number(offset[2]) * 60 + Number(offset[3])) * (offset[1] === "+" ? 1 : -1);
-			return Math.floor((Date.UTC(wall.y, wall.mo - 1, wall.d, wall.h, wall.mi, wall.s) - minutes * 60_000) / 1000);
+	if (pattern) {
+		const m = pattern.exec(text);
+		if (m) {
+			const wall = m[1] ? parseWhen(m[1]) : null;
+			if (wall) {
+				const zone = (m[2] ?? "").trim();
+				if (zone && zone !== rule.zone) return zoneToEpoch(wall, zone);
+				const trailing = text.slice((m.index ?? 0) + m[0].length);
+				const parenZone = /^\(\s*(Z|UTC|GMT|[+-]\d{2}:?\d{2}|[A-Z]{2,5}|[A-Za-z_]+(?:\/[A-Za-z0-9_+-]+)+)\s*\)/.exec(trailing)?.[1];
+				if (parenZone) {
+					const explicitEpoch = zoneToEpoch(wall, parenZone);
+					if (explicitEpoch !== null) return explicitEpoch;
+				}
+				return zoneToEpoch(wall, rule.zone);
+			}
 		}
-		return wallToEpoch(wall, zone);
-	} catch {
-		return null;
 	}
+	return parseIsoResetEpoch(text) ?? parseRelativeResetEpoch(text, now) ?? parseHumanResetEpoch(text, now);
 }
 
 /** What a harness reports for one provider. `partial` is display-only and never an out-until. */

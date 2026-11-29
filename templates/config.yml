@@ -24,6 +24,15 @@ paths:
 # Which adapter (docs/adapter.md) serves runs, traces, launch, install and doctor.
 harness: omp   # the adapter that serves runs, traces, launch, install and doctor
 
+# Cross-harness helper spawn runner settings and per-agent profiles.
+spawn:
+  default_runner: herdr   # runner backend used when spawning helper panes
+  fallback_harness: ""   # optional fallback harness used if primary harness fails to start
+  direction: right   # split direction for new helper panes (right or down)
+  start_timeout_ms: 30000   # startup readiness timeout in milliseconds
+  timeout_ms: 600000   # default prompt and wait timeout in milliseconds
+  profiles: {}   # per-agent overrides ({harness, fallback_harness, runner, model, provider, role, direction, start_timeout_ms, timeout_ms, args, env})
+
 # Live project rules (src/core/repo-rules.ts): the repo's own AGENTS.md, handed to the agent that
 # works in it — a subagent on its plan's repo, Main the first time a session touches the repo.
 # max_bytes caps the injected text; past it the text is cut and one line names the file to read.
@@ -136,7 +145,7 @@ guards:
   idle_stops: 3   # idle stops before the guard intervenes
   plan_offer: 'want me to (write|make) a plan|should i plan|shall i plan|if you want, i(''ll)? plan|plan it or|\bi will\b|\bi(''|’)ll\b'   # refused: don't promise or offer it — do it now, or write the plan and index it
   rate_limit:
-    patterns: ["429", "rate_limit", "rate limit", "overloaded", "529"]   # error-text substrings (case-insensitive) that mark a provider rate limit
+    patterns: ["429", "rate_limit", "rate limit", "overloaded", "529", "usage limit", "limit reached", "hit your limit", "quota_exhausted", "quota exceeded"]   # error-text substrings (case-insensitive) that mark a provider rate limit
     slack_s: 15            # added on top of every wait
     probe_interval_s: 300  # probe the provider this often (s) while it names no reset
     max_probes: 288        # probes before the episode gives up (288 x 300 s = 24 h)

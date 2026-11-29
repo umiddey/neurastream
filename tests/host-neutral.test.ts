@@ -35,14 +35,22 @@ function specs(text: string): { spec: string; line: number }[] {
 
 const ADAPTERS_DIR = `${join(ROOT, "src", "adapters")}/`;
 const CLI_DIR = `${join(ROOT, "src", "cli")}/`;
+const RUNNERS_DIR = `${join(ROOT, "src", "runners")}/`;
 
-test("src/core imports nothing from src/adapters or src/cli", () => {
+test("src/core imports nothing from src/adapters, src/cli, or src/runners", () => {
 	const bad: string[] = [];
 	for (const file of tsFiles(CORE)) {
 		for (const { spec, line } of specs(readFileSync(file, "utf8"))) {
 			if (!spec.startsWith(".")) continue;
 			const target = resolve(dirname(file), spec);
-			if (target === ADAPTERS_DIR.slice(0, -1) || target.startsWith(ADAPTERS_DIR) || target === CLI_DIR.slice(0, -1) || target.startsWith(CLI_DIR)) {
+			if (
+				target === ADAPTERS_DIR.slice(0, -1) ||
+				target.startsWith(ADAPTERS_DIR) ||
+				target === CLI_DIR.slice(0, -1) ||
+				target.startsWith(CLI_DIR) ||
+				target === RUNNERS_DIR.slice(0, -1) ||
+				target.startsWith(RUNNERS_DIR)
+			) {
 				bad.push(`${file}:${line} imports ${spec}`);
 			}
 		}
@@ -51,9 +59,9 @@ test("src/core imports nothing from src/adapters or src/cli", () => {
 });
 
 // Whole words, case-insensitive, comments included — so core docs stay neutral too.
-const HARNESS_WORD = /\b(omp|opencode|codex|claude|cursor)\b/gi;
+const HARNESS_WORD = /\b(omp|opencode|codex|claude|cursor|agy|herdr)\b/gi;
 
-test("src/core names no harness", () => {
+test("src/core names no harness or multiplexer", () => {
 	const bad: string[] = [];
 	for (const file of tsFiles(CORE)) {
 		const text = readFileSync(file, "utf8");
@@ -68,6 +76,17 @@ test("src/cli imports adapters only via src/adapters/index.ts", () => {
 	for (const file of tsFiles(CLI)) {
 		for (const { spec, line } of specs(readFileSync(file, "utf8"))) {
 			if (spec.includes("adapters") && spec !== "../adapters/index.ts") bad.push(`${file}:${line} imports ${spec}`);
+		}
+	}
+	expect(bad).toEqual([]);
+});
+
+// The CLI has exactly one door to runners — the registry.
+test("src/cli imports runners only via src/runners/index.ts", () => {
+	const bad: string[] = [];
+	for (const file of tsFiles(CLI)) {
+		for (const { spec, line } of specs(readFileSync(file, "utf8"))) {
+			if (spec.includes("runners") && spec !== "../runners/index.ts") bad.push(`${file}:${line} imports ${spec}`);
 		}
 	}
 	expect(bad).toEqual([]);

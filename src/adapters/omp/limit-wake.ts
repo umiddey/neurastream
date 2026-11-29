@@ -3,32 +3,18 @@
 // until the owner speaks. The wake lives in memory only: a restart or reload drops it, and the
 // next owner prompt or stop re-evaluates the limits anyway.
 
-import { currentTier } from "../../core/autonomy.ts";
 import type { Config } from "../../core/config.ts";
-import { editWindowEndMs, mainCallsCapOn, mainCallsResetMs, mainEditLimit, openQueue, readWindow } from "../../core/guards.ts";
+import { nextLimitResetMs, openQueue } from "../../core/guards.ts";
+import { LIMIT_WAKE_TEXT } from "../shared.ts";
 import { adapterLog } from "./launch.ts";
 import { LIMIT_TICK_MS } from "./rate-limit-controller.ts";
 import type { ExtensionHost, HostCtx } from "./types.ts";
-
-const WAKE_TEXT = "main-guard: the call/edit limit has reset — continue the queue where you stopped.";
 
 export interface LimitWake {
 	/** At session_stop's allow: one tick at the latest reset still holding Main, when plans are open. */
 	arm(c: HostCtx): void;
 	/** An owner prompt, or a reset of the adapter, drops the wake. */
 	cancel(): void;
-}
-
-/** The latest reset (ms since epoch) of a limit still holding Main at `now`; null when none does. */
-function pendingResetMs(cfg: Config, now: number): number | null {
-	const w = readWindow(cfg.paths);
-	const tier = currentTier(cfg);
-	const resets: number[] = [];
-	const calls = mainCallsResetMs(w);
-	if (mainCallsCapOn(cfg, tier) && w.mainCalls >= cfg.guards.main_max_calls && calls !== null && calls > now) resets.push(calls);
-	const edits = editWindowEndMs(w, cfg);
-	if (w.used.length >= mainEditLimit(cfg, tier) && edits > now) resets.push(edits);
-	return resets.length > 0 ? Math.max(...resets) : null;
 }
 
 /** Plans still open; none when the queue cannot be read (logged: the stop path reports that itself). */
@@ -64,14 +50,14 @@ export function createLimitWake(pi: ExtensionHost, getCfg: () => Config): LimitW
 			return;
 		}
 		adapterLog(cfg, "LIMIT-WAKE sent: the limit reset with plans open");
-		pi.sendUserMessage(WAKE_TEXT);
+		pi.sendUserMessage(LIMIT_WAKE_TEXT);
 	};
 
 	return {
 		arm(c) {
 			cancel();
 			const cfg = getCfg();
-			const reset = pendingResetMs(cfg, Date.now());
+			const reset = nextLimitResetMs(cfg, Date.now());
 			if (reset === null || openPlans(cfg).length === 0) return;
 			wakeAt = reset;
 			const t: unknown = c.setInterval ? c.setInterval(fire, LIMIT_TICK_MS) : setInterval(fire, LIMIT_TICK_MS);

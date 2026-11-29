@@ -49,6 +49,57 @@ export interface RunSource {
 	mainSession(file?: string): MainSession | null;
 }
 
+/**
+ * Combines multiple RunSource implementations into a single merged view, sorting runs by
+ * lastWriteAt descending, deduplicating by run id, and delegating mainSession to the primary source.
+ */
+export class MultiRunSource implements RunSource {
+	private readonly sources: readonly RunSource[];
+
+	constructor(sources: readonly RunSource[]) {
+		this.sources = sources;
+	}
+
+	/**
+	 * Lists runs across all registered sources at or after `since`, sorted by `lastWriteAt`
+	 * descending and deduplicated by `id`.
+	 *
+	 * Args:
+	 *     since (number): Minimum unix timestamp (seconds)
+	 *
+	 * Returns:
+	 *     Run[]: Merged deduplicated runs sorted newest-first
+	 */
+	listRuns(since: number): Run[] {
+		const combined: Run[] = [];
+		for (const source of this.sources) {
+			combined.push(...source.listRuns(since));
+		}
+		combined.sort((a, b) => b.lastWriteAt - a.lastWriteAt);
+		const seen = new Set<string>();
+		const out: Run[] = [];
+		for (const run of combined) {
+			if (seen.has(run.id)) continue;
+			seen.add(run.id);
+			out.push(run);
+		}
+		return out;
+	}
+
+	/**
+	 * Delegates main-session lookup to the primary RunSource, or returns null when empty.
+	 *
+	 * Args:
+	 *     file (string | undefined): Optional explicit session file path
+	 *
+	 * Returns:
+	 *     MainSession | null: Primary main session or null
+	 */
+	mainSession(file?: string): MainSession | null {
+		return this.sources[0]?.mainSession(file) ?? null;
+	}
+}
+
 /** One line of the recall backfill (plan 20261109_2335 P3): an owner prompt or a Main reply found in a session file. `at` is epoch seconds. */
 export interface OwnerTurn {
 	at: number;
@@ -148,6 +199,8 @@ export interface StopEvent {
 	callsSinceStop: number;
 	idleStops: number;
 	ledgerText: string;
+	/** Structured names of live spawned subagents (intersected with staffing state). */
+	liveAgents?: string[];
 	/** The reply text Main is stopping with, when the harness has it (20261028_0900 P2: a reply that offers to plan instead of planning refuses the stop). */
 	reply?: string;
 }

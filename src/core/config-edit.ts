@@ -18,7 +18,10 @@ export function leafKeys(node: unknown, prefix: string[] = []): string[] {
 
 export function valueAt(cfg: unknown, key: string): unknown {
 	let node = cfg;
-	for (const seg of key.split(".")) node = (node as Record<string, unknown>)[seg];
+	for (const seg of key.split(".")) {
+		if (node === null || node === undefined || typeof node !== "object") return undefined;
+		node = (node as Record<string, unknown>)[seg];
+	}
 	return node;
 }
 
@@ -71,6 +74,11 @@ function setPath(lines: string[], segs: string[], value: string, parent: number,
 	if (k < 0) {
 		k = afterLast(lines, lo, hi);
 		lines.splice(k, 0, `${indent}${seg}:`);
+	} else {
+		// Expand an inline empty mapping (e.g. `profiles: {}`) before inserting nested keys below it.
+		const rest = re.exec(lines[k]!)![2]!;
+		const emptyMap = rest.match(/^\s*\{\s*\}(\s+#.*)?$/);
+		if (emptyMap) lines[k] = `${indent}${seg}:${emptyMap[1] ?? ""}`;
 	}
 	const end = blockEnd(lines, k + 1, indent.length);
 	const child = lines.slice(k + 1, end).find((l) => !isBlank(l));

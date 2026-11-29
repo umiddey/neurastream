@@ -6,12 +6,12 @@ import type { Decision, RunSource, SpawnEvent } from "../adapter.ts";
 import { currentPlanner, currentTier } from "../autonomy.ts";
 import { lint } from "../brief-lint.ts";
 import { heldByOther, type ClaimStore } from "../claims.ts";
-import { nowSec } from "../clock.ts";
+import { nowSec, strftime } from "../clock.ts";
 import type { Config } from "../config.ts";
 import { ownerSaid, readOwnerMessages, type OwnerMessage } from "../incidents.ts";
 import { defaultRunner, type CommandRunner } from "../mr-sweep.ts";
 import { approvalProblem } from "../plan-approval.ts";
-import { outUntil, pinModel, providerOfModel, readOut } from "../provider-state.ts";
+import { agentProvider, agentRole, outUntil, reachableAgentsForRole, readOut } from "../provider-state.ts";
 import * as q from "../queue/lib.ts";
 import type { Plan } from "../queue/lib.ts";
 import { realGraphify, type ReuseGraph } from "../reuse-map.ts";
@@ -204,7 +204,7 @@ export function preferProblem(agent: string, brief: string, runningJobs: readonl
 	if (/\bPick note:/i.test(brief)) return null;
 	for (let j = 0; j < mine; j++) {
 		const higher = prefer[j]!;
-		const provider = providerOfModel(pinModel(cfg, higher));
+		const provider = agentProvider(cfg, higher);
 		if (provider === null || outUntil(cfg, provider) !== null) continue; // unknown or out
 		const running = (runningJobs ?? []).filter(l => l.toLowerCase().includes(higher.toLowerCase())).length;
 		if (running >= cfg.ledger.max_running_per_provider) continue; // the higher pick is at its provider cap
@@ -213,11 +213,41 @@ export function preferProblem(agent: string, brief: string, runningJobs: readonl
 	return null;
 }
 
+/**
+ * Refuses spawning an agent whose resolved provider is recorded out in `provider-out.jsonl`,
+ * naming the provider, local reset time, and reachable same-role alternatives, unless the brief
+ * carries `Pick note: <why>`.
+ *
+ * Args:
+ *     agent (string): Agent/profile name being spawned
+ *     brief (string): Task brief text
+ *     cfg (Config): Loaded configuration
+ *     now (number): Current unix epoch seconds
+ *
+ * Returns:
+ *     string | null: Refusal reason, or null when allowed or overridden
+ */
+export function providerOutProblem(agent: string, brief: string, cfg: Config, now: number = nowSec()): string | null {
+	if (/\bPick note:/i.test(brief)) return null;
+	const provider = agentProvider(cfg, agent);
+	if (provider === null) return null;
+	const until = outUntil(cfg, provider, now);
+	if (until === null) return null;
+	const role = agentRole(cfg, agent);
+	const alts = reachableAgentsForRole(cfg, role, now).filter(a => a !== agent);
+	const when = strftime(until, "%Y-%m-%d %H:%M");
+	const altText =
+		alts.length > 0
+			? ` — spawn ${alts.join(" or ")} (${role}) instead, or add "Pick note: <why>" to override.`
+			: ` — add "Pick note: <why>" to override.`;
+	return `provider ${provider} is out until ${when} (local)${altText}`;
+}
+
 /** P4 (plan 20261031_1207): `agent-ledger --cap`'s FULL line at spawn time — the agent's provider already runs its full share of live subagents. Counted from the caller's running job labels, the live data preferProblem counts (a caller without job info counts 0). */
 function ledgerCapProblem(agent: string, runningJobs: readonly string[] | undefined, cfg: Config): string | null {
-	const provider = providerOfModel(pinModel(cfg, agent));
+	const provider = agentProvider(cfg, agent);
 	if (provider === null || outUntil(cfg, provider) !== null) return null;
-	const sharers = [agent, ...cfg.ledger.prefer.filter(a => providerOfModel(pinModel(cfg, a)) === provider)];
+	const sharers = [agent, ...cfg.ledger.prefer.filter(a => agentProvider(cfg, a) === provider)];
 	const running = (runningJobs ?? []).filter(l => sharers.some(n => l.toLowerCase().includes(n.toLowerCase()))).length;
 	if (running < cfg.ledger.max_running_per_provider) return null;
 	return `provider ${provider} is at its cap (${running} live of ${cfg.ledger.max_running_per_provider} running); stop or wait for one before spawning more.`;
@@ -255,8 +285,8 @@ export function providerClaimProblem(text: string, cfg: Config): string | null {
 	const free = (provider: string | null): boolean => provider !== null && recorded.has(provider) && outUntil(cfg, provider) === null;
 	const names = new Map<string, string>();
 	for (const p of cfg.ledger.providers) if (free(p)) names.set(p, p);
-	for (const agent of cfg.ledger.prefer) {
-		const provider = providerOfModel(pinModel(cfg, agent));
+	for (const agent of new Set([...cfg.ledger.prefer, ...Object.keys(cfg.spawn.profiles)])) {
+		const provider = agentProvider(cfg, agent);
 		if (free(provider) && !names.has(agent) && provider !== null) names.set(agent, provider);
 	}
 	if (!names.size || !/\bis\b/i.test(text)) return null;
@@ -529,8 +559,13 @@ export function spawnProblem(
 	const claim = providerClaimProblem(joined, cfg);
 	if (claim) problems.push(claim);
 	for (const t of tasks) {
-		const pick = preferProblem(String(t?.agent ?? "task"), `${context}\n${String(t?.task ?? "")}`, runningJobs, cfg);
-		if (pick) problems.push(`${String(t?.name ?? t?.agent ?? "task")}: ${pick}`);
+		const agent = String(t?.agent ?? "task");
+		const taskLabel = String(t?.name ?? agent);
+		const taskBrief = `${context}\n${String(t?.task ?? "")}`;
+		const out = providerOutProblem(agent, taskBrief, cfg);
+		if (out) problems.push(`${taskLabel}: ${out}`);
+		const pick = preferProblem(agent, taskBrief, runningJobs, cfg);
+		if (pick) problems.push(`${taskLabel}: ${pick}`);
 	}
 	// Priority gate (20261025_0215 P3): once per `task` call, over the plans this call names; the
 	// skip lines may sit in the shared context or any task text.
@@ -683,6 +718,8 @@ function checkSpawnRules(e: SpawnEvent, cfg: Config, runner: CommandRunner = def
 	if (inc) problems.push(inc);
 	const claim = providerClaimProblem(e.brief, cfg);
 	if (claim) problems.push(`${e.agent}: ${claim}`);
+	const out = providerOutProblem(e.agent, e.brief, cfg);
+	if (out) problems.push(`${e.agent}: ${out}`);
 	const pick = preferProblem(e.agent, e.brief, e.runningJobs, cfg);
 	if (pick) problems.push(`${e.agent}: ${pick}`);
 	const verdict = spawnVerdict(e.agent, problems, named.length ? named : briefPlans(e.brief, cfg).map(p => p.file), e.runningJobs, cfg);

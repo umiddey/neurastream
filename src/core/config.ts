@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { WriteCheckConfig } from "./write-check.ts";
+import { SPAWN_ROLES, type SpawnDirection, type SpawnProfileConfig, type SpawnRole } from "./runner.ts";
 import { teamConfigError } from "./team-labels.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -21,6 +22,15 @@ export class ConfigError extends Error {
 export interface Config {
 	/** Which adapter (src/adapters/index.ts) serves runs, traces, launch, install and doctor. The template ships the only one; a second harness adds its name here (docs/adapter.md). */
 	harness: string;
+	/** Cross-harness helper spawn runner settings and per-agent overrides. */
+	spawn: {
+		default_runner: string;
+		fallback_harness: string;
+		direction: SpawnDirection;
+		start_timeout_ms: number;
+		timeout_ms: number;
+		profiles: Record<string, SpawnProfileConfig>;
+	};
 	/** Live project rules (src/core/repo-rules.ts): a repo's own AGENTS.md, handed to the agent that works in it. */
 	rules: {
 		/** Largest rules text a hook injects; past it the text is cut and one line names the file. */
@@ -551,8 +561,77 @@ function applyEnv(cfg: Record<string, unknown>, env: NodeJS.ProcessEnv): void {
 	}
 }
 
+const SPAWN_PROFILE_KEYS = new Set(["harness", "fallback_harness", "runner", "model", "provider", "role", "direction", "start_timeout_ms", "timeout_ms", "args", "env"]);
+const SPAWN_SLUG_RE = /^[a-z0-9][a-z0-9_-]*$/;
+
+/** Validates the `spawn` configuration block and all configured helper profiles. */
+function checkSpawnConfig(spawn: Config["spawn"]): void {
+	if (typeof spawn.default_runner !== "string" || !SPAWN_SLUG_RE.test(spawn.default_runner)) {
+		throw new ConfigError("spawn.default_runner must be a non-empty runner slug");
+	}
+	if (typeof spawn.fallback_harness !== "string" || (spawn.fallback_harness !== "" && !SPAWN_SLUG_RE.test(spawn.fallback_harness))) {
+		throw new ConfigError("spawn.fallback_harness must be empty or a valid harness slug");
+	}
+	if (spawn.direction !== "right" && spawn.direction !== "down") {
+		throw new ConfigError('spawn.direction must be "right" or "down"');
+	}
+	if (typeof spawn.start_timeout_ms !== "number" || !Number.isFinite(spawn.start_timeout_ms) || !(spawn.start_timeout_ms > 0)) {
+		throw new ConfigError("spawn.start_timeout_ms must be a number > 0");
+	}
+	if (typeof spawn.timeout_ms !== "number" || !Number.isFinite(spawn.timeout_ms) || !(spawn.timeout_ms > 0)) {
+		throw new ConfigError("spawn.timeout_ms must be a number > 0");
+	}
+	if (!isObj(spawn.profiles)) {
+		throw new ConfigError("spawn.profiles must be an object");
+	}
+	for (const [name, raw] of Object.entries(spawn.profiles)) {
+		const at = `spawn.profiles.${name}`;
+		if (!isObj(raw)) throw new ConfigError(`${at} must be an object`);
+		for (const key of Object.keys(raw)) {
+			if (!SPAWN_PROFILE_KEYS.has(key)) throw new ConfigError(`unknown key ${at}.${key}`);
+		}
+		if (raw.harness !== undefined && (typeof raw.harness !== "string" || !SPAWN_SLUG_RE.test(raw.harness))) {
+			throw new ConfigError(`${at}.harness must be a non-empty harness slug`);
+		}
+		if (
+			raw.fallback_harness !== undefined &&
+			(typeof raw.fallback_harness !== "string" || (raw.fallback_harness !== "" && !SPAWN_SLUG_RE.test(raw.fallback_harness)))
+		) {
+			throw new ConfigError(`${at}.fallback_harness must be empty or a valid harness slug`);
+		}
+		if (raw.runner !== undefined && (typeof raw.runner !== "string" || !SPAWN_SLUG_RE.test(raw.runner))) {
+			throw new ConfigError(`${at}.runner must be a non-empty runner slug`);
+		}
+		if (raw.model !== undefined && typeof raw.model !== "string") {
+			throw new ConfigError(`${at}.model must be a string`);
+		}
+		if (raw.provider !== undefined && (typeof raw.provider !== "string" || !SPAWN_SLUG_RE.test(raw.provider))) {
+			throw new ConfigError(`${at}.provider must be a non-empty provider slug`);
+		}
+		if (raw.role !== undefined && (typeof raw.role !== "string" || !SPAWN_ROLES.includes(raw.role as SpawnRole))) {
+			throw new ConfigError(`${at}.role must be "implementer", "planner", or "reviewer"`);
+		}
+		if (raw.direction !== undefined && raw.direction !== "right" && raw.direction !== "down") {
+			throw new ConfigError(`${at}.direction must be "right" or "down"`);
+		}
+		if (raw.start_timeout_ms !== undefined && (typeof raw.start_timeout_ms !== "number" || !Number.isFinite(raw.start_timeout_ms) || !(raw.start_timeout_ms > 0))) {
+			throw new ConfigError(`${at}.start_timeout_ms must be a number > 0`);
+		}
+		if (raw.timeout_ms !== undefined && (typeof raw.timeout_ms !== "number" || !Number.isFinite(raw.timeout_ms) || !(raw.timeout_ms > 0))) {
+			throw new ConfigError(`${at}.timeout_ms must be a number > 0`);
+		}
+		if (raw.args !== undefined && (!Array.isArray(raw.args) || raw.args.some(a => typeof a !== "string"))) {
+			throw new ConfigError(`${at}.args must be a list of strings`);
+		}
+		if (raw.env !== undefined && (!isObj(raw.env) || Object.values(raw.env).some(v => typeof v !== "string"))) {
+			throw new ConfigError(`${at}.env must be an object mapping strings to strings`);
+		}
+	}
+}
+
 function check(cfg: Config): void {
 	if (typeof cfg.harness !== "string" || cfg.harness === "") throw new ConfigError("harness must be a non-empty string");
+	checkSpawnConfig(cfg.spawn);
 	try {
 		const pattern = cfg.quota.reset_pattern;
 		new RegExp(pattern);

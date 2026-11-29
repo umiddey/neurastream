@@ -1,0 +1,616 @@
+// `neurastream spawn`: harness-agnostic subagent launcher gated by core spawn rules.
+// Imports adapters only through ../adapters/index.ts and runners only through ../runners/index.ts.
+
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { allAdapters, getAdapter, type HarnessAdapter } from "../adapters/index.ts";
+import { MultiRunSource } from "../core/adapter.ts";
+import { nowSec } from "../core/clock.ts";
+import { ConfigError, loadConfig, type Config } from "../core/config.ts";
+import { checkSpawn } from "../core/guards.ts";
+import { defaultRunner } from "../core/mr-sweep.ts";
+import { agentProvider, agentRole, reachableAgentsForRole, recordOut, resetEpochFromText } from "../core/provider-state.ts";
+import { readIndex } from "../core/queue/lib.ts";
+import { rateLimited } from "../core/rate-limit.ts";
+import { buildSubagentEnv, resolveSpawnProfile, type AgentRunner, type SpawnHandle, type SpawnProfile, type SpawnReadOptions } from "../core/runner.ts";
+import { getRunner, knownRunners } from "../runners/index.ts";
+
+export const SPAWN_USAGE = [
+	"usage: neurastream spawn --agent <profile> [--name <id>] [--plan <path>] [--cwd <dir>] (--brief <text> | --brief-file <path>) [--no-wait] [--keep-pane] [--json]",
+	"       neurastream spawn list [--runner <name>] [--json]",
+	"       neurastream spawn read <target> [--source <visible|recent|recent-unwrapped|detection>] [--lines <N>] [--runner <name>] [--json]",
+	"       neurastream spawn stop <pane_id> [--runner <name>] [--json]",
+].join("\n");
+
+/** Injectable seams for `runSpawn` unit tests. */
+export interface SpawnDeps {
+	loadConfig?: () => Config;
+	getAdapter?: (cfg?: Pick<Config, "harness">) => HarnessAdapter;
+	allAdapters?: () => HarnessAdapter[];
+	getRunner?: (name: string) => AgentRunner;
+	knownRunners?: () => string[];
+	cwd?: () => string;
+	out?: (line: string) => void;
+	err?: (line: string) => void;
+}
+
+interface ParsedLaunchArgs {
+	agent: string;
+	name?: string;
+	plan?: string;
+	cwd?: string;
+	brief?: string;
+	briefFile?: string;
+	noWait: boolean;
+	keepPane: boolean;
+	json: boolean;
+}
+
+const READ_SOURCES = new Set<NonNullable<SpawnReadOptions["source"]>>([
+	"visible",
+	"recent",
+	"recent-unwrapped",
+	"detection",
+]);
+
+/**
+ * Normalizes an agent instance name into a valid runner handle matching `[a-z][a-z0-9_-]{0,31}`.
+ *
+ * Args:
+ *     raw (string): Explicit `--name` or fallback profile name
+ *
+ * Returns:
+ *     string: Sanitized handle identifier
+ */
+export function sanitizeAgentName(raw: string): string {
+	const cleaned = raw
+		.trim()
+		.toLowerCase()
+		.replace(/[^a-z0-9_-]+/g, "-")
+		.replace(/^-+|-+$/g, "");
+	const prefixed = cleaned === "" ? "sub" : /^[a-z]/.test(cleaned) ? cleaned : `a-${cleaned}`;
+	return prefixed.slice(0, 32);
+}
+
+/**
+ * Reads a `--flag <value>` or `--flag=<value>` argument at index `i`.
+ *
+ * Args:
+ *     args (string[]): CLI argument list
+ *     i (number): Current index
+ *     flag (string): Flag name without `=`
+ *
+ * Returns:
+ *     { value: string; nextIndex: number } | { error: string }: Parsed value and consumed index, or error
+ */
+function takeFlagValue(args: string[], i: number, flag: string): { value: string; nextIndex: number } | { error: string } {
+	const arg = args[i] ?? "";
+	if (arg.startsWith(`${flag}=`)) {
+		const value = arg.slice(flag.length + 1);
+		return value !== "" ? { value, nextIndex: i } : { error: `${flag} requires a value` };
+	}
+	const next = args[i + 1];
+	if (next === undefined) return { error: `${flag} requires a value` };
+	return { value: next, nextIndex: i + 1 };
+}
+
+function parseLaunchArgs(args: string[]): ParsedLaunchArgs | { error: string } {
+	let agent = "";
+	let name: string | undefined;
+	let plan: string | undefined;
+	let cwd: string | undefined;
+	let brief: string | undefined;
+	let briefFile: string | undefined;
+	let noWait = false;
+	let keepPane = false;
+	let json = false;
+
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i] ?? "";
+		if (arg === "--no-wait") {
+			noWait = true;
+			continue;
+		}
+		if (arg === "--keep-pane") {
+			keepPane = true;
+			continue;
+		}
+		if (arg === "--json") {
+			json = true;
+			continue;
+		}
+		const matched = ["--agent", "--name", "--plan", "--cwd", "--brief", "--brief-file"].find(
+			(f) => arg === f || arg.startsWith(`${f}=`),
+		);
+		if (!matched) return { error: `unknown argument: ${arg}` };
+		const taken = takeFlagValue(args, i, matched);
+		if ("error" in taken) return taken;
+		i = taken.nextIndex;
+		switch (matched) {
+			case "--agent":
+				agent = taken.value;
+				break;
+			case "--name":
+				name = taken.value;
+				break;
+			case "--plan":
+				plan = taken.value;
+				break;
+			case "--cwd":
+				cwd = taken.value;
+				break;
+			case "--brief":
+				brief = taken.value;
+				break;
+			case "--brief-file":
+				briefFile = taken.value;
+				break;
+		}
+	}
+
+	if (!agent.trim()) return { error: "--agent <profile> is required" };
+	if (brief !== undefined && briefFile !== undefined) return { error: "pass either --brief or --brief-file, not both" };
+	if (brief === undefined && briefFile === undefined) return { error: "--brief <text> or --brief-file <path> is required" };
+	return { agent: agent.trim(), name, plan, cwd, brief, briefFile, noWait, keepPane, json };
+}
+
+function resolveRunnerName(args: string[], cfg: Config): { runnerName: string; rest: string[]; json: boolean } | { error: string } {
+	let runnerName = cfg.spawn.default_runner;
+	let json = false;
+	const rest: string[] = [];
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i] ?? "";
+		if (arg === "--json") {
+			json = true;
+			continue;
+		}
+		if (arg === "--runner" || arg.startsWith("--runner=")) {
+			const taken = takeFlagValue(args, i, "--runner");
+			if ("error" in taken) return taken;
+			runnerName = taken.value;
+			i = taken.nextIndex;
+			continue;
+		}
+		rest.push(arg);
+	}
+	return { runnerName, rest, json };
+}
+
+async function runList(args: string[], cfg: Config, deps: Required<SpawnDeps>): Promise<number> {
+	const parsed = resolveRunnerName(args, cfg);
+	if ("error" in parsed) {
+		deps.err(parsed.error);
+		return 2;
+	}
+	if (parsed.rest.length > 0) {
+		deps.err(`unknown argument for spawn list: ${parsed.rest[0]}`);
+		return 2;
+	}
+	try {
+		const runner = deps.getRunner(parsed.runnerName);
+		const agents = await runner.list();
+		if (parsed.json) {
+			deps.out(JSON.stringify(agents, null, 2));
+		} else if (agents.length === 0) {
+			deps.out("no live agents");
+		} else {
+			for (const a of agents) {
+				deps.out(`${a.name}\t${a.kind}\t${a.state}\t${a.paneId}${a.cwd ? `\t${a.cwd}` : ""}`);
+			}
+		}
+		return 0;
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : String(err);
+		if (parsed.json) deps.out(JSON.stringify({ ok: false, error: msg }));
+		else deps.err(msg);
+		return 1;
+	}
+}
+
+async function runRead(args: string[], cfg: Config, deps: Required<SpawnDeps>): Promise<number> {
+	const base = resolveRunnerName(args, cfg);
+	if ("error" in base) {
+		deps.err(base.error);
+		return 2;
+	}
+	let source: SpawnReadOptions["source"];
+	let lines: number | undefined;
+	const positional: string[] = [];
+	for (let i = 0; i < base.rest.length; i++) {
+		const arg = base.rest[i] ?? "";
+		if (arg === "--source" || arg.startsWith("--source=")) {
+			const taken = takeFlagValue(base.rest, i, "--source");
+			if ("error" in taken) {
+				deps.err(taken.error);
+				return 2;
+			}
+			if (!READ_SOURCES.has(taken.value as NonNullable<SpawnReadOptions["source"]>)) {
+				deps.err(`invalid --source "${taken.value}"`);
+				return 2;
+			}
+			source = taken.value as SpawnReadOptions["source"];
+			i = taken.nextIndex;
+			continue;
+		}
+		if (arg === "--lines" || arg.startsWith("--lines=")) {
+			const taken = takeFlagValue(base.rest, i, "--lines");
+			if ("error" in taken) {
+				deps.err(taken.error);
+				return 2;
+			}
+			const n = Number(taken.value);
+			if (!Number.isInteger(n) || n < 1) {
+				deps.err("--lines must be an integer >= 1");
+				return 2;
+			}
+			lines = n;
+			i = taken.nextIndex;
+			continue;
+		}
+		if (arg.startsWith("-")) {
+			deps.err(`unknown argument for spawn read: ${arg}`);
+			return 2;
+		}
+		positional.push(arg);
+	}
+	if (positional.length !== 1) {
+		deps.err("usage: neurastream spawn read <target> [--source <source>] [--lines <N>] [--json]");
+		return 2;
+	}
+	const target = positional[0]!;
+	try {
+		const runner = deps.getRunner(base.runnerName);
+		const output = await runner.read(target, { ...(source ? { source } : {}), ...(lines ? { lines } : {}) });
+		if (base.json) deps.out(JSON.stringify({ ok: true, target, output }));
+		else deps.out(output.replace(/\n$/, ""));
+		return 0;
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : String(err);
+		if (base.json) deps.out(JSON.stringify({ ok: false, error: msg }));
+		else deps.err(msg);
+		return 1;
+	}
+}
+
+async function runStop(args: string[], cfg: Config, deps: Required<SpawnDeps>): Promise<number> {
+	const base = resolveRunnerName(args, cfg);
+	if ("error" in base) {
+		deps.err(base.error);
+		return 2;
+	}
+	const badFlag = base.rest.find((a) => a.startsWith("-"));
+	if (badFlag) {
+		deps.err(`unknown argument for spawn stop: ${badFlag}`);
+		return 2;
+	}
+	if (base.rest.length !== 1) {
+		deps.err("usage: neurastream spawn stop <pane_id> [--json]");
+		return 2;
+	}
+	const paneId = base.rest[0]!;
+	try {
+		const runner = deps.getRunner(base.runnerName);
+		await runner.stop(paneId);
+		if (base.json) deps.out(JSON.stringify({ ok: true, stopped: paneId }));
+		else deps.out(`stopped ${paneId}`);
+		return 0;
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : String(err);
+		if (base.json) deps.out(JSON.stringify({ ok: false, error: msg }));
+		else deps.err(msg);
+		return 1;
+	}
+}
+
+function loadBrief(parsed: ParsedLaunchArgs): string {
+	const raw = parsed.brief !== undefined ? parsed.brief : readFileSync(path.resolve(parsed.briefFile!), "utf8");
+	if (!raw.trim()) throw new Error("brief text must be non-empty");
+	if (!parsed.plan) return raw;
+	const planPath = path.resolve(parsed.plan);
+	return raw.includes(planPath) ? raw : `Plan: ${planPath}\n\n${raw}`;
+}
+
+function inferPlanPath(parsed: ParsedLaunchArgs, brief: string, cfg: Config): string | undefined {
+	if (parsed.plan) return path.resolve(parsed.plan);
+	try {
+		return readIndex(cfg.paths.queue_index).find((file) => brief.includes(file));
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Records a provider lockout to `provider-out.jsonl` when a helper output or error
+ * matches `cfg.guards.rate_limit` and the agent's provider is known.
+ *
+ * Args:
+ *     cfg (Config): Loaded configuration
+ *     agent (string): Agent/profile name being spawned
+ *     text (string): Helper output or error text to inspect
+ *     now (number): Current unix epoch seconds
+ *
+ * Returns:
+ *     boolean: True when a rate limit was detected in `text`
+ */
+function maybeRecordSpawnRateLimit(cfg: Config, agent: string, text: string, now: number = nowSec()): boolean {
+	if (!rateLimited("error", text, cfg.guards.rate_limit)) return false;
+	const provider = agentProvider(cfg, agent);
+	if (provider) {
+		const parsedEpoch = resetEpochFromText(
+			text,
+			{
+				pattern: cfg.quota.reset_pattern,
+				zone: cfg.quota.reset_tz,
+			},
+			now,
+		);
+		const fallbackDuration = Math.min(1800, cfg.guards.rate_limit.probe_interval_s * cfg.guards.rate_limit.max_probes);
+		const fallbackEpoch = Math.floor(now) + fallbackDuration;
+		recordOut(cfg, provider, parsedEpoch ?? fallbackEpoch, "spawn-rate-limit", Math.floor(now));
+	}
+	return true;
+}
+
+/**
+ * Finds the next reachable agent with the same functional role as `failedAgent`.
+ *
+ * Args:
+ *     cfg (Config): Loaded configuration
+ *     failedAgent (string): Agent name that hit a rate limit
+ *     now (number): Current unix epoch seconds
+ *
+ * Returns:
+ *     string | null: Next reachable same-role agent name, or null when none are available
+ */
+function nextSameRoleAgent(cfg: Config, failedAgent: string, now: number): string | null {
+	const role = agentRole(cfg, failedAgent);
+	return reachableAgentsForRole(cfg, role, now).find((agent) => agent !== failedAgent) ?? null;
+}
+
+/**
+ * Executes `neurastream spawn` and its management subcommands (`list`, `read`, `stop`).
+ * Enforces core `checkSpawn` gates before resolving the spawn profile, adapter launch spec,
+ * subagent environment, and configured `AgentRunner`. Automatically fails over once to the
+ * next reachable same-role agent when a helper hits a rate limit.
+ *
+ * Args:
+ *     args (string[]): CLI arguments after `spawn`
+ *     injectedDeps (SpawnDeps): Optional dependency overrides for tests
+ *
+ * Returns:
+ *     Promise<number>: Process exit code (0 success, 1 runtime/blocked/rate-limited error, 2 gate refusal or usage error)
+ */
+export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Promise<number> {
+	const deps: Required<SpawnDeps> = {
+		loadConfig: injectedDeps.loadConfig ?? (() => loadConfig()),
+		getAdapter: injectedDeps.getAdapter ?? getAdapter,
+		allAdapters: injectedDeps.allAdapters ?? allAdapters,
+		getRunner: injectedDeps.getRunner ?? getRunner,
+		knownRunners: injectedDeps.knownRunners ?? knownRunners,
+		cwd: injectedDeps.cwd ?? (() => process.cwd()),
+		out: injectedDeps.out ?? ((line) => console.log(line)),
+		err: injectedDeps.err ?? ((line) => console.error(line)),
+	};
+
+	if (args.length === 0 || args[0] === "--help" || args[0] === "-h" || args[0] === "help") {
+		deps.out(SPAWN_USAGE);
+		return args.length === 0 ? 2 : 0;
+	}
+
+	let cfg: Config;
+	try {
+		cfg = deps.loadConfig();
+	} catch (err) {
+		deps.err(err instanceof ConfigError ? err.message : String(err));
+		return 1;
+	}
+
+	const sub = args[0];
+	if (sub === "list") return runList(args.slice(1), cfg, deps);
+	if (sub === "read") return runRead(args.slice(1), cfg, deps);
+	if (sub === "stop") return runStop(args.slice(1), cfg, deps);
+
+	const parsed = parseLaunchArgs(args);
+	if ("error" in parsed) {
+		deps.err(`${parsed.error}\n${SPAWN_USAGE}`);
+		return 2;
+	}
+
+	let brief: string;
+	try {
+		brief = loadBrief(parsed);
+	} catch (err) {
+		deps.err(err instanceof Error ? err.message : String(err));
+		return 2;
+	}
+
+	const initialAgentId = sanitizeAgentName(parsed.name ?? parsed.agent);
+	const cwd = parsed.cwd ? path.resolve(parsed.cwd) : deps.cwd();
+	const primary = deps.getAdapter(cfg);
+	const others = deps.allAdapters().filter((a) => a.name !== primary.name);
+	const runSource = new MultiRunSource([primary, ...others].map((a) => a.runSource(cfg)));
+	const decision = checkSpawn(
+		{ agent: parsed.agent, invocationKind: "task", brief, name: initialAgentId },
+		cfg,
+		defaultRunner,
+		runSource,
+	);
+	if (!decision.allow) {
+		if (parsed.json) deps.out(JSON.stringify({ ok: false, allow: false, reason: decision.reason }));
+		else deps.err(decision.reason);
+		return 2;
+	}
+
+	const planPath = inferPlanPath(parsed, brief, cfg);
+	let currentAgent = parsed.agent;
+	let failoverFrom: string | undefined;
+
+	for (let attempt = 0; attempt < 2; attempt++) {
+		const agentId = sanitizeAgentName(parsed.name ?? currentAgent);
+		let handle: SpawnHandle | null = null;
+		let profile: SpawnProfile | null = null;
+		let runner: AgentRunner | null = null;
+		let keepPane = parsed.keepPane;
+
+		try {
+			profile = resolveSpawnProfile(currentAgent, cfg, {
+				knownRunners: deps.knownRunners(),
+				knownHarnesses: deps.allAdapters().map((a) => a.name),
+				defaultHarness: process.env.NEURASTREAM_HARNESS,
+			});
+			const resolvedProfile = profile;
+			runner = deps.getRunner(resolvedProfile.runner);
+			const activeRunner = runner;
+
+			const startWithHarness = async (harnessName: string): Promise<SpawnHandle> => {
+				const targetAdapter = deps.getAdapter({ harness: harnessName });
+				const effectiveProfile =
+					harnessName === resolvedProfile.harness ? resolvedProfile : { ...resolvedProfile, harness: harnessName };
+				const spec = targetAdapter.subagentLaunchSpec?.(effectiveProfile) ?? {
+					kind: harnessName,
+					args: resolvedProfile.args,
+					env: resolvedProfile.env,
+				};
+				const env = buildSubagentEnv({
+					agentId,
+					plan: planPath,
+					extra: { ...resolvedProfile.env, ...spec.env },
+				});
+				targetAdapter.prepareSubagentCwd?.(cwd, cfg);
+				return activeRunner.start({
+					name: agentId,
+					kind: spec.kind,
+					cwd,
+					env,
+					args: spec.args,
+					direction: resolvedProfile.direction,
+					startTimeoutMs: resolvedProfile.startTimeoutMs,
+				});
+			};
+
+			let activeHarness = resolvedProfile.harness;
+			let fallbackFrom: string | undefined;
+			try {
+				handle = await startWithHarness(resolvedProfile.harness);
+			} catch (primaryErr) {
+				if (!resolvedProfile.fallbackHarness) throw primaryErr;
+				const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+				if (!parsed.json) {
+					deps.err(`spawn: ${resolvedProfile.harness} failed to start (${primaryMsg}); falling back to ${resolvedProfile.fallbackHarness}`);
+				}
+				activeHarness = resolvedProfile.fallbackHarness;
+				fallbackFrom = resolvedProfile.harness;
+				handle = await startWithHarness(resolvedProfile.fallbackHarness);
+			}
+
+			if (parsed.noWait) {
+				await activeRunner.send(handle, brief, { wait: false });
+				keepPane = true;
+				if (parsed.json) {
+					deps.out(
+						JSON.stringify({
+							ok: true,
+							agent: resolvedProfile.agent,
+							name: handle.name,
+							harness: activeHarness,
+							...(fallbackFrom ? { fallbackFrom } : {}),
+							...(failoverFrom ? { failoverFrom } : {}),
+							runner: resolvedProfile.runner,
+							paneId: handle.paneId,
+							keptPane: true,
+						}),
+					);
+				} else {
+					const via = fallbackFrom
+						? `${activeHarness} fallback from ${fallbackFrom} via ${resolvedProfile.runner}`
+						: `${activeHarness} via ${resolvedProfile.runner}`;
+					const failoverNote = failoverFrom ? `, failover from ${failoverFrom}` : "";
+					deps.out(`spawned ${handle.name} in pane ${handle.paneId} (${via}${failoverNote})`);
+				}
+				return 0;
+			}
+
+			const sent = await activeRunner.send(handle, brief, { wait: true, timeoutMs: resolvedProfile.timeoutMs });
+			const output = await activeRunner.read(handle, { source: "recent-unwrapped" });
+			const eventNow = nowSec();
+			const rateLimitHit = maybeRecordSpawnRateLimit(cfg, resolvedProfile.agent, output, eventNow);
+			if (rateLimitHit && attempt === 0) {
+				const nextAgent = nextSameRoleAgent(cfg, resolvedProfile.agent, eventNow);
+				if (nextAgent) {
+					keepPane = false;
+					deps.err(`spawn: ${resolvedProfile.agent} hit rate limit; failing over to ${nextAgent}`);
+					failoverFrom = resolvedProfile.agent;
+					currentAgent = nextAgent;
+					continue;
+				}
+			}
+
+			const blocked = sent.state === "blocked";
+			const failed = blocked || rateLimitHit;
+			if (blocked && !rateLimitHit) {
+				keepPane = true;
+			}
+			if (parsed.json) {
+				deps.out(
+					JSON.stringify({
+						ok: !failed,
+						...(blocked ? { blocked: true } : {}),
+						...(rateLimitHit ? { rateLimited: true } : {}),
+						agent: resolvedProfile.agent,
+						name: handle.name,
+						harness: activeHarness,
+						...(fallbackFrom ? { fallbackFrom } : {}),
+						...(failoverFrom ? { failoverFrom } : {}),
+						runner: resolvedProfile.runner,
+						paneId: handle.paneId,
+						status: sent.state ?? "done",
+						keptPane: keepPane,
+						output,
+					}),
+				);
+			} else {
+				if (output.trim() !== "") deps.out(output.replace(/\n$/, ""));
+				else deps.out(`${handle.name} finished (${sent.state ?? "done"})`);
+				if (rateLimitHit) deps.err(`spawn: ${handle.name} hit rate limit`);
+				else if (blocked) deps.err(`spawn: ${handle.name} is blocked and requires input`);
+			}
+			return failed ? 1 : 0;
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			const eventNow = nowSec();
+			const rateLimitHit = profile ? maybeRecordSpawnRateLimit(cfg, profile.agent, msg, eventNow) : false;
+			if (rateLimitHit && profile && attempt === 0) {
+				const nextAgent = nextSameRoleAgent(cfg, profile.agent, eventNow);
+				if (nextAgent) {
+					keepPane = false;
+					deps.err(`spawn: ${profile.agent} hit rate limit; failing over to ${nextAgent}`);
+					failoverFrom = profile.agent;
+					currentAgent = nextAgent;
+					continue;
+				}
+			}
+			if (parsed.json) {
+				deps.out(
+					JSON.stringify({
+						ok: false,
+						error: msg,
+						...(failoverFrom ? { failoverFrom } : {}),
+						...(handle ? { paneId: handle.paneId } : {}),
+					}),
+				);
+			} else {
+				deps.err(msg);
+			}
+			return 1;
+		} finally {
+			if (!keepPane && handle && runner) {
+				try {
+					await runner.stop(handle);
+				} catch {
+					// best-effort pane cleanup on completion or failure
+				}
+			}
+		}
+	}
+	return 1;
+}

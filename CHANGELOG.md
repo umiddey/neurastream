@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.27
+
+### Added
+
+- Cross-harness `herdr` subagent runner (`neurastream spawn`), native harness adapters (`agy`, `claude`, `codex`) with `SessionStart` / `PreInvocation` / `UserPromptSubmit` / `PreToolUse` / `Stop` hook bridge, `neurastream main --harness`, and `spawn.fallback_harness` + `spawn.profiles.*` config CLI.
+- Cross-harness provider routing, multi-format rate-limit reset parser (GLM Beijing time, ISO-8601, relative durations, human 12h/24h local/zoned times), and automatic same-role failover in `neurastream spawn`.
+- Non-interactive subagent permission flags (`--dangerously-skip-permissions` for `agy`/`claude`, `-a never --dangerously-bypass-hook-trust` for `codex`) and `work_roots`-scoped workspace pre-trusting (`~/.claude.json` and `~/.gemini/antigravity-cli/settings.json`).
+- Cross-harness limit-wake timer (`startPaneLimitWake`) and structured `StopEvent.liveAgents` intersected with `staffing.json` so native-harness Stop hooks recognize live spawned `herdr` helpers.
+
+### Fixed
+
+- `agy` user-prompt hook now wires Antigravity's real `PreInvocation` event (cleaning up unsupported `UserPromptSubmit`), extracts `lastUserInput`, and deduplicates mid-turn continuations by `USER_INPUT` `step_index` so `mainCalls` resets and chat commands (`unlock`, `lock`, `tier`) work in `agy` just like `omp`, `claude`, and `codex`.
+
 ## 0.3.26
 
 ### Fixed

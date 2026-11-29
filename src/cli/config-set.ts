@@ -11,6 +11,22 @@ import { checkEdited, leafKeys, setConfigKeys, valueAt, yamlValue } from "../cor
 import { TEMPLATE_PATH, configFile, loadConfig } from "../core/config.ts";
 
 const VALID_KEYS = leafKeys(Bun.YAML.parse(readFileSync(TEMPLATE_PATH, "utf8")));
+const SPAWN_PROFILE_KEY_RE =
+	/^spawn\.profiles\.([a-z0-9][a-z0-9_-]*)\.(harness|fallback_harness|runner|model|provider|role|direction|start_timeout_ms|timeout_ms|args)$/;
+
+/**
+ * Checks whether `key` is either a static leaf key in `templates/config.yml` or a valid
+ * `spawn.profiles.<slug>.<field>` override path.
+ *
+ * Args:
+ *     key (string): Dotted config key
+ *
+ * Returns:
+ *     boolean: True if `key` may be read or written via `neurastream config get|set`
+ */
+function isValidConfigKey(key: string): boolean {
+	return VALID_KEYS.includes(key) || SPAWN_PROFILE_KEY_RE.test(key);
+}
 
 export function runConfigKeys(args: string[], home: string = homedir(), tty: boolean = process.stdin.isTTY === true): number {
 	const [verb, key, raw] = args;
@@ -21,22 +37,28 @@ export function runConfigKeys(args: string[], home: string = homedir(), tty: boo
 				const v = valueAt(cfg, k);
 				console.log(`${k} = ${Array.isArray(v) ? JSON.stringify(v) : String(v)}`);
 			}
+			for (const [agent, prof] of Object.entries(cfg.spawn.profiles)) {
+				for (const [field, val] of Object.entries(prof)) {
+					if (val === undefined || (typeof val === "object" && !Array.isArray(val))) continue;
+					console.log(`spawn.profiles.${agent}.${field} = ${Array.isArray(val) ? JSON.stringify(val) : String(val)}`);
+				}
+			}
 			return 0;
 		}
-		if (key === undefined || !VALID_KEYS.includes(key)) {
-			console.error(`neurastream config ${verb ?? ""}: unknown key ${key ?? "(none)"}; valid keys: ${VALID_KEYS.join(", ")}`);
+		if (key === undefined || !isValidConfigKey(key)) {
+			console.error(`neurastream config ${verb ?? ""}: unknown key ${key ?? "(none)"}; valid keys: ${VALID_KEYS.join(", ")} (plus spawn.profiles.<agent>.<field>)`);
 			return 1;
 		}
 		if (verb === "get") {
 			const v = valueAt(loadConfig({ home }), key);
-			console.log(Array.isArray(v) ? JSON.stringify(v) : String(v));
+			console.log(v === undefined ? "" : Array.isArray(v) ? JSON.stringify(v) : String(v));
 			return 0;
 		}
 		if (verb !== "set") {
 			console.error("usage: neurastream config set|get|list [key] [value]");
 			return 1;
 		}
-		const parsed: unknown = raw === undefined ? null : Bun.YAML.parse(raw);
+		const parsed: unknown = raw === undefined ? null : raw === "" ? "" : Bun.YAML.parse(raw);
 		if (parsed === null || parsed === undefined || (typeof parsed === "object" && !Array.isArray(parsed))) {
 			console.error(`neurastream config set ${key}: give a scalar or a list (e.g. 7788, true, '["a", "b"]')`);
 			return 1;

@@ -31,4 +31,12 @@ export const ompAdapter: HarnessAdapter = {
 	doctor: runDoctor,
 	providers: ompProviders,
 	complete: ompComplete,
+	subagentLaunchSpec(profile) {
+		const args = profile.model ? ["--model", profile.model, ...profile.args] : [...profile.args];
+		return {
+			kind: "omp",
+			args,
+			...(Object.keys(profile.env).length > 0 ? { env: { ...profile.env } } : {}),
+		};
+	},
 };

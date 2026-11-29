@@ -5,10 +5,14 @@
 
 import type { CompleteRequest, CompleteResult, DumpRef, LaunchOptions, OwnerTurn, RelatedTrace, RunSource, TaskResult, TraceRun, TraceSource } from "../core/adapter.ts";
 import type { Config } from "../core/config.ts";
+import type { SpawnProfile } from "../core/runner.ts";
 import type { ProviderStatus } from "../core/provider-state.ts";
 import type { Episode } from "../core/episodes.ts";
 import type { DumpParts, DumpTokens } from "../core/trace-bloat.ts";
 import type { SpawnBrief } from "../core/trace-briefs.ts";
+import { agyAdapter } from "./agy/adapter.ts";
+import { claudeAdapter } from "./claude/adapter.ts";
+import { codexAdapter } from "./codex/adapter.ts";
 import { ompAdapter } from "./omp/adapter.ts";
 
 export interface HarnessAdapter {
@@ -51,10 +55,19 @@ export interface HarnessAdapter {
 	providers(cfg: Config): ProviderStatus[] | null;
 	/** One stateless text completion through the harness's configured gateway. */
 	complete(req: CompleteRequest): Promise<CompleteResult>;
+	/** Optional subagent launch specification when spawning through an external runner. */
+	subagentLaunchSpec?(profile: SpawnProfile): { kind: string; args: string[]; env?: Record<string, string> };
+	/** Optional workspace/CWD preparation before launching a subagent in `cwd` (e.g. folder trust). */
+	prepareSubagentCwd?(cwd: string, cfg: Config): void;
+	/** Optional native harness hook translator (`neurastream adapter hook <name> <event>`). */
+	handleHook?(event: string, stdinText: string, cfg: Config | undefined, env?: NodeJS.ProcessEnv): { code: number; stdout: string };
 }
 
 const ADAPTERS: Record<string, HarnessAdapter> = {
 	[ompAdapter.name]: ompAdapter,
+	[agyAdapter.name]: agyAdapter,
+	[claudeAdapter.name]: claudeAdapter,
+	[codexAdapter.name]: codexAdapter,
 };
 
 /** The adapter the config names (`harness:`; without a config, the shipped default). An unknown
@@ -68,5 +81,15 @@ export function getAdapter(cfg?: Pick<Config, "harness">): HarnessAdapter {
 
 /** Every registered harness with the command it runs (setup checks those are on PATH). */
 export function harnessBins(): Pick<HarnessAdapter, "name" | "bin">[] {
+	return Object.values(ADAPTERS);
+}
+
+/**
+ * Returns every registered harness adapter instance.
+ *
+ * Returns:
+ *     HarnessAdapter[]: All registered harness adapters
+ */
+export function allAdapters(): HarnessAdapter[] {
 	return Object.values(ADAPTERS);
 }

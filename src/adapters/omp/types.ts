@@ -89,10 +89,16 @@ export function asCtx(v: unknown): HostCtx {
 	// The agent envelope only ever carries kind/id strings (original extensions read just those);
 	// cast fixes the envelope, every field below is checked before use.
 	const agent = r.agent as { kind?: unknown; id?: unknown } | null | undefined;
-	const out: HostCtx = { hasAgent: agent !== null && agent !== undefined };
-	if (agent) {
+	const hasEnvelope = agent !== null && agent !== undefined;
+	const subEnv = process.env.NEURASTREAM_ROLE === "sub";
+	const out: HostCtx = { hasAgent: hasEnvelope || subEnv };
+	if (hasEnvelope) {
 		if (typeof agent.kind === "string") out.kind = agent.kind;
 		if (typeof agent.id === "string") out.id = agent.id;
+	}
+	if (subEnv && (!hasEnvelope || out.kind === "main")) {
+		out.kind = "sub";
+		out.id = process.env.NEURASTREAM_AGENT_ID || "sub";
 	}
 	if (typeof r.cwd === "string") out.cwd = r.cwd;
 	// Harness-injected timer with the original main-guard signature (ctx.setInterval).
@@ -130,7 +136,18 @@ export function asRolloverCtx(v: unknown): RolloverCtx | null {
 	};
 }
 
+/**
+ * Returns whether the current call context belongs to Main rather than a subagent.
+ * Always returns false when `NEURASTREAM_ROLE=sub` is active in the environment.
+ *
+ * Args:
+ *     ctx (unknown): Untyped harness call context
+ *
+ * Returns:
+ *     boolean: True when acting as Main
+ */
 export function isMain(ctx: unknown): boolean {
+	if (process.env.NEURASTREAM_ROLE === "sub") return false;
 	const c = asCtx(ctx);
 	return !c.hasAgent || c.kind === "main";
 }

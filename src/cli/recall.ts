@@ -1,7 +1,7 @@
 // `neurastream recall`: searches the owner's messages and Main's answers (the recall log, see
 // core/owner-log.ts) and shows an entry with the entry it pairs with. Read-only.
 
-import { getAdapter } from "../adapters/index.ts";
+import { allAdapters, getAdapter } from "../adapters/index.ts";
 import { nowSec } from "../core/clock.ts";
 import { ConfigError, loadConfig, type Config } from "../core/config.ts";
 import { helpDoc, printText } from "../core/help.ts";
@@ -103,7 +103,10 @@ function backfillCli(args: string[], cfg: Config): number {
 		}
 		since = at;
 	}
-	const written = backfillOwnerLog(cfg, getAdapter(cfg).ownerTurns(cfg, since));
+	const turns = allAdapters()
+		.flatMap((a) => a.ownerTurns(cfg, since))
+		.sort((a, b) => a.at - b.at);
+	const written = backfillOwnerLog(cfg, turns);
 	console.log(`backfill: ${written} entries`);
 	return 0;
 }
