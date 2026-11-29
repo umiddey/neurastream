@@ -999,10 +999,26 @@ export function handleStandardHook(opts: {
 	return { code: 2, stdout: "" };
 }
 
+function activeHeavyOwner(cfg: Config): string | null {
+	try {
+		const raw = readFileSync(cfg.paths.heavy_owner, "utf8").trim();
+		const m = raw.match(/^([^|\n]+)\|.*\|\s*pid\s+(\d+)\b/);
+		if (!m) return null;
+		const owner = m[1]!.trim().toLowerCase();
+		const pid = Number(m[2]);
+		if (!owner || !Number.isInteger(pid) || pid <= 0) return null;
+		process.kill(pid, 0);
+		return owner;
+	} catch {
+		return null;
+	}
+}
+
 /**
- * Returns the names of live working `herdr` panes that were spawned by `neurastream spawn`
- * (intersected against `staffing.json`, excluding Main's own pane) so native-harness Stop hooks
- * (`agy`, `claude`, `codex`) pass structured live helper names to `checkStop`.
+ * Returns the names of live `herdr` panes that were spawned by `neurastream spawn` (intersected
+ * against `staffing.json`, excluding Main's own pane) and are either actively `working` or holding
+ * a live `heavy-run` lock, so native-harness Stop hooks (`agy`, `claude`, `codex`) pass structured
+ * live helper names to `checkStop`.
  *
  * Args:
  *     env (Record<string, string | undefined>): Process environment map
@@ -1015,6 +1031,7 @@ export function liveHerdrSubagents(env: Record<string, string | undefined>, cfg:
 	if (env.HERDR_ENV !== "1") return [];
 	const staffed = new Set(Object.values(readStaffing(cfg.paths)).flat());
 	if (staffed.size === 0) return [];
+	const heavyOwner = activeHeavyOwner(cfg);
 	const bin = env.HERDR_BIN_PATH || "herdr";
 	const r = spawnSync(bin, ["agent", "list"], { encoding: "utf8", timeout: 2000 });
 	if (r.status !== 0 || !r.stdout) return [];
@@ -1025,11 +1042,13 @@ export function liveHerdrSubagents(env: Record<string, string | undefined>, cfg:
 		const selfPane = env.HERDR_PANE_ID;
 		const live: string[] = [];
 		for (const item of agents) {
-			if (item.agent_status !== "working") continue;
 			const paneId = typeof item.pane_id === "string" ? item.pane_id : "";
 			if (selfPane && paneId === selfPane) continue;
 			const name = typeof item.name === "string" ? item.name : "";
 			if (!name || !staffed.has(name)) continue;
+			const working = item.agent_status === "working";
+			const holdingHeavy = heavyOwner !== null && name.toLowerCase() === heavyOwner;
+			if (!working && !holdingHeavy) continue;
 			if (!live.includes(name)) live.push(name);
 		}
 		return live;

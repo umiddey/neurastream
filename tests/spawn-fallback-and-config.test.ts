@@ -417,4 +417,10 @@ echo '{"result":{"agents":[{"pane_id":"w5:pK","agent":"agy","agent_status":"work
 		JSON.stringify({ "/tmp/plan.md": { names: ["e2p413impl6", "idle-helper"], at: 1 } }),
 	);
 	expect(liveHerdrSubagents(env, cfg)).toEqual(["e2p413impl6"]);
+
+	// When idle-helper holds a live heavy-run PID, it is also treated as live
+	mkdirSync(dirname(cfg.paths.heavy_owner), { recursive: true });
+	writeFileSync(cfg.paths.heavy_owner, `Idle-Helper | raw spec | since 2026-11-29 16:00:00 | pid ${process.pid}\n`);
+	expect(liveHerdrSubagents(env, cfg)).toEqual(["e2p413impl6", "idle-helper"]);
+	rmSync(cfg.paths.heavy_owner, { force: true });
 });
