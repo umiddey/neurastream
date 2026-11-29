@@ -473,3 +473,9 @@ test("P8: a Plan review: line from an agent outside review.agents keeps the prio
 	expect(d.allow).toBe(false);
 	expect(d.reason).toContain(`higher plan ${HIGH} (rank 1) is idle`);
 });
+
+test("a named spawn event records its task name in staffing.json", () => {
+	resetHigh();
+	expect(checkSpawn({ agent: "toy-worker", name: "named-worker-1", invocationKind: "task", brief: `Work ${HIGH} on P1` }, cfg)).toMatchObject({ allow: true });
+	expect(readStaffing(cfg.paths)[HIGH]).toEqual(["named-worker-1"]);
+});

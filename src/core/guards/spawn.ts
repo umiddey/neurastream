@@ -737,7 +737,7 @@ function checkSpawnRules(e: SpawnEvent, cfg: Config, runner: CommandRunner = def
 	}
 	// The owner's pick order and live provider state (plan 20261025_1700 P3), before the spawn records.
 	const staffing: Record<string, string[]> = {};
-	for (const f of named) staffing[f] = [e.agent];
+	for (const f of named) staffing[f] = [e.name || e.agent];
 	recordSpawns(named, cfg.paths, staffing);
 	if (e.name) recordReviewSpawn(e.name, role.plan, cfg.paths);
 	// planner mode P2 (b): the approved planner spawn binds its name to the plan its brief named.
