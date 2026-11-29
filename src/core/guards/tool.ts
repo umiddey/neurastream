@@ -376,7 +376,7 @@ function editWindow(e: ToolEvent, input: Record<string, unknown>, cfg: Config): 
 				write: false,
 				result: deny(
 					`main-guard: tier ${tier} — Main already changed project files ${w.used.length} times in this ${cfg.guards.main_window_min}-minute window ` +
-						`(${limitName} ${limit}; resets in ${mins} min). Main writes plans, not code: put the work in a plan ` +
+						`(${limitName} ${limit}; resets in ${mins} min or on an owner chat message). Main writes plans, not code: put the work in a plan ` +
 						`(listed in ${cfg.paths.queue_index}, phase-0 blockers first) and spawn an implementer. Changes so far: ${w.used.join(", ")}`,
 					"main.edit-window",
 				),

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.29
+
+### Fixed
+
+- Injected `autonomy:` line (`src/core/guards/stop.ts`) and `main.edit-window` deny message (`src/core/guards/tool.ts`) now explicitly state that the edit window resets on the timer **or on an owner chat message**.
+
 ## 0.3.28
 
 ### Added
