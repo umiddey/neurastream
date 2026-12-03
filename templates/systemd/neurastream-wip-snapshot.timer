@@ -2,8 +2,8 @@
 Description=Snapshot unsaved work every hour
 
 [Timer]
-OnBootSec=5min
-OnUnitActiveSec=1h
+OnCalendar=hourly
+RandomizedDelaySec=5min
 Persistent=true
 
 [Install]

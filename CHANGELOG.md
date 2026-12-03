@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.32
+
+### Fixed
+
+- `neurastream-wip-snapshot.timer` runs on `OnCalendar=hourly` (with `Persistent=true`) instead of `OnBootSec`/`OnUnitActiveSec`. The monotonic interval does not advance during suspend, so after a laptop lid-close the next snapshot came up to an hour late and the watcher opened a stale-heartbeat incident; the calendar timer catches the missed run on wake.
+
 ## 0.3.31
 
 ### Fixed

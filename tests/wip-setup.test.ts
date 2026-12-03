@@ -74,7 +74,7 @@ test("linux: on installs the hourly snapshot timer and nothing else", () => {
 	expect(existsSync(paths.snapshot[0]!)).toBe(true);
 	expect(existsSync(paths.snapshot[1]!)).toBe(true);
 	expect(existsSync(paths.backup[1]!)).toBe(false);
-	expect(readFileSync(paths.snapshot[1]!, "utf8")).toContain("OnUnitActiveSec=1h");
+	expect(readFileSync(paths.snapshot[1]!, "utf8")).toContain("OnCalendar=hourly");
 	expect(r.calls).toContainEqual(["--user", "daemon-reload"]);
 	expect(r.calls).toContainEqual(["--user", "enable", "--now", "neurastream-wip-snapshot.timer"]);
 	expect(r.calls).not.toContainEqual(["--user", "enable", "--now", "neurastream-wip-backup.timer"]);
