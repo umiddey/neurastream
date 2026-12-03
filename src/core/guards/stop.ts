@@ -6,6 +6,7 @@ import { currentPlanner, currentTier } from "../autonomy.ts";
 import type { Config } from "../config.ts";
 import { withFileLock, writeAtomicSync } from "../file-lock.ts";
 import * as q from "../queue/lib.ts";
+import { resolveSpawnProfile } from "../runner.ts";
 import { summaryHolder, teamSummaryLines, teamViews } from "../team-client.ts";
 import {
 	ALLOW,
@@ -44,15 +45,30 @@ export function flagCancel(text: string, cfg: Config): string {
 	return `\nmain-guard: ${CANCEL_TODO} Flagged: "${words}"`;
 }
 
-/** The owner prompt's Tools-and-limits card: the call cap, planner mode, approval gate and the open plans' deny-command blockers, three lines at most. */
-function toolsCard(cfg: Config, tier: string, plans: q.Plan[]): string[] {
+/**
+ * Where Main spawns helpers: inside a managed runner session the adapters' spawn guards refuse the
+ * harness task tool for every allowed agent whose resolved spawn profile runner is not "native".
+ */
+function spawnLine(cfg: Config, session: string | null): string {
+	if (!session) return "Spawn: task tool (no managed runner session)";
+	const native = [...q.allowedAgents(cfg.paths.subagents)].filter(a => resolveSpawnProfile(a, cfg).runner === "native");
+	return `Spawn: ${session} session — \`neurastream spawn --agent <name> --plan <plan.md> --cwd <worktree> --brief "<brief>"\`; task tool only for: ${native.join(", ") || "none"}`;
+}
+
+/**
+ * The owner prompt's Tools-and-limits card: the call cap, planner mode, approval gate, the spawn
+ * route (when the adapter names the runner session: null = none; undefined = not reported, no line)
+ * and the open plans' deny-command blockers, four lines at most.
+ */
+function toolsCard(cfg: Config, tier: string, plans: q.Plan[], session: string | null | undefined): string[] {
 	const cap = mainCallsCapOn(cfg, tier) ? `Calls: ${cfg.guards.main_max_calls} per turn (warn at ${cfg.guards.main_warn_calls})` : "Calls: off";
 	const approval = cfg.approval.since ? `plans stamped >= ${cfg.approval.since} need page + approve` : "off";
-	const calls = `${cap} | planner: ${currentPlanner(cfg)} | approval: ${approval}`;
+	const lines = ["Tools and limits", `${cap} | planner: ${currentPlanner(cfg)} | approval: ${approval}`];
+	if (session !== undefined) lines.push(spawnLine(cfg, session));
 	const denies = plans.flatMap(p => p.blockers.filter(b => path.basename(b.script) === "deny-command").map(b => `${path.basename(p.file)}: ${b.args.join(" ")}`));
-	if (!denies.length) return ["Tools and limits", calls];
+	if (!denies.length) return lines;
 	const more = denies.length > 3 ? ` | +${denies.length - 3} more` : "";
-	return ["Tools and limits", calls, `Deny-commands (open plans): ${denies.slice(0, 3).join(" | ")}${more}`];
+	return [...lines, `Deny-commands (open plans): ${denies.slice(0, 3).join(" | ")}${more}`];
 }
 
 /**
@@ -62,9 +78,10 @@ function toolsCard(cfg: Config, tier: string, plans: q.Plan[]): string[] {
  * starts from this guard's own stop continuation ("main-guard: …") is not an owner message: it
  * keeps the counters and the edit window, else every continuation reset the idle streak and a
  * model that only answers text was nudged again forever (2026-10-21 OOM: ~205 agent starts in one
- * non-interactive session).
+ * non-interactive session). `runnerSession` is the managed runner session Main runs in (null =
+ * none); adapters that pass it get the card's spawn-route line.
  */
-export function checkInject(e: InjectEvent, cfg: Config): Decision {
+export function checkInject(e: InjectEvent, cfg: Config, runnerSession?: string | null): Decision {
 	if (e.agent !== "main") return ALLOW;
 	const continuation = e.inject.trimStart().startsWith("main-guard:");
 	if (!continuation) writeWindow({ used: [], windowStart: 0, mainCalls: 0 }, cfg.paths);
@@ -100,7 +117,7 @@ export function checkInject(e: InjectEvent, cfg: Config): Decision {
 	const unlockNote = continuation ? "" : unlockLine(cfg);
 	const mayNote = ` Main may edit Status/WAITING/Waits on/False positive lines. Test before saying "cannot".`;
 	const editLimit = continuation ? "" : `\nautonomy: ${tier} — ${tierNote}${mayNote}${unlockNote}`;
-	const card = continuation ? "" : `\n${toolsCard(cfg, tier, open).join("\n")}`;
+	const card = continuation ? "" : `\n${toolsCard(cfg, tier, open, runnerSession).join("\n")}`;
 	return {
 		allow: true,
 		reason: "",

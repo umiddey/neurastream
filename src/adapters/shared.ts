@@ -1209,7 +1209,7 @@ export function handleStandardHook(opts: {
 		if (!isHookActive(env) || !cfg || hookAgent(env) !== "main") return { code: 0, stdout: "" };
 		const prompt = extractHookPrompt(parseHookPayload(stdinText));
 		const cmdNote = applyHookChatCommand(prompt, cfg);
-		const injected = checkInject({ inject: prompt, agent: "main" }, cfg).inject;
+		const injected = checkInject({ inject: prompt, agent: "main" }, cfg, env.HERDR_ENV === "1" ? "herdr" : null).inject;
 		const text = [cmdNote, injected].filter(Boolean).join("\n");
 		if (!text) return { code: 0, stdout: "" };
 		return {

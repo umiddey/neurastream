@@ -535,7 +535,7 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 		}
 		rateLimit.onOwnerPrompt();
 		limitWake.cancel();
-		const d = checkInject({ inject: prompt, agent: "main" }, cfg);
+		const d = checkInject({ inject: prompt, agent: "main" }, cfg, process.env.HERDR_ENV === "1" ? "herdr" : null);
 		callsSinceStop = d.state?.callsSinceStop ?? callsSinceStop;
 		idleStops = d.state?.idleStops ?? idleStops;
 		const notice = rollover.notice(ctx);

@@ -405,7 +405,7 @@ export function handleAgyHook(
 		if (isDuplicateAgyPrompt(payload, cfg)) return { code: 0, stdout: "{}" };
 		const prompt = extractHookPrompt(payload);
 		const cmdNote = applyHookChatCommand(prompt, cfg);
-		const injected = checkInject({ inject: prompt, agent: "main" }, cfg).inject;
+		const injected = checkInject({ inject: prompt, agent: "main" }, cfg, env.HERDR_ENV === "1" ? "herdr" : null).inject;
 		const text = [cmdNote, injected].filter(Boolean).join("\n");
 		return {
 			code: 0,

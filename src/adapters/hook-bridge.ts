@@ -419,7 +419,7 @@ export function buildSessionStartContext(
 	if (env.NEURASTREAM_MAIN_LAUNCHER === "1") {
 		return [
 			renderBlock(cfg),
-			checkInject({ inject: "", agent: "main" }, cfg).inject,
+			checkInject({ inject: "", agent: "main" }, cfg, env.HERDR_ENV === "1" ? "herdr" : null).inject,
 			buildContinuitySnapshot(cfg, env, opts),
 		]
 			.filter(Boolean)

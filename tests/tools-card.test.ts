@@ -117,7 +117,7 @@ function card(text: string): string[] {
 	if (at < 0) return [];
 	const out = ["Tools and limits"];
 	for (const l of lines.slice(at + 1)) {
-		if (!/^(Calls: |Deny-commands \(open plans\): )/.test(l)) break;
+		if (!/^(Calls: |Spawn: |Deny-commands \(open plans\): )/.test(l)) break;
 		out.push(l);
 	}
 	return out;
@@ -167,4 +167,29 @@ test("the card names planner mode and the approval gate when they are set", () =
 	loadCfg("autonomy:\n  planner: delegated\nguards:\n  main_warn_calls: 2\n  main_max_calls: 3\napproval:\n  since: \"20261120_0000\"\n");
 	writeIndex([]);
 	expect(card(inject("please keep going"))[1]).toBe("Calls: 3 per turn (warn at 2) | planner: delegated | approval: plans stamped >= 20261120_0000 need page + approve");
+});
+
+// The spawn-route line: named by the adapter's runner session; inside one, only runner-native
+// allowed agents may still use the harness task tool (the adapters' spawn guards refuse the rest).
+const injectIn = (session: string | null): string[] => card(checkInject({ inject: "please keep going", agent: "main" } as never, cfg, session).inject ?? "");
+
+test("inside a runner session the card names neurastream spawn and the native-runner agents", () => {
+	writeFileSync(join(agent, "subagents.md"), "## Allowed\n- `glm`\n- `gem`\n- `sol`\n");
+	loadCfg("spawn:\n  default_runner: herdr\n  profiles:\n    gem:\n      runner: native\n    sol:\n      runner: native\n");
+	writeIndex([]);
+	expect(injectIn("herdr")[2]).toBe(
+		'Spawn: herdr session — `neurastream spawn --agent <name> --plan <plan.md> --cwd <worktree> --brief "<brief>"`; task tool only for: gem, sol',
+	);
+});
+
+test("inside a runner session with no native-runner agent the task tool is for none", () => {
+	writeFileSync(join(agent, "subagents.md"), "## Allowed\n- `glm`\n");
+	loadCfg("spawn:\n  default_runner: herdr\n");
+	writeIndex([]);
+	expect(injectIn("herdr")[2]).toEndWith("task tool only for: none");
+});
+
+test("outside a runner session the card says to use the task tool", () => {
+	writeIndex([]);
+	expect(injectIn(null)[2]).toBe("Spawn: task tool (no managed runner session)");
 });

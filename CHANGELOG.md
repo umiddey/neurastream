@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.30
+
+### Added
+
+- Owner-prompt Tools-and-limits card gains a `Spawn:` line (`src/core/guards/stop.ts`): inside a managed runner session (`HERDR_ENV=1`, passed in by the `omp`, `agy`, `claude`/`codex` and session-start adapters) it names `neurastream spawn` and the allowed agents whose spawn profile runner is `native` (the only ones the task tool still takes); outside one it says to use the task tool. Routing is read live from `spawn.default_runner` / `spawn.profiles.*.runner`.
+
 ## 0.3.29
 
 ### Fixed
