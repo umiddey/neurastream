@@ -2,5 +2,6 @@
 Description=neurastream watcher (heartbeats, failed units, incident detectors)
 
 [Service]
+Environment=PATH=%h/.bun/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Type=oneshot
 ExecStart=%h/.bun/bin/neurastream watch

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.31
+
+### Fixed
+
+- systemd user units (`templates/systemd/*.service`) pin `Environment=PATH=%h/.bun/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin`. A timer catch-up run right after boot started before the login session imported its PATH, so `#!/usr/bin/env bun` failed with exit 127 (wip-backup missed a night, watch opened a stale-heartbeat incident).
+
 ## 0.3.30
 
 ### Added

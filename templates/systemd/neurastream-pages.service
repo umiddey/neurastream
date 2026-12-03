@@ -4,6 +4,7 @@ Description=neurastream static pages
 After=network-online.target
 
 [Service]
+Environment=PATH=%h/.bun/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/.bun/bin/neurastream pages serve
 Restart=on-failure
 RestartSec=5
