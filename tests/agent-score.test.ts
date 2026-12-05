@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Run, RunSource } from "../src/core/adapter.ts";
@@ -7,6 +7,7 @@ import { agentScore } from "../src/core/agent-score.ts";
 import { nowSec } from "../src/core/clock.ts";
 import { ConfigError, loadConfig, type Config } from "../src/core/config.ts";
 import { appendLabel } from "../src/core/labels.ts";
+import { ompRunSource, SPAWN_NAME_ENTRY } from "../src/adapters/omp/sessions.ts";
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
@@ -158,4 +159,36 @@ test("gate sees the lost points: a flipped worker ranks below an unflipped one",
 	}
 	expect(out).toContain("WARN gate:");
 	expect(out).toContain("model-b");
+});
+
+const namedAt = (i: number): string => `2026-12-05T10:00:0${i}.000Z`;
+const NAMED_USAGE = { totalTokens: 10, input: 5, cacheRead: 0, cacheWrite: 0, cost: { total: 0.01 } };
+function namedAssistant(stopReason: string, i: number): string {
+	return JSON.stringify({ type: "message", timestamp: namedAt(i), message: { role: "assistant", provider: "prov", model: "m1", stopReason, content: [{ type: "text", text: "done; report follows." }], usage: { ...NAMED_USAGE } } });
+}
+
+test("a herdr-spawned helper named by its session marker scores by its spawn name (I-20261205-8)", () => {
+	const cfg = cfgOf();
+	const root = join(sandbox(), "sessions");
+	const project = join(root, "-Work-named.wt");
+	mkdirSync(project, { recursive: true });
+	// A herdr spawn is a top-level omp process: its session file is dated, so without the
+	// marker build() calls it `MAIN 10-00-00`, kind main, and every agent-score command
+	// refuses the spawn --name.
+	const lines = [
+		JSON.stringify({ type: "custom", customType: SPAWN_NAME_ENTRY, data: { id: "nshelper" }, timestamp: namedAt(0) }),
+		JSON.stringify({ type: "message", timestamp: namedAt(1), message: { role: "user", content: [{ type: "text", text: "plan /tmp/named.md" }] } }),
+		namedAssistant("toolUse", 2),
+		namedAssistant("stop", 3),
+	];
+	writeFileSync(join(project, "2026-12-05T10-00-00-000Z_11111111-2222-4333-8444-555555555555.jsonl"), `${lines.join("\n")}\n`);
+	const source = ompRunSource(root, cfg);
+	expect(agentScore(["penalty", "nshelper", "--kind", "rule-break", "--note", "n"], cfg, source)).toBe(0);
+	const evs = readFileSync(join(cfg.paths.score_state, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+	expect(evs.some((e) => e.type === "penalty" && e.agent === "nshelper" && e.model === "prov/m1")).toBe(true);
+	const text = board(cfg, source);
+	const row = text.split("\n").find((l) => l.includes("| prov/m1 |"));
+	expect(row).toBeDefined();
+	expect(row!).toContain("| 1 (0) |");
+	expect(row!).toContain("| 0.02 |");
 });

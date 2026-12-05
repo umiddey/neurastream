@@ -6,6 +6,10 @@
 
 - `spawn.direction: tab` (also per profile): the herdr runner opens each helper in its own new tab, labelled with the helper's name, instead of splitting Main's pane.
 
+### Fixed
+
+- A helper spawned with `neurastream spawn --name X` now shows as X in `agent-ledger` and scores on `agent-score` (its cost and hours count for its model), instead of hiding as an unnamed `MAIN hh-mm-ss` run.
+
 ## 0.3.33
 
 ### Added
