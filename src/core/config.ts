@@ -69,6 +69,8 @@ export interface Config {
 		min_dollars: number;
 		min_hours: number;
 		waste_weight: number;
+		/** queue-close refuses a complete plan with no agent-score event naming it. Default false. */
+		require_on_close: boolean;
 	};
 	ledger: {
 		default_hours: number;
@@ -659,6 +661,7 @@ function check(cfg: Config): void {
 	if (!(Number.isFinite(cfg.score.waste_weight) && cfg.score.waste_weight >= 0 && cfg.score.waste_weight <= 1)) {
 		throw new ConfigError("score.waste_weight must be between 0 and 1");
 	}
+	if (typeof cfg.score.require_on_close !== "boolean") throw new ConfigError("score.require_on_close must be true or false");
 	if (cfg.ledger.max_slots < 1) throw new ConfigError("ledger.max_slots must be >= 1");
 	if (!Array.isArray(cfg.ledger.prefer) || cfg.ledger.prefer.some(p => typeof p !== "string" || p === ""))
 		throw new ConfigError("ledger.prefer must be a list of agent names in pick order (may be empty)");

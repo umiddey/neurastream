@@ -294,6 +294,25 @@ test("detached done-check clone failure reports the clone error and never runs g
 	}
 });
 
+test("score.require_on_close: a complete plan closes only once agent-score has a record for it; a cancel never needs one", () => {
+	const base = seed();
+	const cfg: Config = { ...base, score: { ...base.score, require_on_close: true } };
+	rmSync(join(TOY, "docs/plans/archive"), { recursive: true, force: true });
+	rmSync(INDEX);
+	writeFileSync(INDEX, `${COMPLETE}\n${CANCELLED}\n`);
+	writeFileSync(COMPLETE, plan("Done plan", "complete", []));
+	writeFileSync(CANCELLED, plan("Dropped plan", "cancelled", ['Cancelled by owner: 2026-10-27 "stop this work now"']));
+	const events = join(cfg.paths.score_state, "events.jsonl");
+	mkdirSync(cfg.paths.score_state, { recursive: true });
+	writeFileSync(events, `${JSON.stringify({ type: "accept", agent: "glm", plan: "/elsewhere/other.md", phase: "P1" })}\n`);
+	expect(queueClose([COMPLETE], cfg)).toBe(1);
+	expect(existsSync(COMPLETE)).toBe(true);
+	expect(queueClose([CANCELLED], cfg)).toBe(0);
+	writeFileSync(events, `${JSON.stringify({ type: "penalty", agent: "glm", kind: "rule-break", plan: COMPLETE, note: "x" })}\n`, { flag: "a" });
+	expect(queueClose([COMPLETE], cfg)).toBe(0);
+	expect(existsSync(COMPLETE)).toBe(false);
+});
+
 afterAll(() => {
 	for (const k of Object.keys(process.env)) if (k.startsWith("QUEUE_")) delete process.env[k];
 	for (const [k, v] of Object.entries(queueEnvBefore)) if (v !== undefined) process.env[k] = v;

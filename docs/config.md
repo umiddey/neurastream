@@ -51,6 +51,7 @@ score:
   min_dollars: 0.01
   waste_weight: 0                    # rank multiplier for wasted-call rate (0 disables)
   min_hours: 0.05
+  require_on_close: false            # true = queue-close refuses a complete plan with no agent-score record for it
 
 rollover:
   enabled: true

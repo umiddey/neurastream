@@ -7,6 +7,7 @@ import type { Config } from "./config.ts";
 import { tryLock } from "./file-lock.ts";
 import { deleteSpawnRecord, mainId } from "./guards.ts";
 import { activePlans, cancelledFile, cancelledLine, closeLog, expandHome, finishedEntry, finishedPath, gitOut as git, landed, prependFinished, sha, updateIndex } from "./queue/lib.ts";
+import { readEvents } from "./agent-score.ts";
 import { fixedIncident } from "./incidents.ts";
 
 // P4 (plan 20261031_0911): the landing check lives in queue/lib.ts (queueProblems' landed lock
@@ -113,6 +114,8 @@ export function queueClose(args: string[], cfg: Config): number {
 	if (plan.errors.length) die(`plan does not match the template: ${plan.errors.join("; ")}`);
 	if (plan.status !== "complete" && plan.status !== "cancelled" && !(auto && plan.status === "open"))
 		die(`plan says "Status: ${plan.status}", not complete or cancelled`);
+	if (cfg.score.require_on_close && plan.status !== "cancelled" && !readEvents(cfg).some(e => typeof e.plan === "string" && path.resolve(e.plan) === file))
+		die(`score.require_on_close is on and agent-score has no record for this plan; run \`agent-score accept|validate|diagnose|penalty ... --plan ${file}\` first`);
 	const cancelling = plan.status === "cancelled";
 	if (plan.worktree && (plan.file === plan.worktree || plan.file.startsWith(`${plan.worktree}/`))) {
 		// The plan file may sit under the named worktree when that worktree IS the main checkout

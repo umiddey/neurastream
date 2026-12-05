@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.33
+
+### Added
+
+- `score.require_on_close` (default `false`): when `true`, `queue-close` refuses a complete plan until `agent-score` holds a record (accept, validate, diagnose or penalty) naming that plan. Cancelled plans close without one.
+
 ## 0.3.32
 
 ### Fixed
