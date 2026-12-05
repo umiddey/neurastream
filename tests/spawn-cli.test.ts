@@ -276,6 +276,7 @@ test("ompExtension activates on NEURASTREAM_ROLE=sub, enforces sub guards, and s
 			registerCommand() {},
 			sendUserMessage() {},
 			sendMessage() {},
+			appendEntry() {},
 		};
 		m.default(host);
 		const ctx = { cwd: ${JSON.stringify(TOY)} };
