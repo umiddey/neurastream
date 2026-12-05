@@ -27,6 +27,20 @@ describe("runners registry", () => {
 	});
 });
 
+test("direction tab: opens the helper in its own new tab and starts the agent in that tab's pane", async () => {
+	const { exec, calls } = recordingExec((args) => {
+		if (args[0] === "tab" && args[1] === "create")
+			return { code: 0, stdout: JSON.stringify({ id: "1", result: { type: "tab_created", root_pane: { pane_id: "w5:p4K" }, tab: { tab_id: "w5:t12" } } }), stderr: "" };
+		if (args[0] === "agent" && args[1] === "start") return { code: 0, stdout: "{}", stderr: "" };
+		return { code: 1, stdout: "", stderr: "unexpected" };
+	});
+	const runner = createHerdrRunner({ exec, env: { HERDR_ENV: "1" } });
+	const handle = await runner.start({ name: "du1g1plan", kind: "omp", cwd: "/tmp/repo", direction: "tab", env: { B: "2", A: "1" }, args: [] });
+	expect(handle.paneId).toBe("w5:p4K");
+	expect(calls[0]).toEqual(["tab", "create", "--cwd", "/tmp/repo", "--label", "du1g1plan", "--env", "A=1", "--env", "B=2", "--no-focus"]);
+	expect(calls[1]?.slice(0, 7)).toEqual(["agent", "start", "du1g1plan", "--kind", "omp", "--pane", "w5:p4K"]);
+});
+
 describe("herdr runner", () => {
 	test("happy path: splits pane with sorted env, starts agent with args, returns SpawnHandle", async () => {
 		const { exec, calls } = recordingExec((args) => {

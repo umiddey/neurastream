@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.34
+
+### Added
+
+- `spawn.direction: tab` (also per profile): the herdr runner opens each helper in its own new tab, labelled with the helper's name, instead of splitting Main's pane.
+
 ## 0.3.33
 
 ### Added

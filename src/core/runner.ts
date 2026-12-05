@@ -6,8 +6,9 @@ import type { Config } from "./config.ts";
 /** Normalized lifecycle state reported by an agent runner. */
 export type AgentLifecycleState = "idle" | "working" | "blocked" | "done" | "unknown";
 
-/** Supported pane split directions when launching a helper in a managed pane. */
-export type SpawnDirection = "right" | "down";
+/** Where a helper opens: a pane split right/down of Main's pane, or its own new tab. */
+export const SPAWN_DIRECTIONS = ["right", "down", "tab"] as const;
+export type SpawnDirection = (typeof SPAWN_DIRECTIONS)[number];
 
 /** Supported functional roles for spawn profiles used in cross-harness routing. */
 export type SpawnRole = "implementer" | "planner" | "reviewer";
@@ -175,8 +176,8 @@ export function resolveSpawnProfile(agentName: string, cfg: Config, opts: Resolv
 	if (opts.knownRunners && !opts.knownRunners.includes(runner)) {
 		throw new Error(`spawn profile "${trimmed}": unknown runner "${runner}"; known: ${opts.knownRunners.join(", ")}`);
 	}
-	if (direction !== "right" && direction !== "down") {
-		throw new Error(`spawn profile "${trimmed}": direction must be "right" or "down"`);
+	if (!SPAWN_DIRECTIONS.includes(direction)) {
+		throw new Error(`spawn profile "${trimmed}": direction must be "right", "down" or "tab"`);
 	}
 	if (!Number.isFinite(startTimeoutMs) || startTimeoutMs <= 0) {
 		throw new Error(`spawn profile "${trimmed}": start_timeout_ms must be > 0`);

@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { WriteCheckConfig } from "./write-check.ts";
-import { SPAWN_ROLES, type SpawnDirection, type SpawnProfileConfig, type SpawnRole } from "./runner.ts";
+import { SPAWN_DIRECTIONS, SPAWN_ROLES, type SpawnDirection, type SpawnProfileConfig, type SpawnRole } from "./runner.ts";
 import { teamConfigError } from "./team-labels.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -574,8 +574,8 @@ function checkSpawnConfig(spawn: Config["spawn"]): void {
 	if (typeof spawn.fallback_harness !== "string" || (spawn.fallback_harness !== "" && !SPAWN_SLUG_RE.test(spawn.fallback_harness))) {
 		throw new ConfigError("spawn.fallback_harness must be empty or a valid harness slug");
 	}
-	if (spawn.direction !== "right" && spawn.direction !== "down") {
-		throw new ConfigError('spawn.direction must be "right" or "down"');
+	if (!SPAWN_DIRECTIONS.includes(spawn.direction)) {
+		throw new ConfigError('spawn.direction must be "right", "down" or "tab"');
 	}
 	if (typeof spawn.start_timeout_ms !== "number" || !Number.isFinite(spawn.start_timeout_ms) || !(spawn.start_timeout_ms > 0)) {
 		throw new ConfigError("spawn.start_timeout_ms must be a number > 0");
@@ -613,8 +613,8 @@ function checkSpawnConfig(spawn: Config["spawn"]): void {
 		if (raw.role !== undefined && (typeof raw.role !== "string" || !SPAWN_ROLES.includes(raw.role as SpawnRole))) {
 			throw new ConfigError(`${at}.role must be "implementer", "planner", or "reviewer"`);
 		}
-		if (raw.direction !== undefined && raw.direction !== "right" && raw.direction !== "down") {
-			throw new ConfigError(`${at}.direction must be "right" or "down"`);
+		if (raw.direction !== undefined && !SPAWN_DIRECTIONS.includes(raw.direction as SpawnDirection)) {
+			throw new ConfigError(`${at}.direction must be "right", "down" or "tab"`);
 		}
 		if (raw.start_timeout_ms !== undefined && (typeof raw.start_timeout_ms !== "number" || !Number.isFinite(raw.start_timeout_ms) || !(raw.start_timeout_ms > 0))) {
 			throw new ConfigError(`${at}.start_timeout_ms must be a number > 0`);

@@ -28,7 +28,7 @@ harness: omp   # the adapter that serves runs, traces, launch, install and docto
 spawn:
   default_runner: herdr   # runner backend used when spawning helper panes
   fallback_harness: ""   # optional fallback harness used if primary harness fails to start
-  direction: right   # split direction for new helper panes (right or down)
+  direction: right   # where new helpers open: right or down (pane split beside Main) or tab (own new tab)
   start_timeout_ms: 30000   # startup readiness timeout in milliseconds
   timeout_ms: 600000   # default prompt and wait timeout in milliseconds
   profiles: {}   # per-agent overrides ({harness, fallback_harness, runner, model, provider, role, direction, start_timeout_ms, timeout_ms, args, env})

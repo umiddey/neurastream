@@ -150,25 +150,22 @@ export function createHerdrRunner(opts: HerdrRunnerOptions = {}): AgentRunner {
 				if (checkEnv && activeEnv.HERDR_ENV !== "1") {
 					throw new Error("herdr start: HERDR_ENV=1 is required to split a pane inside Herdr");
 				}
-				const splitArgs = [
-					"pane",
-					"split",
-					"--current",
-					"--direction",
-					spec.direction ?? "right",
-					"--cwd",
-					spec.cwd,
-				];
+				const tab = spec.direction === "tab";
+				const openArgs = tab
+					? ["tab", "create", "--cwd", spec.cwd, "--label", name]
+					: ["pane", "split", "--current", "--direction", spec.direction ?? "right", "--cwd", spec.cwd];
 				for (const key of Object.keys(spec.env).sort()) {
-					splitArgs.push("--env", `${key}=${spec.env[key] ?? ""}`);
+					openArgs.push("--env", `${key}=${spec.env[key] ?? ""}`);
 				}
-				splitArgs.push("--no-focus");
+				openArgs.push("--no-focus");
 
-				const splitRes = await run("pane split", splitArgs);
-				const splitJson = parseJson(splitRes.stdout);
-				const parsedPaneId = asObj(asObj(splitJson?.result)?.pane)?.pane_id;
+				const action = tab ? "tab create" : "pane split";
+				const openRes = await run(action, openArgs);
+				const result = asObj(parseJson(openRes.stdout)?.result);
+				const field = tab ? "root_pane" : "pane";
+				const parsedPaneId = asObj(result?.[field])?.pane_id;
 				if (typeof parsedPaneId !== "string" || parsedPaneId.trim() === "") {
-					throw new Error(`herdr pane split did not return .result.pane.pane_id: ${splitRes.stdout.trim()}`);
+					throw new Error(`herdr ${action} did not return .result.${field}.pane_id: ${openRes.stdout.trim()}`);
 				}
 				paneId = parsedPaneId;
 				createdPane = true;
