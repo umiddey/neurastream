@@ -52,7 +52,7 @@ import { createLimitWake } from "./limit-wake.ts";
 import "./package-ops.ts";
 import { createRateLimitController, limitProbeSpawn, recordProviderOutFromRateLimit, recordProviderOutFromTask } from "./rate-limit-controller.ts";
 import { createRolloverController } from "./rollover-controller.ts";
-import { defaultCompletedResults, defaultRunSource, runIdOf } from "./sessions.ts";
+import { defaultCompletedResults, defaultRunSource, runIdOf, SPAWN_NAME_ENTRY } from "./sessions.ts";
 import { parseTraceFile } from "./traces.ts";
 import { asCtx, asRecord, asRolloverCtx, asString, call, isMain, lastAssistantIn, toExtensionResult, type EventReply, type ExtensionHost, type RolloverCtx } from "./types.ts";
 
@@ -422,6 +422,12 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 
 	pi.on("session_start", (_e, ctx) => {
 		const c = asCtx(ctx);
+		// A herdr-spawned helper names its own session file (plan 20261205_1947): without the
+		// marker the dated file builds as `MAIN hh-mm-ss`, kind main, and agent-score refuses
+		// the spawn --name. Task subs (no ROLE) and Main write nothing.
+		if (process.env.NEURASTREAM_ROLE === "sub" && process.env.NEURASTREAM_AGENT_ID) {
+			pi.appendEntry(SPAWN_NAME_ENTRY, { id: process.env.NEURASTREAM_AGENT_ID });
+		}
 		// Original: proceed only when no agent is set or it is the main session.
 		if (c.hasAgent && c.kind !== "main") return;
 		// One live Main session per id (plan 20261103_1146 P2): the first session_start in this

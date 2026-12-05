@@ -374,11 +374,13 @@ if (args[0] === "agent" && args[1] === "prompt") {
 	const probe = \`
 		const m = await import(${JSON.stringify(ompAdapterPath)});
 		const handlers = new Map();
+		const appended = [];
 		const host = {
 			on(ev, cb) { handlers.set(ev, [...(handlers.get(ev) ?? []), cb]); },
 			registerCommand() {},
 			sendUserMessage() {},
 			sendMessage() {},
+			appendEntry(customType, data) { appended.push([customType, data]); },
 		};
 		m.default(host);
 		const ctx = { cwd: process.cwd() };
@@ -389,7 +391,7 @@ if (args[0] === "agent" && args[1] === "prompt") {
 		for (const cb of handlers.get("tool_call") ?? []) blockedPush.push(await cb({ toolName: "bash", input: { command: "git push" }, toolCallId: "c1" }, ctx));
 		const blockedPath = [];
 		for (const cb of handlers.get("tool_call") ?? []) blockedPath.push(await cb({ toolName: "write", input: { path: "secret/token.txt", content: "x" }, toolCallId: "c2" }, ctx));
-		console.log(JSON.stringify({ role: process.env.NEURASTREAM_ROLE, startOut, blockedPush, blockedPath }));
+		console.log(JSON.stringify({ role: process.env.NEURASTREAM_ROLE, startOut, blockedPush, blockedPath, appended }));
 	\`;
 	const r = spawnSync(process.execPath, ["-e", probe, args[3]], {
 		cwd: pane.cwd,
@@ -421,6 +423,8 @@ process.exit(1);
 			"spawn",
 			"--agent",
 			"omp-coder",
+			"--name",
+			"nsflowtwo",
 			"--plan",
 			sb.planFile,
 			"--cwd",
@@ -442,8 +446,10 @@ process.exit(1);
 		startOut: { message?: { customType: string; content: string } }[];
 		blockedPush: { block?: boolean; reason?: string }[];
 		blockedPath: { block?: boolean; reason?: string }[];
+		appended: [string, { id: string }][];
 	};
 	expect(inner.role).toBe("sub");
+	expect(inner.appended).toEqual([["neurastream.agent", { id: "nsflowtwo" }]]);
 	expect(inner.startOut[0]?.message?.customType).toBe("main-guard.rules");
 	expect(inner.startOut[0]?.message?.content).toContain("# E2E Repo Rules");
 	expect(inner.blockedPush[0]?.block).toBe(true);

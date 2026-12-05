@@ -162,6 +162,7 @@ test("the omp adapter steers once on tool_result and the hand-back clears it", (
 			registerCommand: () => {},
 			sendUserMessage: content => sent.push(typeof content === "string" ? content : JSON.stringify(content)),
 			sendMessage: () => {},
+			appendEntry: () => {},
 		},
 		cfg,
 		() => cfg,

@@ -63,6 +63,11 @@ function costOf(m: Record<string, unknown>): number {
 	return c && typeof c.total === "number" ? c.total : 0;
 }
 
+/** Custom session-entry type that names a herdr-spawned helper (plan 20261205_1947): the
+ *  extension host writes `{ id: <name> }` at session_start; `build` reads it back so
+ *  `agent-score`/`agent-ledger` see the run as a named sub instead of `MAIN hh-mm-ss`. */
+export const SPAWN_NAME_ENTRY = "neurastream.agent";
+
 /** Ledger run id for a session file: `MAIN <HH-MM-SS>` for dated main files, stem otherwise. */
 export function runIdOf(file: string): string {
 	const stem = basename(file).slice(0, -6);

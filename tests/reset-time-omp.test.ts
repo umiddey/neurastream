@@ -15,6 +15,7 @@ const host = {
 	registerCommand() {},
 	sendUserMessage() {},
 	sendMessage() {},
+	appendEntry() {},
 };
 // applyQueueEnv below points QUEUE_* env at the sandbox; restore the caller's at the end.
 const queueEnvBefore = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith("QUEUE_")));

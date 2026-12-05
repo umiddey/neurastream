@@ -246,6 +246,7 @@ function fakeHost(): {
 	registerCommand(): void;
 	sendUserMessage(): void;
 	sendMessage(): void;
+	appendEntry(): void;
 } {
 	const handlers = new Map<string, Handler[]>();
 	return {
@@ -255,6 +256,7 @@ function fakeHost(): {
 		registerCommand() {},
 		sendUserMessage() {},
 		sendMessage() {},
+		appendEntry() {},
 		async emit(event, payload, ctx) {
 			const results = await Promise.all((handlers.get(event) ?? []).map(cb => cb(payload, ctx)));
 			return results.filter(r => r !== undefined);

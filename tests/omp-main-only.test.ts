@@ -71,6 +71,7 @@ function recordingHost(): { events: Map<string, Handler[]>; commands: Map<string
 		},
 		sendUserMessage(): void {},
 		sendMessage(): void {},
+		appendEntry(): void {},
 	};
 }
 

@@ -26,6 +26,7 @@ interface FakeHost {
 	sendUserMessage(content: string): void;
 	messages: Array<{ message: { customType: string; content: string; display: boolean }; options: { triggerTurn: boolean; deliverAs: string } }>;
 	sendMessage(message: { customType: string; content: string; display: boolean }, options: { triggerTurn: boolean; deliverAs: string }): void;
+	appendEntry(customType: string, data?: unknown): void;
 	/** Every handler's non-undefined result, in registration order. */
 	emit(event: string, payload: unknown, ctx: MainCtx): Promise<unknown[]>;
 }
@@ -51,6 +52,7 @@ function fakeHost(): FakeHost {
 		sendMessage(message, options) {
 			messages.push({ message, options });
 		},
+		appendEntry() {},
 		async emit(event, payload, ctx) {
 			const out: unknown[] = [];
 			for (const cb of handlers.get(event) ?? []) {

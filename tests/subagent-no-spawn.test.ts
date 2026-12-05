@@ -272,6 +272,7 @@ test("createOmpAdapter before_subagent_spawn blocks spawns when NEURASTREAM_ROLE
 		registerCommand() {},
 		sendUserMessage() {},
 		sendMessage() {},
+		appendEntry() {},
 	};
 	createOmpAdapter(host, cfg, () => cfg);
 	const spawnHandler = handlers.get("before_subagent_spawn")!;

@@ -793,6 +793,7 @@ function fakePi(): { pi: ExtensionHost; sent: (string | ({ type: "text"; text: s
 		registerCommand: () => {},
 		sendUserMessage: content => sent.push(content),
 		sendMessage: () => {},
+		appendEntry: () => {},
 	};
 	return { pi, sent, handlers };
 }
