@@ -168,6 +168,7 @@ test("rollover in-process session_start is never refused", async () => {
 		registerCommand() {},
 		sendUserMessage() {},
 		sendMessage() {},
+		appendEntry() {},
 	};
 	createOmpAdapter(host, loadConfig({ home: HOME, env: {} }));
 	// Test 1's refused host wrote its line to the same sandbox guard log; judge only this test.
@@ -192,6 +193,7 @@ function recordingHost(): { host: ExtensionHost; handlers: Map<string, Handler[]
 		registerCommand() {},
 		sendUserMessage() {},
 		sendMessage() {},
+		appendEntry() {},
 	};
 	return { host, handlers };
 }

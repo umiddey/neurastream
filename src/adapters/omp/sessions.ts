@@ -63,6 +63,11 @@ function costOf(m: Record<string, unknown>): number {
 	return c && typeof c.total === "number" ? c.total : 0;
 }
 
+/** Custom session-entry type that names a herdr-spawned helper (plan 20261205_1947): the
+ *  extension host writes `{ id: <name> }` at session_start; `build` reads it back so
+ *  `agent-score`/`agent-ledger` see the run as a named sub instead of `MAIN hh-mm-ss`. */
+export const SPAWN_NAME_ENTRY = "neurastream.agent";
+
 /** Ledger run id for a session file: `MAIN <HH-MM-SS>` for dated main files, stem otherwise. */
 export function runIdOf(file: string): string {
 	const stem = basename(file).slice(0, -6);
@@ -124,8 +129,10 @@ function build(file: string, cfg: Config, mtime: number, agentsDir: string): Run
 		return null;
 	}
 	const stem = basename(file).slice(0, -6);
-	const isMain = /^\d{4}/.test(stem);
-	const id = runIdOf(file);
+	// A herdr-spawned helper's dated file carries the spawn-name marker (plan 20261205_1947);
+	// seeing it flips both below so the file builds as a named sub.
+	let isMain = /^\d{4}/.test(stem);
+	let id = runIdOf(file);
 	let model = "unknown";
 	let scoreModel = "unknown";
 	let sawProviderModel = false;
@@ -158,6 +165,15 @@ function build(file: string, cfg: Config, mtime: number, agentsDir: string): Run
 			d = obj;
 		} catch {
 			continue;
+		}
+		if (d.type === "custom" && d.customType === SPAWN_NAME_ENTRY) {
+			const named = asObj(d.data)?.id;
+			if (typeof named === "string" && named) {
+				// The spawn --name replaces the dated file's `MAIN hh-mm-ss` id; every
+				// isMain / id.startsWith("MAIN") check below now sees a sub.
+				id = named;
+				isMain = false;
+			}
 		}
 		const ts = typeof d.timestamp === "string" ? parseTs(d.timestamp) : null;
 		if (ts !== null) {

@@ -140,6 +140,7 @@ function recordingHost(): {
 		},
 		sendUserMessage(): void {},
 		sendMessage(): void {},
+		appendEntry(): void {},
 		async emit(event: string, payload: unknown, ctx: unknown): Promise<unknown[]> {
 			const out: unknown[] = [];
 			for (const cb of events.get(event) ?? []) {
@@ -275,6 +276,7 @@ test("ompExtension activates on NEURASTREAM_ROLE=sub, enforces sub guards, and s
 			registerCommand() {},
 			sendUserMessage() {},
 			sendMessage() {},
+			appendEntry() {},
 		};
 		m.default(host);
 		const ctx = { cwd: ${JSON.stringify(TOY)} };
@@ -514,6 +516,7 @@ test("omp before_subagent_spawn blocks native task tool under HERDR_ENV=1 unless
 		registerCommand() {},
 		sendUserMessage() {},
 		sendMessage() {},
+		appendEntry() {},
 	};
 	createOmpAdapter(host, cfg, () => cfg);
 	const spawnHandler = handlers.get("before_subagent_spawn")!;

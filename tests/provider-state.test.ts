@@ -177,6 +177,7 @@ function hostFor(host: FakeHost): ExtensionHost {
 		registerCommand: () => {},
 		sendUserMessage: (content: string) => { host.sent.push(content); },
 		sendMessage: () => {},
+		appendEntry: () => {},
 	};
 }
 

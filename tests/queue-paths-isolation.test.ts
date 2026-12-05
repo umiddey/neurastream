@@ -277,6 +277,7 @@ review:
 		registerCommand() {},
 		sendUserMessage() {},
 		sendMessage() {},
+		appendEntry() {},
 	};
 	createOmpAdapter(host, initial, current);
 	const ctx = { agent: { kind: "main", id: "main" }, cwd: repo };

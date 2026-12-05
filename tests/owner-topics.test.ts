@@ -540,6 +540,7 @@ function fakeHost(): {
 		sendMessage(message) {
 			sent.push(message.content);
 		},
+		appendEntry() {},
 	};
 	return {
 		host,

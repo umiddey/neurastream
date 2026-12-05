@@ -138,6 +138,7 @@ interface Host {
 	registerCommand(name: string, opts: { handler: (args: string, ctx: unknown) => unknown }): void;
 	sendUserMessage(content: string): void;
 	sendMessage(message: { customType: string; content: string; display: boolean }, options: { triggerTurn: boolean; deliverAs: string }): void;
+	appendEntry(customType: string, data?: unknown): void;
 	emit(event: string, payload: unknown, ctx: unknown): Promise<unknown[]>;
 }
 
@@ -154,6 +155,7 @@ function fakeHost(): Host {
 			sent.push(content);
 		},
 		sendMessage() {},
+		appendEntry() {},
 		async emit(event, payload, ctx) {
 			const out: unknown[] = [];
 			for (const cb of handlers.get(event) ?? []) {

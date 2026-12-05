@@ -113,6 +113,7 @@ function adapter(): { emit(event: string, payload: unknown, ctx: unknown): Promi
 		registerCommand() {},
 		sendUserMessage() {},
 		sendMessage() {},
+		appendEntry() {},
 	};
 	createOmpAdapter(host, CFG);
 	return {

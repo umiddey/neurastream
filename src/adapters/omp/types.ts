@@ -8,6 +8,8 @@ export interface ExtensionHost {
 	registerCommand(name: string, opts: { description?: string; handler: (args: unknown, ctx: unknown) => unknown }): void;
 	sendUserMessage(content: string | ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[]): void;
 	sendMessage(message: { customType: string; content: string; display: boolean }, options: { triggerTurn: boolean; deliverAs: "nextTurn" }): void;
+	/** Store a `custom` entry in the session file without entering model context (omp API). */
+	appendEntry(customType: string, data?: unknown): void;
 }
 
 /** The parts of a harness call context the handlers look at. */
