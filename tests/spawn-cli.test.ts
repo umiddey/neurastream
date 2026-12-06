@@ -13,6 +13,7 @@ import { parseMainArgs, runMain } from "../src/cli/commands.ts";
 import { helpText } from "../src/cli/dispatch.ts";
 import { runSpawn } from "../src/cli/spawn.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
+import { readSweepPanes } from "../src/core/spawn-panes.ts";
 import { nowSec, strftime } from "../src/core/clock.ts";
 import type { AgentRunner, RunnerAgentInfo, SpawnHandle, SpawnLaunchSpec } from "../src/core/runner.ts";
 
@@ -152,11 +153,12 @@ function recordingHost(): {
 	};
 }
 
-function fakeRunner(opts: { sendState?: "idle" | "done" | "blocked"; readOutput?: string; agents?: RunnerAgentInfo[] } = {}): {
+function fakeRunner(opts: { sendState?: "idle" | "done" | "blocked"; readOutput?: string; agents?: RunnerAgentInfo[]; waitStates?: ("idle" | "working" | "done" | "blocked")[]; withKeys?: boolean } = {}): {
 	runner: AgentRunner;
 	calls: { op: string; arg?: unknown }[];
 } {
 	const calls: { op: string; arg?: unknown }[] = [];
+	let waitIndex = 0;
 	const handle: SpawnHandle = {
 		runner: "herdr",
 		target: "omp-coder",
@@ -179,8 +181,16 @@ function fakeRunner(opts: { sendState?: "idle" | "done" | "blocked"; readOutput?
 			},
 			async wait(target, waitOpts) {
 				calls.push({ op: "wait", arg: { target, waitOpts } });
-				return { state: "idle" };
+				const states = opts.waitStates ?? ["idle"];
+				return { state: states[Math.min(waitIndex++, states.length - 1)]! };
 			},
+			...(opts.withKeys
+				? {
+						async sendKeys(target, keys: string) {
+							calls.push({ op: "sendKeys", arg: { target, keys } });
+						},
+					}
+				: {}),
 			async read(target, readOpts) {
 				calls.push({ op: "read", arg: { target, readOpts } });
 				return opts.readOutput ?? "finished P1 cleanly";
@@ -435,8 +445,11 @@ test("neurastream spawn: --no-wait and --keep-pane leave pane open; blocked stat
 		},
 	);
 	expect(asyncCode).toBe(0);
-	expect(asyncRun.calls.map((c) => c.op)).toEqual(["start", "send"]);
-	expect(JSON.parse(asyncOut[0]!).keptPane).toBe(true);
+	// Two SUBMIT_WAIT_MS waits follow every --no-wait send; the mock has no sendKeys and never
+	// picks up, so the pane is never recorded — it stays open exactly as before the sweep existed.
+	expect(asyncRun.calls.map((c) => c.op)).toEqual(["start", "send", "wait", "wait"]);
+	expect(JSON.parse(asyncOut[0]!).keptPane).toBe(false);
+	expect(readSweepPanes(cfgAsync)).toEqual({});
 
 	// --keep-pane waits and reads, skips stop
 	const cfgKeep = setupSandbox();
@@ -471,6 +484,129 @@ test("neurastream spawn: --no-wait and --keep-pane leave pane open; blocked stat
 	expect(blockedCode).toBe(1);
 	expect(blockedRun.calls.map((c) => c.op)).toEqual(["start", "send", "read"]);
 	expect(JSON.parse(blockedOut[0]!)).toMatchObject({ ok: false, blocked: true, status: "blocked", keptPane: true });
+});
+
+test("neurastream spawn: --no-wait records the pane after pick-up and `spawn sweep` closes it when done", async () => {
+	const cfg = setupSandbox();
+	const { runner, calls } = fakeRunner({
+		waitStates: ["working"],
+		agents: [{ name: "omp-coder", kind: "omp", paneId: "w1:p42", state: "done", cwd: TOY }],
+	});
+	const out: string[] = [];
+	const code = await runSpawn(["--agent", "omp-coder", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1", "--no-wait", "--json"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: (l) => out.push(l),
+		err: () => {},
+	});
+	expect(code).toBe(0);
+	expect(calls.map((c) => c.op)).toEqual(["start", "send", "wait"]);
+	expect(calls[2]!.arg).toEqual({ target: expect.anything(), waitOpts: { until: ["working", "done", "blocked"], timeoutMs: 10_000 } });
+	expect(JSON.parse(out[0]!).keptPane).toBe(false);
+	expect(readSweepPanes(cfg)).toEqual({ "w1:p42": { name: "omp-coder", ts: expect.any(Number) } });
+	expect(existsSync(join(STATE, "spawn-sweep-panes.json"))).toBe(true);
+
+	// The sweep with the same runner listing the pane done stops that paneId and drops the entry.
+	out.length = 0;
+	const sweepCode = await runSpawn(["sweep", "--json"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: (l) => out.push(l),
+		err: () => {},
+	});
+	expect(sweepCode).toBe(0);
+	expect(JSON.parse(out.at(-1)!)).toEqual({ ok: true, closed: ["w1:p42"], kept: [] });
+	expect(calls.map((c) => c.op)).toEqual(["start", "send", "wait", "list", "stop"]);
+	expect(calls.at(-1)!.arg).toBe("w1:p42");
+	expect(readSweepPanes(cfg)).toEqual({});
+});
+
+test("neurastream spawn: --no-wait --keep-pane records nothing and the sweep closes nothing", async () => {
+	const cfg = setupSandbox();
+	const { runner, calls } = fakeRunner({
+		waitStates: ["working"],
+		agents: [{ name: "omp-coder", kind: "omp", paneId: "w1:p42", state: "done", cwd: TOY }],
+	});
+	const out: string[] = [];
+	const code = await runSpawn(
+		["--agent", "omp-coder", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1", "--no-wait", "--keep-pane", "--json"],
+		{ loadConfig: () => cfg, getRunner: () => runner, out: (l) => out.push(l), err: () => {} },
+	);
+	expect(code).toBe(0);
+	expect(JSON.parse(out[0]!).keptPane).toBe(true);
+	expect(readSweepPanes(cfg)).toEqual({});
+	out.length = 0;
+	const sweepCode = await runSpawn(["sweep", "--json"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: (l) => out.push(l),
+		err: () => {},
+	});
+	expect(sweepCode).toBe(0);
+	expect(JSON.parse(out.at(-1)!)).toEqual({ ok: true, closed: [], kept: [] });
+	expect(calls.map((c) => c.op)).toEqual(["start", "send", "wait", "list"]);
+});
+
+test("neurastream spawn: a recorded pane still blocked is kept by the sweep", async () => {
+	const cfg = setupSandbox();
+	const { runner, calls } = fakeRunner({
+		waitStates: ["blocked"],
+		agents: [{ name: "omp-coder", kind: "omp", paneId: "w1:p42", state: "blocked", cwd: TOY }],
+	});
+	const out: string[] = [];
+	const code = await runSpawn(["--agent", "omp-coder", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1", "--no-wait", "--json"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: (l) => out.push(l),
+		err: () => {},
+	});
+	expect(code).toBe(0);
+	expect(readSweepPanes(cfg)).toEqual({ "w1:p42": { name: "omp-coder", ts: expect.any(Number) } });
+	out.length = 0;
+	const sweepCode = await runSpawn(["sweep", "--json"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: (l) => out.push(l),
+		err: () => {},
+	});
+	expect(sweepCode).toBe(0);
+	expect(JSON.parse(out.at(-1)!)).toEqual({ ok: true, closed: [], kept: ["w1:p42"] });
+	expect(calls.map((c) => c.op)).toEqual(["start", "send", "wait", "list"]);
+	expect(readSweepPanes(cfg)).toEqual({ "w1:p42": { name: "omp-coder", ts: expect.any(Number) } });
+});
+
+test("neurastream spawn: an unsent --no-wait brief gets exactly one Enter and then records", async () => {
+	const cfg = setupSandbox();
+	const { runner, calls } = fakeRunner({ waitStates: ["idle", "working"], withKeys: true });
+	const out: string[] = [];
+	const code = await runSpawn(["--agent", "omp-coder", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1", "--no-wait", "--json"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: (l) => out.push(l),
+		err: () => {},
+	});
+	expect(code).toBe(0);
+	// First wait reads idle (the paste never submitted), one Enter wakes the helper, the second
+	// wait confirms pick-up — then the pane is recorded for the sweep.
+	expect(calls.map((c) => c.op)).toEqual(["start", "send", "wait", "sendKeys", "wait"]);
+	expect(calls[3]!.arg).toEqual({ target: expect.anything(), keys: "Enter" });
+	expect(readSweepPanes(cfg)).toEqual({ "w1:p42": { name: "omp-coder", ts: expect.any(Number) } });
+});
+
+test("neurastream spawn: a helper that never picks up gets one Enter, records nothing, still exits 0", async () => {
+	const cfg = setupSandbox();
+	const { runner, calls } = fakeRunner({ waitStates: ["idle"], withKeys: true });
+	const out: string[] = [];
+	const code = await runSpawn(["--agent", "omp-coder", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1", "--no-wait", "--json"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: (l) => out.push(l),
+		err: () => {},
+	});
+	expect(code).toBe(0);
+	expect(JSON.parse(out[0]!)).toMatchObject({ ok: true, keptPane: false });
+	expect(calls.map((c) => c.op)).toEqual(["start", "send", "wait", "sendKeys", "wait"]);
+	expect(readSweepPanes(cfg)).toEqual({});
 });
 
 test("neurastream spawn list, read, and stop management subcommands", async () => {
