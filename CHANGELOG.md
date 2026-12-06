@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.36
+
+### Added
+
+- `neurastream spawn sweep`: closes finished helper tabs/panes that `--no-wait` spawns opened. Main's tick runs it on its own, so finished helpers no longer pile up.
+
+### Changed
+
+- A `--no-wait` helper's tab or pane now closes by itself when the helper finishes; `--keep-pane` keeps it open.
+- A `--no-wait` brief that was pasted but not submitted now gets one Enter, so the helper starts instead of sitting idle.
+
 ## 0.3.35
 
 ### Fixed
