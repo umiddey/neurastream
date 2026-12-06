@@ -1,0 +1,151 @@
+// Unit tests for `src/core/spawn-panes.ts`: the sweep allow-list file and `sweepDoneSpawns` —
+// fake list/stop seams, an isolated queue_state dir; never a live herdr daemon.
+
+import { afterAll, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Config } from "../src/core/config.ts";
+import type { RunnerAgentInfo } from "../src/core/runner.ts";
+import { readSweepPanes, recordSweepPane, sweepDoneSpawns, sweepPanesFile, type SweepSeams } from "../src/core/spawn-panes.ts";
+
+const TMP = mkdtempSync(join(tmpdir(), "ns-spawn-panes-"));
+afterAll(() => rmSync(TMP, { recursive: true, force: true }));
+
+/** A Config stub with only the path sweep code touches. */
+function sandbox(): { cfg: Config; state: string } {
+	const state = join(TMP, `case-${Math.random().toString(36).slice(2)}`);
+	mkdirSync(state, { recursive: true });
+	return { cfg: { paths: { queue_state: state } } as Config, state };
+}
+
+function agent(paneId: string, name: string, state: RunnerAgentInfo["state"]): RunnerAgentInfo {
+	return { name, kind: "omp", paneId, state };
+}
+
+function seams(
+	agents: RunnerAgentInfo[],
+	stopped: string[],
+	opts: { failStop?: string; listThrows?: boolean } = {},
+): SweepSeams {
+	return {
+		list: async () => {
+			if (opts.listThrows) throw new Error("herdr down");
+			return agents;
+		},
+		stop: async (paneId) => {
+			if (opts.failStop === paneId) throw new Error(`cannot close ${paneId}`);
+			stopped.push(paneId);
+		},
+	};
+}
+
+test("recordSweepPane upserts under lock and drops a stale entry for a reused paneId", () => {
+	const { cfg } = sandbox();
+	recordSweepPane(cfg, "w1:p1", "old-name", 100);
+	recordSweepPane(cfg, "w2:p2", "other", 200);
+	recordSweepPane(cfg, "w1:p1", "new-name", 300);
+	expect(readSweepPanes(cfg)).toEqual({
+		"w2:p2": { name: "other", ts: 200 },
+		"w1:p1": { name: "new-name", ts: 300 },
+	});
+});
+
+test("a corrupt or malformed allow-list file reads as {}", () => {
+	const { cfg, state } = sandbox();
+	writeFileSync(sweepPanesFile(cfg), "{not json");
+	expect(readSweepPanes(cfg)).toEqual({});
+	writeFileSync(sweepPanesFile(cfg), JSON.stringify({ "w1:p1": { name: 5 }, "w2:p2": { name: "ok", ts: 1 } }));
+	expect(readSweepPanes(cfg)).toEqual({ "w2:p2": { name: "ok", ts: 1 } });
+	expect(join(state, "spawn-sweep-panes.json")).toBe(sweepPanesFile(cfg));
+});
+
+test("a done recorded pane is closed, its entry dropped, and unlisted panes never stopped", async () => {
+	const { cfg } = sandbox();
+	recordSweepPane(cfg, "w1:p1", "helper", 1);
+	const stopped: string[] = [];
+	const res = await sweepDoneSpawns(cfg, seams([agent("w1:p1", "helper", "done"), agent("w9:p9", "other-main", "done")], stopped));
+	expect(res).toEqual({ closed: ["w1:p1"], kept: [] });
+	expect(stopped).toEqual(["w1:p1"]);
+	expect(readSweepPanes(cfg)).toEqual({});
+});
+
+test("an idle recorded pane closes too (pick-up was confirmed at record time)", async () => {
+	const { cfg } = sandbox();
+	recordSweepPane(cfg, "w1:p2", "helper", 1);
+	const stopped: string[] = [];
+	const res = await sweepDoneSpawns(cfg, seams([agent("w1:p2", "helper", "idle")], stopped));
+	expect(res).toEqual({ closed: ["w1:p2"], kept: [] });
+	expect(stopped).toEqual(["w1:p2"]);
+	expect(readSweepPanes(cfg)).toEqual({});
+});
+
+test("working/blocked/unknown recorded panes are kept with their entries", async () => {
+	const { cfg } = sandbox();
+	recordSweepPane(cfg, "w1:p3", "helper", 1);
+	recordSweepPane(cfg, "w1:p4", "helper", 2);
+	recordSweepPane(cfg, "w1:p5", "helper", 3);
+	const stopped: string[] = [];
+	const res = await sweepDoneSpawns(
+		cfg,
+		seams([agent("w1:p3", "helper", "working"), agent("w1:p4", "helper", "blocked"), agent("w1:p5", "helper", "unknown")], stopped),
+	);
+	expect(res).toEqual({ closed: [], kept: ["w1:p3", "w1:p4", "w1:p5"] });
+	expect(stopped).toEqual([]);
+	expect(Object.keys(readSweepPanes(cfg))).toEqual(["w1:p3", "w1:p4", "w1:p5"]);
+});
+
+test("a reused paneId (name mismatch) drops the stale entry and keeps the pane", async () => {
+	const { cfg } = sandbox();
+	recordSweepPane(cfg, "w1:p1", "old-helper", 1);
+	const stopped: string[] = [];
+	const res = await sweepDoneSpawns(cfg, seams([agent("w1:p1", "new-helper", "done")], stopped));
+	expect(res).toEqual({ closed: [], kept: [] });
+	expect(stopped).toEqual([]);
+	expect(readSweepPanes(cfg)).toEqual({});
+});
+
+test("an entry whose pane vanished from the list is pruned without a stop call", async () => {
+	const { cfg } = sandbox();
+	recordSweepPane(cfg, "w1:p7", "helper", 1);
+	const stopped: string[] = [];
+	const res = await sweepDoneSpawns(cfg, seams([agent("w1:p8", "someone-else", "done")], stopped));
+	expect(res).toEqual({ closed: [], kept: [] });
+	expect(stopped).toEqual([]);
+	expect(readSweepPanes(cfg)).toEqual({});
+});
+
+test("an empty list does nothing: no stops, no write, entries kept", async () => {
+	const { cfg } = sandbox();
+	recordSweepPane(cfg, "w1:p1", "helper", 1);
+	const before = readFileSync(sweepPanesFile(cfg), "utf8");
+	const stopped: string[] = [];
+	const res = await sweepDoneSpawns(cfg, seams([], stopped));
+	expect(res).toEqual({ closed: [], kept: [] });
+	expect(stopped).toEqual([]);
+	expect(readFileSync(sweepPanesFile(cfg), "utf8")).toBe(before);
+	expect(readSweepPanes(cfg)).toEqual({ "w1:p1": { name: "helper", ts: 1 } });
+});
+
+test("one failed stop keeps its pane and entry; the rest still close", async () => {
+	const { cfg } = sandbox();
+	recordSweepPane(cfg, "w1:p1", "helper", 1);
+	recordSweepPane(cfg, "w1:p2", "helper", 2);
+	const stopped: string[] = [];
+	const res = await sweepDoneSpawns(
+		cfg,
+		seams([agent("w1:p1", "helper", "done"), agent("w1:p2", "helper", "done")], stopped, { failStop: "w1:p1" }),
+	);
+	expect(res).toEqual({ closed: ["w1:p2"], kept: ["w1:p1"] });
+	expect(stopped).toEqual(["w1:p2"]);
+	expect(readSweepPanes(cfg)).toEqual({ "w1:p1": { name: "helper", ts: 1 } });
+});
+
+test("a throwing list rejects and never stops or writes", async () => {
+	const { cfg } = sandbox();
+	recordSweepPane(cfg, "w1:p1", "helper", 1);
+	const stopped: string[] = [];
+	expect(sweepDoneSpawns(cfg, seams([], stopped, { listThrows: true }))).rejects.toThrow("herdr down");
+	expect(stopped).toEqual([]);
+	expect(readSweepPanes(cfg)).toEqual({ "w1:p1": { name: "helper", ts: 1 } });
+});
