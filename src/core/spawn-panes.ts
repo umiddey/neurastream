@@ -1,5 +1,5 @@
 // Sweep allow-list for helper panes a `--no-wait` spawn left open: the only place that says
-// "this pane is ours to close". herdr list rows carry no metadata, so the intent must outlive
+// "this pane is ours to close". Runner list rows carry no metadata, so the intent must outlive
 // the spawning process in queue_state; only a recorded pane whose listed name still matches may
 // close, because `agent list` shows every pane on the server (Main's own, other projects too).
 
@@ -64,7 +64,7 @@ type SweepVerdict = "prune" | "keep" | "closed";
  * is an ended turn because recording happens only after a confirmed pick-up) and whose listed
  * name still equals the stored name (a reused paneId drops the stale entry and keeps the pane).
  * `working`/`blocked`/`unknown` and unlisted panes are never touched. An empty list does nothing —
- * no stops, no write, entries kept — because herdr `list()` also returns `[]` when `.result.agents`
+ * no stops, no write, entries kept — because a runner's `list()` also returns `[]` when `.result.agents`
  * is missing, and pruning then would wipe the allow-list. A failed stop keeps that pane and its
  * entry; the rest continue. One locked write, only when something changed.
  */
