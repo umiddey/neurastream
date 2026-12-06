@@ -117,6 +117,8 @@ export interface AgentRunner {
 	wait(handle: SpawnHandle | string, opts?: SpawnWaitOptions): Promise<SpawnWaitResult>;
 	read(handle: SpawnHandle | string, opts?: SpawnReadOptions): Promise<string>;
 	list(): Promise<RunnerAgentInfo[]>;
+	/** Optional: presses keys into the helper's pane (e.g. `"Enter"` to submit a pasted-but-unsubmitted brief). Runners that cannot type report no `sendKeys`. */
+	sendKeys?(handle: SpawnHandle | string, keys: string): Promise<void>;
 	stop(handle: SpawnHandle | string): Promise<void>;
 }
 

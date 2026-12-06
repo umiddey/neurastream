@@ -12,7 +12,8 @@ import { defaultRunner } from "../core/mr-sweep.ts";
 import { agentProvider, agentRole, reachableAgentsForRole, recordOut, resetEpochFromText } from "../core/provider-state.ts";
 import { readIndex } from "../core/queue/lib.ts";
 import { rateLimited } from "../core/rate-limit.ts";
-import { buildSubagentEnv, resolveSpawnProfile, type AgentRunner, type SpawnHandle, type SpawnProfile, type SpawnReadOptions } from "../core/runner.ts";
+import { recordSweepPane, sweepDoneSpawns } from "../core/spawn-panes.ts";
+import { buildSubagentEnv, resolveSpawnProfile, type AgentLifecycleState, type AgentRunner, type SpawnHandle, type SpawnProfile, type SpawnReadOptions } from "../core/runner.ts";
 import { getRunner, knownRunners } from "../runners/index.ts";
 
 export const SPAWN_USAGE = [
@@ -20,7 +21,11 @@ export const SPAWN_USAGE = [
 	"       neurastream spawn list [--runner <name>] [--json]",
 	"       neurastream spawn read <target> [--source <visible|recent|recent-unwrapped|detection>] [--lines <N>] [--runner <name>] [--json]",
 	"       neurastream spawn stop <pane_id> [--runner <name>] [--json]",
+	"       neurastream spawn sweep [--runner <name>] [--json]",
 ].join("\n");
+
+/** How long a `--no-wait` spawn waits for the helper to visibly pick its brief up: herdr reports `idle` both before pick-up and for a paste that never submitted (the unsent-brief bug), so the wait alone cannot tell the two apart — the flow presses one Enter and waits again (see `confirmPickUp`). */
+const SUBMIT_WAIT_MS = 10_000;
 
 /** Injectable seams for `runSpawn` unit tests. */
 export interface SpawnDeps {
@@ -303,6 +308,120 @@ async function runStop(args: string[], cfg: Config, deps: Required<SpawnDeps>): 
 	}
 }
 
+/**
+ * Runs `neurastream spawn sweep`: closes the allow-listed helper panes whose turn has ended.
+ * Same shape as `runStop` — resolveRunnerName, getRunner, stdout/JSON — and the sweep itself is
+ * `list` + `stop` composed (sweepDoneSpawns), so no new runner call exists.
+ */
+async function runSweep(args: string[], cfg: Config, deps: Required<SpawnDeps>): Promise<number> {
+	const base = resolveRunnerName(args, cfg);
+	if ("error" in base) {
+		deps.err(base.error);
+		return 2;
+	}
+	const badFlag = base.rest.find((a) => a.startsWith("-"));
+	if (badFlag) {
+		deps.err(`unknown argument for spawn sweep: ${badFlag}`);
+		return 2;
+	}
+	try {
+		const runner = deps.getRunner(base.runnerName);
+		const { closed, kept } = await sweepDoneSpawns(cfg, { list: () => runner.list(), stop: (paneId) => runner.stop(paneId) });
+		if (base.json) deps.out(JSON.stringify({ ok: true, closed, kept }));
+		else {
+			deps.out(closed.length > 0 ? `closed ${closed.length}: ${closed.join(", ")}` : "no done panes");
+			if (kept.length > 0) deps.out(`kept ${kept.length}: ${kept.join(", ")}`);
+		}
+		return 0;
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : String(err);
+		if (base.json) deps.out(JSON.stringify({ ok: false, error: msg }));
+		else deps.err(msg);
+		return 1;
+	}
+}
+
+/**
+ * Confirms a `--no-wait` helper picked its brief up: herdr reports `idle` both before pick-up and
+ * for a long paste that never submitted (the unsent-brief bug — the paste sits in the input as an
+ * attachment), so a non-pickup gets exactly one Enter and one more wait. Each wait sits in its own
+ * try/catch because herdr's timeout semantics are unverified: a throw reads as not picked up and
+ * must not fail the spawn. Returns whether a pick-up state was ever seen; a pane that never picked
+ * up is never recorded for the sweep, so the sweep can never close it.
+ */
+async function confirmPickUp(runner: AgentRunner, handle: SpawnHandle): Promise<boolean> {
+	const pickUpStates: AgentLifecycleState[] = ["working", "done", "blocked"];
+	try {
+		const seen = await runner.wait(handle, { until: pickUpStates, timeoutMs: SUBMIT_WAIT_MS });
+		if (pickUpStates.includes(seen.state)) return true;
+	} catch {
+		// a thrown wait reads as not picked up
+	}
+	if (runner.sendKeys) {
+		try {
+			await runner.sendKeys(handle, "Enter");
+		} catch {
+			// best-effort wake; the second wait still decides
+		}
+	}
+	try {
+		const seen = await runner.wait(handle, { until: pickUpStates, timeoutMs: SUBMIT_WAIT_MS });
+		return pickUpStates.includes(seen.state);
+	} catch {
+		return false; // still not picked up: the pane stays open for a hand fix
+	}
+}
+
+/**
+ * Finishes a `--no-wait` spawn: confirms pick-up (one Enter on the unsent-brief path), records the
+ * pane for the sweep unless `--keep-pane`, and prints the result. `runSpawn` returns this promise
+ * straight out of its launch loop — no new `await` may sit in that loop body (lint). All failures
+ * here are caught: the spawn must not fail because a wait, a wake or a record did.
+ */
+async function finishNoWait(opts: {
+	runner: AgentRunner;
+	handle: SpawnHandle;
+	cfg: Config;
+	keepPane: boolean;
+	json: boolean;
+	out: (line: string) => void;
+	profile: { agent: string; runner: string };
+	harness: string;
+	fallbackFrom?: string;
+	failoverFrom?: string;
+}): Promise<number> {
+	const pickedUp = await confirmPickUp(opts.runner, opts.handle);
+	if (!opts.keepPane && pickedUp) {
+		try {
+			recordSweepPane(opts.cfg, opts.handle.paneId, opts.handle.name, Date.now());
+		} catch {
+			// a failed record just leaves the pane hand-stoppable; never fail the spawn
+		}
+	}
+	if (opts.json) {
+		opts.out(
+			JSON.stringify({
+				ok: true,
+				agent: opts.profile.agent,
+				name: opts.handle.name,
+				harness: opts.harness,
+				...(opts.fallbackFrom ? { fallbackFrom: opts.fallbackFrom } : {}),
+				...(opts.failoverFrom ? { failoverFrom: opts.failoverFrom } : {}),
+				runner: opts.profile.runner,
+				paneId: opts.handle.paneId,
+				keptPane: opts.keepPane,
+			}),
+		);
+	} else {
+		const via = opts.fallbackFrom
+			? `${opts.harness} fallback from ${opts.fallbackFrom} via ${opts.profile.runner}`
+			: `${opts.harness} via ${opts.profile.runner}`;
+		const failoverNote = opts.failoverFrom ? `, failover from ${opts.failoverFrom}` : "";
+		opts.out(`spawned ${opts.handle.name} in pane ${opts.handle.paneId} (${via}${failoverNote})`);
+	}
+	return 0;
+}
+
 function loadBrief(parsed: ParsedLaunchArgs): string {
 	const raw = parsed.brief !== undefined ? parsed.brief : readFileSync(path.resolve(parsed.briefFile!), "utf8");
 	if (!raw.trim()) throw new Error("brief text must be non-empty");
@@ -369,7 +488,7 @@ function nextSameRoleAgent(cfg: Config, failedAgent: string, now: number): strin
 }
 
 /**
- * Executes `neurastream spawn` and its management subcommands (`list`, `read`, `stop`).
+ * Executes `neurastream spawn` and its management subcommands (`list`, `read`, `stop`, `sweep`).
  * Refuses mutating launch and `stop` calls when `NEURASTREAM_ROLE === "sub"`, enforces core
  * `checkSpawn` gates for Main before resolving the spawn profile, adapter launch spec, subagent
  * environment, and configured `AgentRunner`, and automatically fails over once to the next
@@ -419,6 +538,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 	if (sub === "list") return runList(args.slice(1), cfg, deps);
 	if (sub === "read") return runRead(args.slice(1), cfg, deps);
 	if (sub === "stop") return runStop(args.slice(1), cfg, deps);
+	if (sub === "sweep") return runSweep(args.slice(1), cfg, deps);
 
 	const parsed = parseLaunchArgs(args);
 	if ("error" in parsed) {
@@ -516,28 +636,21 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 			if (parsed.noWait) {
 				await activeRunner.send(handle, brief, { wait: false });
 				keepPane = true;
-				if (parsed.json) {
-					deps.out(
-						JSON.stringify({
-							ok: true,
-							agent: resolvedProfile.agent,
-							name: handle.name,
-							harness: activeHarness,
-							...(fallbackFrom ? { fallbackFrom } : {}),
-							...(failoverFrom ? { failoverFrom } : {}),
-							runner: resolvedProfile.runner,
-							paneId: handle.paneId,
-							keptPane: true,
-						}),
-					);
-				} else {
-					const via = fallbackFrom
-						? `${activeHarness} fallback from ${fallbackFrom} via ${resolvedProfile.runner}`
-						: `${activeHarness} via ${resolvedProfile.runner}`;
-					const failoverNote = failoverFrom ? `, failover from ${failoverFrom}` : "";
-					deps.out(`spawned ${handle.name} in pane ${handle.paneId} (${via}${failoverNote})`);
-				}
-				return 0;
+				// The pane stays open (the finally above skips stop); finishNoWait carries the
+				// pick-up wait, the one Enter on the unsent-brief path, and the sweep record.
+				// `--keep-pane` is the only opt-out from the sweep.
+				return finishNoWait({
+					runner: activeRunner,
+					handle,
+					cfg,
+					keepPane: parsed.keepPane,
+					json: parsed.json,
+					out: deps.out,
+					profile: { agent: resolvedProfile.agent, runner: resolvedProfile.runner },
+					harness: activeHarness,
+					...(fallbackFrom ? { fallbackFrom } : {}),
+					...(failoverFrom ? { failoverFrom } : {}),
+				});
 			}
 
 			const sent = await activeRunner.send(handle, brief, { wait: true, timeoutMs: resolvedProfile.timeoutMs });

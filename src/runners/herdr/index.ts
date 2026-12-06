@@ -283,6 +283,12 @@ export function createHerdrRunner(opts: HerdrRunnerOptions = {}): AgentRunner {
 			if (!paneId) throw new Error("herdr stop: pane id must be non-empty");
 			await run("pane close", ["pane", "close", paneId]);
 		},
+
+		async sendKeys(handle: SpawnHandle | string, keys: string): Promise<void> {
+			const paneId = paneIdOf(handle).trim();
+			if (!paneId) throw new Error("herdr sendKeys: pane id must be non-empty");
+			await run("pane send-keys", ["pane", "send-keys", paneId, keys]);
+		},
 	};
 }
 

@@ -39,11 +39,12 @@ import { burdenRule, repoRules, rulesChanged } from "../../core/repo-rules.ts";
 import { notePath, ownerText, spawnRefusal } from "../../core/rollover.ts";
 import { resolveSpawnProfile } from "../../core/runner.ts";
 import { loadKnownSecrets, redactSecrets, redactSummary } from "../../core/secret-redact.ts";
+import { readSweepPanes } from "../../core/spawn-panes.ts";
 import { realTailscale } from "../../core/tailscale.ts";
 import { remoteStoreFor } from "../../core/team-client.ts";
 import { actionsRules, ownedRepoOf, suspiciousActions, unreportedFindings } from "../../core/trace-actions.ts";
 import { checkWrite, deferSteer, type WriteCheckConfig } from "../../core/write-check.ts";
-import { autoClose } from "./auto-close.ts";
+import { autoClose, spawnSweep } from "./auto-close.ts";
 import { registerChatCommands } from "./chat-commands.ts";
 import { CLAIM_BEAT_MS, deliverOwnerInbox, OWNER_INBOX_POLL_MS, ownerInboxCursorPath, ownerInboxMessage, pendingInboxRecords, pressureTick, seedInboxFloor } from "./inbox.ts";
 import { adapterLog, MAIN_ENV } from "./launch.ts";
@@ -56,7 +57,7 @@ import { defaultCompletedResults, defaultRunSource, runIdOf, SPAWN_NAME_ENTRY } 
 import { parseTraceFile } from "./traces.ts";
 import { asCtx, asRecord, asRolloverCtx, asString, call, isMain, lastAssistantIn, toExtensionResult, type EventReply, type ExtensionHost, type RolloverCtx } from "./types.ts";
 
-export { adapterLog, autoClose, CLAIM_BEAT_MS, deliverOwnerInbox, limitProbeSpawn, OWNER_INBOX_POLL_MS, ownerInboxCursorPath, ownerInboxMessage, pendingInboxRecords, pressureTick, recordProviderOutFromRateLimit, toExtensionResult, type ExtensionHost };
+export { adapterLog, autoClose, CLAIM_BEAT_MS, deliverOwnerInbox, limitProbeSpawn, OWNER_INBOX_POLL_MS, ownerInboxCursorPath, ownerInboxMessage, pendingInboxRecords, pressureTick, recordProviderOutFromRateLimit, spawnSweep, toExtensionResult, type ExtensionHost };
 
 /** Optional test/caller seams for `createOmpAdapter`. */
 export interface OmpAdapterOptions {
@@ -446,12 +447,19 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 			}
 			heldSessionLock = held;
 		}
-		autoClose(cfg);
+		// The Main tick: queue auto-close, then the done-pane sweep — the sweep child starts only
+		// when some pane is recorded (revautoc2: an empty allow-list costs no child, no runner
+		// list, no log line), at session start and every queue.auto_close_min alike.
+		const tick = (): void => {
+			autoClose(cfg);
+			if (Object.keys(readSweepPanes(cfg)).length > 0) spawnSweep(cfg);
+		};
+		tick();
 		if (timer) return;
 		const every = cfg.queue.auto_close_min * 60_000;
 		const t: unknown = c.setInterval
-			? c.setInterval(() => autoClose(cfg), every)
-			: setInterval(() => autoClose(cfg), every);
+			? c.setInterval(() => tick(), every)
+			: setInterval(() => tick(), every);
 		if (t && typeof t === "object" && "unref" in t && typeof t.unref === "function") t.unref();
 		timer = t;
 		// The owner-inbox poll (P3b): Main's session only — this handler returned for every other.

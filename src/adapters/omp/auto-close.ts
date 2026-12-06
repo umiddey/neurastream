@@ -13,12 +13,61 @@ import { join } from "node:path";
 import type { Config } from "../../core/config.ts";
 import * as q from "../../core/queue/lib.ts";
 import { adapterLog } from "./launch.ts";
+import { PACKAGE_ROOT } from "./package-root.ts";
 
 export function closeChildArgs(plan: string, auto: boolean): [string, string[]] {
 	const bin = process.env.QUEUE_CLOSE_BIN;
 	const args = auto ? ["--auto", plan] : [plan];
 	if (bin) return [bin, args];
 	return [join(import.meta.dir, "..", "..", "..", "bin", "queue-close"), args];
+}
+
+/**
+ * Child args for the done-pane sweep: SPAWN_SWEEP_BIN overrides the binary (tests); without it the
+ * package's own `neurastream` bin (src/cli/main.ts, `#!/usr/bin/env bun`) runs `spawn sweep`, built
+ * from PACKAGE_ROOT like launch.ts's doctor child instead of a third hand-rolled join (revautoc3
+ * 12:19). There is no `bin/spawn` and none is added.
+ */
+export function sweepChildArgs(): [string, string[]] {
+	const args = ["spawn", "sweep"];
+	const bin = process.env.SPAWN_SWEEP_BIN;
+	if (bin) return [bin, args];
+	return [join(PACKAGE_ROOT, "src", "cli", "main.ts"), args];
+}
+
+/**
+ * Starts the done-pane sweep as a detached child, stdio appended to <queue_state>/spawn-sweep.log
+ * (the per-plan close-log pattern). The fork-bomb rule still holds — never process.execPath — and
+ * is easy here: `spawn sweep` only lists and closes panes, it spawns nothing. Returns false (and
+ * logs) when the child could not start; a failed sweep must never fail the tick.
+ */
+export function spawnSweep(cfg: Config): boolean {
+	try {
+		mkdirSync(cfg.paths.queue_state, { recursive: true });
+	} catch {}
+	try {
+		const outFile = join(cfg.paths.queue_state, "spawn-sweep.log");
+		const out = openSync(outFile, "a");
+		const [bin, args] = sweepChildArgs();
+		const childEnv: NodeJS.ProcessEnv = {
+			...process.env,
+			HOME: cfg.paths.home,
+			QUEUE_AGENT: cfg.paths.agent_dir,
+			QUEUE_INDEX: cfg.paths.queue_index,
+			QUEUE_BLOCKERS: cfg.paths.blockers,
+			QUEUE_STATE: cfg.paths.queue_state,
+			QUEUE_SUBAGENTS: cfg.paths.subagents,
+			QUEUE_CANCELLED: cfg.paths.cancelled,
+			QUEUE_UNLOCK: cfg.paths.unlock,
+		};
+		const child = spawn(bin, args, { detached: true, stdio: ["ignore", out, out], env: childEnv });
+		child.unref();
+		closeSync(out);
+		return true;
+	} catch (err) {
+		adapterLog(cfg, `spawn-sweep: could not start: ${err}`);
+		return false;
+	}
 }
 
 export function autoClose(cfg: Config): string[] {
