@@ -12,7 +12,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { autoClose } from "../src/adapters/omp/index.ts";
+import { autoClose, spawnSweep } from "../src/adapters/omp/index.ts";
 import type { StopEvent } from "../src/core/adapter.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
 import { checkStop, planGate } from "../src/core/guards.ts";
@@ -268,3 +268,22 @@ test("(m) a branched plan with zero phases and a landed branch is not a candidat
 	const zero = { ...parsePlan(repo, file, openPlanText({ title: "no phases", branch: "fix/no-phases", done: "exit 1" })), phases: { done: 0, total: 0 }, errors: [] as string[] };
 	expect(autoCloseCandidate(zero)).toBe(false);
 });
+
+// Done-pane sweep (plan 20261206_0625_autoclose_done_panes): SPAWN_SWEEP_BIN at a recording stub,
+// the per-plan close-log pattern — the child's stdout lands in <queue_state>/spawn-sweep.log.
+test("(n) spawnSweep starts a detached sweep child appending to <queue_state>/spawn-sweep.log", () => {
+	const s = seed();
+	const stub = join(s.home, "sweep-stub");
+	writeFileSync(stub, `#!/bin/sh\necho "swept $@"\n`);
+	chmodSync(stub, 0o755);
+	const prevBin = process.env.SPAWN_SWEEP_BIN;
+	process.env.SPAWN_SWEEP_BIN = stub;
+	try {
+		expect(spawnSweep(s.cfg)).toBe(true);
+	} finally {
+		if (prevBin === undefined) delete process.env.SPAWN_SWEEP_BIN;
+		else process.env.SPAWN_SWEEP_BIN = prevBin;
+	}
+	const log = join(s.state, "spawn-sweep.log");
+	expect(waitFor(() => existsSync(log) && readFileSync(log, "utf8").includes("swept spawn sweep"), 10_000)).toBe(true);
+}, 15_000);
