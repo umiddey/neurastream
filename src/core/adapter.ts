@@ -201,6 +201,8 @@ export interface StopEvent {
 	ledgerText: string;
 	/** Structured names of live spawned subagents (intersected with staffing state). */
 	liveAgents?: string[];
+	/** Adapter-fetched names that must NOT count as live: a helper parked `blocked` on a question cannot wake Main, so it must not hold the stop open on a false wake promise (20261207_0543 P3). */
+	notLive?: string[];
 	/** The reply text Main is stopping with, when the harness has it (20261028_0900 P2: a reply that offers to plan instead of planning refuses the stop). */
 	reply?: string;
 }

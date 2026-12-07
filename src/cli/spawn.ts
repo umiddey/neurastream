@@ -581,6 +581,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 		let profile: SpawnProfile | null = null;
 		let runner: AgentRunner | null = null;
 		let keepPane = parsed.keepPane;
+		let waitingOnHelper = false;
 
 		try {
 			profile = resolveSpawnProfile(currentAgent, cfg, {
@@ -653,7 +654,9 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 				});
 			}
 
+			waitingOnHelper = true;
 			const sent = await activeRunner.send(handle, brief, { wait: true, timeoutMs: resolvedProfile.timeoutMs });
+			waitingOnHelper = false;
 			const output = await activeRunner.read(handle, { source: "recent-unwrapped" });
 			const eventNow = nowSec();
 			const rateLimitHit = maybeRecordSpawnRateLimit(cfg, resolvedProfile.agent, output, eventNow);
@@ -703,6 +706,17 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 			return failed ? 1 : 0;
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : String(err);
+			// A wait that times out says nothing about the helper: it is usually still working.
+			// Closing its pane would kill the run, so keep it and hand it to the done-pane sweep.
+			if (waitingOnHelper && handle && !parsed.keepPane && /failed \[timeout\]/.test(msg)) {
+				keepPane = true;
+				try {
+					recordSweepPane(cfg, handle.paneId, handle.name, Date.now());
+				} catch {
+					// a failed record just leaves the pane hand-stoppable
+				}
+				deps.err(`spawn: ${handle.name} still running in pane ${handle.paneId} after the wait timeout; pane kept, the sweep closes it when done`);
+			}
 			const eventNow = nowSec();
 			const rateLimitHit = profile ? maybeRecordSpawnRateLimit(cfg, profile.agent, msg, eventNow) : false;
 			if (rateLimitHit && profile && attempt === 0) {

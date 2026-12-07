@@ -12,7 +12,12 @@ import { appendFileSync, closeSync, mkdirSync, openSync } from "node:fs";
 import { join } from "node:path";
 import type { Config } from "../../core/config.ts";
 import * as q from "../../core/queue/lib.ts";
+import { readSweepPanes, stuckHelperWakes, type PaneWakeState } from "../../core/spawn-panes.ts";
+import type { RunnerAgentInfo } from "../../core/runner.ts";
+import { getRunner } from "../../runners/index.ts";
+import { defaultListLivePanes, type LivePaneInfo } from "../hook-bridge.ts";
 import { adapterLog } from "./launch.ts";
+import type { ExtensionHost } from "./types.ts";
 import { PACKAGE_ROOT } from "./package-root.ts";
 
 export function closeChildArgs(plan: string, auto: boolean): [string, string[]] {
@@ -110,4 +115,63 @@ export function autoClose(cfg: Config): string[] {
 	}
 	if (started.length) adapterLog(cfg, `auto-close started: ${started.join(", ")}`);
 	return started;
+}
+
+/**
+ * Per-Main-session wake dedupe: paneId → last observed state. In-memory on purpose (Forbidden:
+ * no persistent wake-state file) — a reload drops it, so a rollover re-fires once, which is the
+ * wanted behavior across the session gap that caused I-20261207-4.
+ */
+const wakeStates = new Map<string, PaneWakeState>();
+
+/**
+ * One tick's wake pass (plan 20261207_0543 P2): lists the runner's panes in-process (the sweep
+ * child cannot deliver — it is detached and has no `pi`), computes state changes over
+ * `states` with the core `stuckHelperWakes` rule, and sends Main one `main-guard:` message per
+ * change on the same path as the pressure alerts. Catches everything into the adapter log —
+ * never throws into the tick, so the sweep chained in `.finally` always starts. `list` and
+ * `states` are the SweepSeams-style seams: tests inject a fake list and a fresh map (a fresh map
+ * is a reloaded Main session) instead of a live runner or the module state.
+ */
+export async function wakeStuckHelpers(
+	pi: ExtensionHost,
+	cfg: Config,
+	list: () => Promise<RunnerAgentInfo[]> = () => getRunner(cfg.spawn.default_runner).list(),
+	states: Map<string, PaneWakeState> = wakeStates,
+): Promise<void> {
+	try {
+		const panes = readSweepPanes(cfg);
+		const { wakes, next } = await stuckHelperWakes(panes, Object.fromEntries(states), list);
+		states.clear();
+		for (const [paneId, state] of Object.entries(next)) states.set(paneId, state);
+		for (const w of wakes) pi.sendUserMessage(w.text);
+		if (wakes.length > 0) adapterLog(cfg, `wake: ${wakes.map((w) => `${w.name} is ${w.state}`).join("; ")}`);
+	} catch (err) {
+		adapterLog(cfg, `wake: failed: ${err}`);
+	}
+}
+
+/**
+ * SYNC helper for the synchronous session_stop hook (plan 20261207_0543 P3): the recorded helper
+ * names whose live pane row says `blocked` — a pane parked on a question cannot wake Main, so
+ * checkStop must not count it as live. `defaultListLivePanes` is the only existing pane lister
+ * that returns per-pane state (`liveHerdrSubagents` keeps only `working` staffed names — the
+ * `blocked` state is exactly what it discards); it already returns `[]` on spawn/parse failure,
+ * and no recorded panes means no runner call at all. `list` is the SweepSeams seam for tests.
+ */
+export function blockedRecordedHelpers(
+	cfg: Config,
+	list: (env: NodeJS.ProcessEnv) => LivePaneInfo[] = defaultListLivePanes,
+): string[] {
+	try {
+		const panes = readSweepPanes(cfg);
+		if (Object.keys(panes).length === 0) return [];
+		const rows = list(process.env);
+		return Object.entries(panes)
+			.filter(([paneId, entry]) => rows.some((r) => r.paneId === paneId && r.name === entry.name && r.state === "blocked"))
+			.map(([, entry]) => entry.name);
+	} catch (err) {
+		adapterLog(cfg, `stop notLive: failed: ${err}`);
+		return [];
+	}
 }

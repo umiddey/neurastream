@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.37
+
+### Added
+
+- Main's tick now wakes Main once when a recorded helper pane gets stuck on a question, ends its turn, or disappears. The message names the helper and says `neurastream spawn read <name>`.
+
+### Fixed
+
+- A helper stuck on a question no longer counts as a live subagent, so it no longer keeps Main's stop open.
+- `neurastream spawn` without `--no-wait` no longer closes a still-working helper's pane when its wait times out.
+
 ## 0.3.36
 
 ### Added

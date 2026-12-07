@@ -6,7 +6,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Config } from "./config.ts";
-import type { RunnerAgentInfo } from "./runner.ts";
+import type { AgentLifecycleState, RunnerAgentInfo } from "./runner.ts";
 import { withFileLock, writeAtomicSync } from "./file-lock.ts";
 
 /** One recorded pane: the helper name it was launched with, and when pick-up was confirmed. */
@@ -101,4 +101,58 @@ export async function sweepDoneSpawns(cfg: Config, seams: SweepSeams): Promise<{
 		});
 	}
 	return { closed, kept };
+}
+
+/** Observed pane state for wake dedupe: any lifecycle state, or "gone" (row vanished, or a reused paneId whose name no longer matches). */
+export type PaneWakeState = AgentLifecycleState | "gone";
+
+/** The states that wake Main: a question (`blocked`), an ended turn (`idle`/`done`), or a vanished pane (`gone`). */
+export type WakeWorthyState = Extract<PaneWakeState, "blocked" | "idle" | "done" | "gone">;
+
+/** One wake: names the helper and the pane, and points Main at the spawn read command. */
+export interface HelperWake {
+	paneId: string;
+	name: string;
+	state: WakeWorthyState;
+	text: string;
+}
+
+/**
+ * The pure core wake rule: computes Main's wakes for recorded helper panes from one runner
+ * `list()`, beside `sweepDoneSpawns` (the only core module holding recorded-pane state; a second
+ * module would duplicate the paneId/name matching). No fs, no cfg — the adapter owns the tick
+ * wiring and the per-session in-memory dedupe map. Rules: `list()` is called once and a throw
+ * propagates (the caller catches); an EMPTY list is a no-op returning `prev` untouched (the
+ * no-prune rule — a runner's `list()` also returns `[]` when `.result.agents` is missing); a row
+ * missing or carrying a different name reads "gone" (the paneId-reuse rule); a wake fires when the
+ * current state is wake-worthy AND differs from `prev[paneId]`, so the first observation wakes and
+ * an unchanged state never re-nags, while blocked -> working -> blocked re-fires. `next` records
+ * every observed pane's state and drops keys no longer recorded.
+ */
+export async function stuckHelperWakes(
+	panes: Record<string, SweepPaneEntry>,
+	prev: Record<string, PaneWakeState>,
+	list: () => Promise<RunnerAgentInfo[]>,
+): Promise<{ wakes: HelperWake[]; next: Record<string, PaneWakeState> }> {
+	const agents = await list();
+	if (agents.length === 0) return { wakes: [], next: prev };
+	const next: Record<string, PaneWakeState> = {};
+	const wakes: HelperWake[] = [];
+	for (const [paneId, entry] of Object.entries(panes)) {
+		const row = agents.find((a) => a.paneId === paneId);
+		const current: PaneWakeState = !row || row.name !== entry.name ? "gone" : row.state;
+		next[paneId] = current;
+		if (
+			(current === "blocked" || current === "idle" || current === "done" || current === "gone") &&
+			current !== prev[paneId]
+		) {
+			wakes.push({
+				paneId,
+				name: entry.name,
+				state: current,
+				text: `main-guard: helper ${entry.name} (pane ${paneId}) is ${current} — read it: neurastream spawn read ${entry.name}`,
+			});
+		}
+	}
+	return { wakes, next };
 }

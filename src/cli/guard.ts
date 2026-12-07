@@ -88,6 +88,9 @@ function decide(event: string, p: Record<string, unknown>, cfg: Config): Decisio
 				// P5 (20261028_0900, I-20261028-67): non-omp harnesses reach the plan-offer block
 				// through this CLI, so the reply text travels like the omp adapter's does.
 				...(p.reply === undefined ? {} : { reply: asString(p.reply) }),
+				// 20261207_0543 P3: adapter-fetched names that must not count as live (CLI parity
+				// with the omp adapter's session_stop).
+				...(p.notLive === undefined ? {} : { notLive: asStringList(p.notLive) }),
 			};
 			return checkStop(e, cfg);
 		}

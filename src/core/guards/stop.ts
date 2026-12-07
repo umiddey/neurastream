@@ -216,7 +216,7 @@ export function checkStop(e: StopEvent, cfg: Config): Decision {
 	// running subagent's brief names it (staffing ∩ live ledger); unrelated live subagents release
 	// nothing. Valve (20261031_2320): like the incident block above, empty stops count toward
 	// cfg.guards.idle_stops; a stop with calls in between resets the count and re-locks.
-	const liveAll = [...new Set([...liveSubagents(e.ledgerText), ...(e.liveAgents ?? [])])];
+	const liveAll = [...new Set([...liveSubagents(e.ledgerText), ...(e.liveAgents ?? [])])].filter(n => !(e.notLive ?? []).includes(n));
 	const locked = q.activePlans(cfg.paths).filter(p => p.status === "open" && q.autoCloseCandidate(p) && q.lastCloseFailed(p.file, cfg.paths));
 	if (locked.length) {
 		const staffed = staffedPlans(readStaffing(cfg.paths), liveAll);

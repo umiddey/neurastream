@@ -272,7 +272,7 @@ function nonEmptyStr(v: unknown): string | undefined {
 	return typeof v === "string" && v.trim() !== "" ? v.trim() : undefined;
 }
 
-function defaultListLivePanes(env: NodeJS.ProcessEnv): LivePaneInfo[] {
+export function defaultListLivePanes(env: NodeJS.ProcessEnv): LivePaneInfo[] {
 	try {
 		const res = spawnSync("herdr", ["agent", "list"], { timeout: 1500, encoding: "utf8", env });
 		if (res.error || res.status !== 0 || typeof res.stdout !== "string" || !res.stdout.trim()) return [];
