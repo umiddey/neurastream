@@ -17,9 +17,9 @@ export interface SweepPaneEntry {
 }
 
 /**
- * How long a pane must stay `done`/`idle` before the sweep closes it. agy reads `done` between
- * its own turns while a helper is still mid-task (du1fiximpl6, 2026-12-07: closed mid-phase), so
- * one ended reading is not proof the helper finished; two sweeps this far apart are.
+ * How long a pane must stay `done`/`idle` before the sweep closes it. Some harnesses read `done`
+ * between their own turns while a helper is still mid-task (du1fiximpl6, 2026-12-07: closed
+ * mid-phase), so one ended reading is not proof the helper finished; two sweeps this far apart are.
  */
 export const SWEEP_ENDED_GRACE_MS = 10 * 60_000;
 
