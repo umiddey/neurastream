@@ -44,7 +44,7 @@ import { realTailscale } from "../../core/tailscale.ts";
 import { remoteStoreFor } from "../../core/team-client.ts";
 import { actionsRules, ownedRepoOf, suspiciousActions, unreportedFindings } from "../../core/trace-actions.ts";
 import { checkWrite, deferSteer, type WriteCheckConfig } from "../../core/write-check.ts";
-import { autoClose, spawnSweep, wakeStuckHelpers } from "./auto-close.ts";
+import { autoClose, blockedRecordedHelpers, spawnSweep, wakeStuckHelpers } from "./auto-close.ts";
 import { registerChatCommands } from "./chat-commands.ts";
 import { CLAIM_BEAT_MS, deliverOwnerInbox, OWNER_INBOX_POLL_MS, ownerInboxCursorPath, ownerInboxMessage, pendingInboxRecords, pressureTick, seedInboxFloor } from "./inbox.ts";
 import { adapterLog, MAIN_ENV } from "./launch.ts";
@@ -859,7 +859,7 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 				return undefined;
 			}
 		}
-		const d = checkStop({ agent: "main", callsSinceStop, idleStops, ledgerText: ledgerText(cfg), reply: reply?.text ?? undefined }, cfg);
+		const d = checkStop({ agent: "main", callsSinceStop, idleStops, ledgerText: ledgerText(cfg), reply: reply?.text ?? undefined, notLive: blockedRecordedHelpers(cfg) }, cfg);
 		callsSinceStop = d.state?.callsSinceStop ?? 0;
 		idleStops = d.state?.idleStops ?? idleStops;
 		if (d.allow) {

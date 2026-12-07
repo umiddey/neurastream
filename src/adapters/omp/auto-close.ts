@@ -15,6 +15,7 @@ import * as q from "../../core/queue/lib.ts";
 import { readSweepPanes, stuckHelperWakes, type PaneWakeState } from "../../core/spawn-panes.ts";
 import type { RunnerAgentInfo } from "../../core/runner.ts";
 import { getRunner } from "../../runners/index.ts";
+import { defaultListLivePanes, type LivePaneInfo } from "../hook-bridge.ts";
 import { adapterLog } from "./launch.ts";
 import type { ExtensionHost } from "./types.ts";
 import { PACKAGE_ROOT } from "./package-root.ts";
@@ -147,5 +148,30 @@ export async function wakeStuckHelpers(
 		if (wakes.length > 0) adapterLog(cfg, `wake: ${wakes.map((w) => `${w.name} is ${w.state}`).join("; ")}`);
 	} catch (err) {
 		adapterLog(cfg, `wake: failed: ${err}`);
+	}
+}
+
+/**
+ * SYNC helper for the synchronous session_stop hook (plan 20261207_0543 P3): the recorded helper
+ * names whose live pane row says `blocked` — a pane parked on a question cannot wake Main, so
+ * checkStop must not count it as live. `defaultListLivePanes` is the only existing pane lister
+ * that returns per-pane state (`liveHerdrSubagents` keeps only `working` staffed names — the
+ * `blocked` state is exactly what it discards); it already returns `[]` on spawn/parse failure,
+ * and no recorded panes means no runner call at all. `list` is the SweepSeams seam for tests.
+ */
+export function blockedRecordedHelpers(
+	cfg: Config,
+	list: (env: NodeJS.ProcessEnv) => LivePaneInfo[] = defaultListLivePanes,
+): string[] {
+	try {
+		const panes = readSweepPanes(cfg);
+		if (Object.keys(panes).length === 0) return [];
+		const rows = list(process.env);
+		return Object.entries(panes)
+			.filter(([paneId, entry]) => rows.some((r) => r.paneId === paneId && r.name === entry.name && r.state === "blocked"))
+			.map(([, entry]) => entry.name);
+	} catch (err) {
+		adapterLog(cfg, `stop notLive: failed: ${err}`);
+		return [];
 	}
 }

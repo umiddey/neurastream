@@ -122,3 +122,22 @@ test("a DIED row alone no longer releases the stop: the open plan holds it", () 
 	expect(logTail()).toContain("BLOCK stop; open:");
 	expect(logTail()).toContain(TOY_PLAN);
 });
+
+// P3 (plan 20261207_0543): a helper parked `blocked` on a question cannot wake Main, so it must
+// not hold liveAll open — with it filtered out, checkStop BLOCKs the stop on the open plan
+// (INCIDENT I-20261207-4). Fail-before: on origin/main notLive is ignored and the first case ALLOWs.
+test("a helper parked blocked must not hold liveAll: the stop BLOCKs on the open plan", () => {
+	const d = checkStop({ agent: "main", callsSinceStop: 0, idleStops: 0, ledgerText: "AgentX zai/glm-5 12 0.1 0% $0.1 11-03 23:00 RUNNING (idle 1m)", notLive: ["AgentX"] }, cfg);
+	expect(d.allow).toBe(false);
+	expect(d.reason).toContain(TOY_PLAN);
+	expect(logTail()).toContain("BLOCK stop; open:");
+});
+
+test("a working helper still counts; notLive drops only the names it names", () => {
+	const d = checkStop({ agent: "main", callsSinceStop: 0, idleStops: 0, ledgerText: "AgentX zai/glm-5 12 0.1 0% $0.1 11-03 23:00 RUNNING (idle 1m)", notLive: ["SomeoneElse"] }, cfg);
+	expect(d.allow).toBe(true);
+	expect(logTail().endsWith("ALLOW stop: live subagents: AgentX")).toBe(true);
+	// the liveAgents union is filtered too: only the remaining names count
+	const both = checkStop({ agent: "main", callsSinceStop: 0, idleStops: 0, ledgerText: "AgentDied zai/glm-5 12 0.1 0% $0.1 11-03 20:00 DIED: killed before the last boot", liveAgents: ["PaneHelper"], notLive: ["PaneHelper"] }, cfg);
+	expect(both.allow).toBe(false);
+});
