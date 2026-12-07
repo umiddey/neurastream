@@ -153,7 +153,7 @@ function recordingHost(): {
 	};
 }
 
-function fakeRunner(opts: { sendState?: "idle" | "done" | "blocked"; readOutput?: string; agents?: RunnerAgentInfo[]; waitStates?: ("idle" | "working" | "done" | "blocked")[]; withKeys?: boolean } = {}): {
+function fakeRunner(opts: { sendState?: "idle" | "done" | "blocked"; sendError?: string; readOutput?: string; agents?: RunnerAgentInfo[]; waitStates?: ("idle" | "working" | "done" | "blocked")[]; withKeys?: boolean } = {}): {
 	runner: AgentRunner;
 	calls: { op: string; arg?: unknown }[];
 } {
@@ -177,6 +177,7 @@ function fakeRunner(opts: { sendState?: "idle" | "done" | "blocked"; readOutput?
 			},
 			async send(target, brief, sendOpts) {
 				calls.push({ op: "send", arg: { target, brief, sendOpts } });
+				if (opts.sendError) throw new Error(opts.sendError);
 				return opts.sendState ? { state: opts.sendState } : { state: "idle" };
 			},
 			async wait(target, waitOpts) {
@@ -428,6 +429,36 @@ test("neurastream spawn: happy path runs start -> send(wait) -> read -> stop wit
 		keptPane: false,
 		output: "P1 complete: all tests pass",
 	});
+});
+
+test("neurastream spawn: a send wait timeout keeps the still-working helper's pane and records it for the sweep", async () => {
+	const cfg = setupSandbox();
+	const { runner, calls } = fakeRunner({ sendError: "herdr agent prompt failed [timeout]: timed out waiting for agent status" });
+	const err: string[] = [];
+	const code = await runSpawn(["--agent", "omp-coder", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: () => {},
+		err: (l) => err.push(l),
+	});
+	expect(code).toBe(1);
+	expect(calls.map((c) => c.op)).not.toContain("stop");
+	expect(readSweepPanes(cfg)).toEqual({ "w1:p42": { name: "omp-coder", ts: expect.any(Number) } });
+	expect(err.some((l) => l.includes("still running in pane w1:p42"))).toBe(true);
+
+	// any other send failure still closes the pane
+	const other = fakeRunner({ sendError: "herdr agent prompt failed [no_agent]: gone" });
+	const cfg2 = setupSandbox();
+	expect(
+		await runSpawn(["--agent", "omp-coder", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1"], {
+			loadConfig: () => cfg2,
+			getRunner: () => other.runner,
+			out: () => {},
+			err: () => {},
+		}),
+	).toBe(1);
+	expect(other.calls.map((c) => c.op)).toContain("stop");
+	expect(readSweepPanes(cfg2)).toEqual({});
 });
 
 test("neurastream spawn: --no-wait and --keep-pane leave pane open; blocked state exits 1", async () => {
