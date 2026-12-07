@@ -7,6 +7,7 @@ import { agentScore } from "../src/core/agent-score.ts";
 import { nowSec } from "../src/core/clock.ts";
 import { ConfigError, loadConfig, type Config } from "../src/core/config.ts";
 import { appendLabel } from "../src/core/labels.ts";
+import { appendRunRow, endRunRow } from "../src/core/oc-run.ts";
 import { ompRunSource, SPAWN_NAME_ENTRY } from "../src/adapters/omp/sessions.ts";
 
 const dirs: string[] = [];
@@ -191,4 +192,37 @@ test("a herdr-spawned helper named by its session marker scores by its spawn nam
 	expect(row).toBeDefined();
 	expect(row!).toContain("| 1 (0) |");
 	expect(row!).toContain("| 0.02 |");
+});
+
+function ocRows(cfg: Config): Record<string, unknown>[] {
+	return readFileSync(join(cfg.paths.score_state, "oc-runs.jsonl"), "utf8")
+		.split("\n")
+		.filter(l => l.trim())
+		.map(l => JSON.parse(l) as Record<string, unknown>);
+}
+
+test("an oc row never overwrites the agent's named sub run on the board", () => {
+	const cfg = cfgOf();
+	accept(cfg, "WorkerA");
+	appendRunRow(cfg, { agent: "WorkerA", model: "oc/model", plan: "plan.md", cwd: "/tmp" });
+	const source: RunSource = { listRuns: () => [sub("WorkerA", "model-a")], mainSession: () => null };
+	const text = board(cfg, source);
+	const row = text.split("\n").find((l) => l.includes("| model-a |"));
+	expect(row).toBeDefined();
+	expect(row!).toContain("| 1.00 |"); // the sub run's cost survives
+	expect(text.split("\n").some((l) => l.includes("| oc/model |"))).toBe(false);
+});
+
+test("endRunRow twice keeps the first end and leaves other rows untouched", () => {
+	const cfg = cfgOf();
+	const start = appendRunRow(cfg, { agent: "dup", model: "m", plan: "", cwd: "/tmp" });
+	appendRunRow(cfg, { agent: "other", model: "m", plan: "", cwd: "/tmp" });
+	endRunRow(cfg, "dup", start, { exit: 0, final: true, tail: "first" });
+	endRunRow(cfg, "dup", start, { exit: 1, final: false, tail: "second" });
+	const rows = ocRows(cfg);
+	expect(rows).toHaveLength(2);
+	expect(rows[0]).toMatchObject({ agent: "dup", model: "m", exit: 0, final: true, tail: "first" });
+	expect(typeof rows[0]!.end).toBe("number");
+	expect(rows[1]).toMatchObject({ agent: "other", model: "m" });
+	expect(rows[1]!.end).toBeUndefined();
 });

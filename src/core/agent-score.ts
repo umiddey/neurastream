@@ -270,6 +270,7 @@ function table(days: number, cfg: Config, source: RunSource): { rows: Row[]; byA
 		});
 	}
 	for (const r of ocRuns(cfg, cut)) {
+		if (byAgent.has(r.agent)) continue; // a named sub run (with cost) wins over the agent's cost-0 oc row
 		byAgent.set(r.agent, { model: r.model, cost: 0, hours: r.hours, survived: r.survived, running: r.running });
 	}
 	const steer = steering(listed, [...byAgent.keys()]);
