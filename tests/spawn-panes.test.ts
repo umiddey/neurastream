@@ -16,7 +16,7 @@ afterAll(() => rmSync(TMP, { recursive: true, force: true }));
 function sandbox(): { cfg: Config; state: string } {
 	const state = join(TMP, `case-${Math.random().toString(36).slice(2)}`);
 	mkdirSync(state, { recursive: true });
-	return { cfg: { paths: { queue_state: state } } as Config, state };
+	return { cfg: { paths: { queue_state: state, score_state: join(state, "score") } } as Config, state };
 }
 
 function agent(paneId: string, name: string, state: RunnerAgentInfo["state"]): RunnerAgentInfo {
@@ -166,4 +166,82 @@ test("a throwing list rejects and never stops or writes", async () => {
 	expect(sweepDoneSpawns(cfg, seams([], stopped, { listThrows: true }))).rejects.toThrow("herdr down");
 	expect(stopped).toEqual([]);
 	expect(readSweepPanes(cfg)).toEqual({ "w1:p1": { name: "helper", ts: 1 } });
+});
+
+/** Plants one open oc-runs row with a known `start`, as a spawn would have written it. */
+function plantRow(cfg: Config, runAgent: string, start: number): void {
+	mkdirSync(cfg.paths.score_state, { recursive: true });
+	writeFileSync(
+		join(cfg.paths.score_state, "oc-runs.jsonl"),
+		`${JSON.stringify({ agent: runAgent, model: "m", plan: "", cwd: "/tmp", start })}\n`,
+	);
+}
+
+function rowFor(cfg: Config, runAgent: string): Record<string, unknown> {
+	return readFileSync(join(cfg.paths.score_state, "oc-runs.jsonl"), "utf8")
+		.split("\n")
+		.filter(l => l.trim())
+		.map(l => JSON.parse(l) as Record<string, unknown>)
+		.find(r => r.agent === runAgent)!;
+}
+
+test("a kept pane past the grace is pruned without a stop and its run row ends exit 0 final true", async () => {
+	const { cfg } = sandbox();
+	plantRow(cfg, "helper", 42);
+	recordSweepPane(cfg, "w1:p1", "helper", 1, 42, true);
+	const stopped: string[] = [];
+	const list = [agent("w1:p1", "helper", "done")];
+	expect(await sweepDoneSpawns(cfg, seams(list, stopped), T0)).toEqual({ closed: [], kept: ["w1:p1"] });
+	expect(await sweepDoneSpawns(cfg, seams(list, stopped), LATER)).toEqual({ closed: [], kept: [] });
+	expect(stopped).toEqual([]);
+	expect(readSweepPanes(cfg)).toEqual({});
+	expect(rowFor(cfg, "helper")).toMatchObject({ agent: "helper", start: 42, exit: 0, final: true });
+	expect(typeof rowFor(cfg, "helper").end).toBe("number");
+});
+
+test("a plain recorded pane the sweep closes ends its run row exit 0 final true", async () => {
+	const { cfg } = sandbox();
+	plantRow(cfg, "helper", 7);
+	recordSweepPane(cfg, "w1:p2", "helper", 1, 7);
+	const stopped: string[] = [];
+	const list = [agent("w1:p2", "helper", "done")];
+	await sweepDoneSpawns(cfg, seams(list, stopped), T0);
+	expect(await sweepDoneSpawns(cfg, seams(list, stopped), LATER)).toEqual({ closed: ["w1:p2"], kept: [] });
+	expect(stopped).toEqual(["w1:p2"]);
+	expect(rowFor(cfg, "helper")).toMatchObject({ exit: 0, final: true });
+});
+
+test("a pane gone before ever being seen ended ends its run row exit 1 final false", async () => {
+	const { cfg } = sandbox();
+	plantRow(cfg, "helper", 8);
+	recordSweepPane(cfg, "w1:p3", "helper", 1, 8);
+	const stopped: string[] = [];
+	expect(await sweepDoneSpawns(cfg, seams([agent("w1:p9", "someone-else", "done")], stopped))).toEqual({ closed: [], kept: [] });
+	expect(stopped).toEqual([]);
+	expect(rowFor(cfg, "helper")).toMatchObject({ exit: 1, final: false });
+	expect(typeof rowFor(cfg, "helper").end).toBe("number");
+});
+
+test("an entry without run ends nothing: oc-runs stays byte-identical", async () => {
+	const { cfg } = sandbox();
+	plantRow(cfg, "helper", 9);
+	const file = join(cfg.paths.score_state, "oc-runs.jsonl");
+	const before = readFileSync(file, "utf8");
+	recordSweepPane(cfg, "w1:p4", "helper", 1); // pre-ledger entry
+	const stopped: string[] = [];
+	const list = [agent("w1:p4", "helper", "done")];
+	await sweepDoneSpawns(cfg, seams(list, stopped), T0);
+	await sweepDoneSpawns(cfg, seams(list, stopped), LATER);
+	expect(stopped).toEqual(["w1:p4"]);
+	expect(readFileSync(file, "utf8")).toBe(before);
+});
+
+test("a pane that goes back to working keeps run and keep fields", async () => {
+	const { cfg } = sandbox();
+	recordSweepPane(cfg, "w1:p5", "helper", 1, 10, true);
+	const stopped: string[] = [];
+	await sweepDoneSpawns(cfg, seams([agent("w1:p5", "helper", "done")], stopped), T0);
+	await sweepDoneSpawns(cfg, seams([agent("w1:p5", "helper", "working")], stopped), T0 + 1);
+	expect(stopped).toEqual([]);
+	expect(readSweepPanes(cfg)).toEqual({ "w1:p5": { name: "helper", ts: 1, run: 10, keep: true } });
 });

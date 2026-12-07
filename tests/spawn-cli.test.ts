@@ -443,7 +443,7 @@ test("neurastream spawn: a send wait timeout keeps the still-working helper's pa
 	});
 	expect(code).toBe(1);
 	expect(calls.map((c) => c.op)).not.toContain("stop");
-	expect(readSweepPanes(cfg)).toEqual({ "w1:p42": { name: "omp-coder", ts: expect.any(Number) } });
+	expect(readSweepPanes(cfg)).toEqual({ "w1:p42": { name: "omp-coder", ts: expect.any(Number), run: expect.any(Number) } });
 	expect(err.some((l) => l.includes("still running in pane w1:p42"))).toBe(true);
 
 	// any other send failure still closes the pane
@@ -534,7 +534,7 @@ test("neurastream spawn: --no-wait records the pane after pick-up and `spawn swe
 	expect(calls.map((c) => c.op)).toEqual(["start", "send", "wait"]);
 	expect(calls[2]!.arg).toEqual({ target: expect.anything(), waitOpts: { until: ["working", "done", "blocked"], timeoutMs: 10_000 } });
 	expect(JSON.parse(out[0]!).keptPane).toBe(false);
-	expect(readSweepPanes(cfg)).toEqual({ "w1:p42": { name: "omp-coder", ts: expect.any(Number) } });
+	expect(readSweepPanes(cfg)).toEqual({ "w1:p42": { name: "omp-coder", ts: expect.any(Number), run: expect.any(Number) } });
 	expect(existsSync(join(STATE, "spawn-sweep-panes.json"))).toBe(true);
 
 	// The first sweep that sees the pane done only stamps `ended`; it closes once that reading is older than the grace.
@@ -551,7 +551,7 @@ test("neurastream spawn: --no-wait records the pane after pick-up and `spawn swe
 	expect(readSweepPanes(cfg)).toEqual({});
 });
 
-test("neurastream spawn: --no-wait --keep-pane records nothing and the sweep closes nothing", async () => {
+test("neurastream spawn: --no-wait --keep-pane records a keep entry the sweep never stops", async () => {
 	const cfg = setupSandbox();
 	const { runner, calls } = fakeRunner({
 		waitStates: ["working"],
@@ -564,7 +564,7 @@ test("neurastream spawn: --no-wait --keep-pane records nothing and the sweep clo
 	);
 	expect(code).toBe(0);
 	expect(JSON.parse(out[0]!).keptPane).toBe(true);
-	expect(readSweepPanes(cfg)).toEqual({});
+	expect(readSweepPanes(cfg)).toEqual({ "w1:p42": { name: "omp-coder", ts: expect.any(Number), run: expect.any(Number), keep: true } });
 	out.length = 0;
 	const sweepCode = await runSpawn(["sweep", "--json"], {
 		loadConfig: () => cfg,
@@ -573,8 +573,11 @@ test("neurastream spawn: --no-wait --keep-pane records nothing and the sweep clo
 		err: () => {},
 	});
 	expect(sweepCode).toBe(0);
-	expect(JSON.parse(out.at(-1)!)).toEqual({ ok: true, closed: [], kept: [] });
+	expect(JSON.parse(out.at(-1)!)).toEqual({ ok: true, closed: [], kept: ["w1:p42"] });
 	expect(calls.map((c) => c.op)).toEqual(["start", "send", "wait", "list"]);
+	expect(readSweepPanes(cfg)).toEqual({
+		"w1:p42": { name: "omp-coder", ts: expect.any(Number), run: expect.any(Number), keep: true, ended: expect.any(Number) },
+	});
 });
 
 test("neurastream spawn: a recorded pane still blocked is kept by the sweep", async () => {
@@ -591,7 +594,7 @@ test("neurastream spawn: a recorded pane still blocked is kept by the sweep", as
 		err: () => {},
 	});
 	expect(code).toBe(0);
-	expect(readSweepPanes(cfg)).toEqual({ "w1:p42": { name: "omp-coder", ts: expect.any(Number) } });
+	expect(readSweepPanes(cfg)).toEqual({ "w1:p42": { name: "omp-coder", ts: expect.any(Number), run: expect.any(Number) } });
 	out.length = 0;
 	const sweepCode = await runSpawn(["sweep", "--json"], {
 		loadConfig: () => cfg,
@@ -602,7 +605,7 @@ test("neurastream spawn: a recorded pane still blocked is kept by the sweep", as
 	expect(sweepCode).toBe(0);
 	expect(JSON.parse(out.at(-1)!)).toEqual({ ok: true, closed: [], kept: ["w1:p42"] });
 	expect(calls.map((c) => c.op)).toEqual(["start", "send", "wait", "list"]);
-	expect(readSweepPanes(cfg)).toEqual({ "w1:p42": { name: "omp-coder", ts: expect.any(Number) } });
+	expect(readSweepPanes(cfg)).toEqual({ "w1:p42": { name: "omp-coder", ts: expect.any(Number), run: expect.any(Number) } });
 });
 
 test("neurastream spawn: an unsent --no-wait brief gets exactly one Enter and then records", async () => {
@@ -620,7 +623,7 @@ test("neurastream spawn: an unsent --no-wait brief gets exactly one Enter and th
 	// wait confirms pick-up — then the pane is recorded for the sweep.
 	expect(calls.map((c) => c.op)).toEqual(["start", "send", "wait", "sendKeys", "wait"]);
 	expect(calls[3]!.arg).toEqual({ target: expect.anything(), keys: "Enter" });
-	expect(readSweepPanes(cfg)).toEqual({ "w1:p42": { name: "omp-coder", ts: expect.any(Number) } });
+	expect(readSweepPanes(cfg)).toEqual({ "w1:p42": { name: "omp-coder", ts: expect.any(Number), run: expect.any(Number) } });
 });
 
 test("neurastream spawn: a helper that never picks up gets one Enter, records nothing, still exits 0", async () => {
@@ -637,6 +640,88 @@ test("neurastream spawn: a helper that never picks up gets one Enter, records no
 	expect(JSON.parse(out[0]!)).toMatchObject({ ok: true, keptPane: false });
 	expect(calls.map((c) => c.op)).toEqual(["start", "send", "wait", "sendKeys", "wait"]);
 	expect(readSweepPanes(cfg)).toEqual({});
+});
+
+const OC_PROFILE = `spawn:
+  profiles:
+    omp-coder:
+      harness: omp
+      runner: herdr
+      model: zai/glm-5
+`;
+
+function ocRows(cfg: Config): Record<string, unknown>[] {
+	return readFileSync(join(cfg.paths.score_state, "oc-runs.jsonl"), "utf8")
+		.split("\n")
+		.filter(l => l.trim())
+		.map(l => JSON.parse(l) as Record<string, unknown>);
+}
+
+test("neurastream spawn writes one oc-runs row per attempt: ended on wait, open on --no-wait --keep-pane", async () => {
+	// wait spawn --name x: row agent x with the profile model, plan, cwd; ended exit 0 final true
+	const cfg = setupSandbox(OC_PROFILE);
+	const { runner } = fakeRunner({ readOutput: "P1 complete: all tests pass" });
+	const code = await runSpawn(["--agent", "omp-coder", "--name", "x", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: () => {},
+		err: () => {},
+	});
+	expect(code).toBe(0);
+	const rows = ocRows(cfg);
+	expect(rows).toHaveLength(1);
+	expect(rows[0]).toMatchObject({ agent: "x", model: "zai/glm-5", plan: PLAN, cwd: TOY, exit: 0, final: true });
+	expect(typeof rows[0]!.start).toBe("number");
+	expect(typeof rows[0]!.end).toBe("number");
+
+	// blocked: the pane is kept for inspection with no sweep entry, so the spawn ends the row itself
+	const cfgBlocked = setupSandbox(OC_PROFILE);
+	const blockedRun = fakeRunner({ sendState: "blocked", readOutput: "Allow command? [y/N]" });
+	const blockedCode = await runSpawn(["--agent", "omp-coder", "--name", "xb", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1"], {
+		loadConfig: () => cfgBlocked,
+		getRunner: () => blockedRun.runner,
+		out: () => {},
+		err: () => {},
+	});
+	expect(blockedCode).toBe(1);
+	const blockedRows = ocRows(cfgBlocked);
+	expect(blockedRows).toHaveLength(1);
+	expect(blockedRows[0]).toMatchObject({ agent: "xb", model: "zai/glm-5", exit: 1, final: false });
+	expect(typeof blockedRows[0]!.end).toBe("number");
+
+	// --no-wait --keep-pane: the row stays open and the sweep entry carries keep + the row's start;
+	// without a profile model the row falls back to harness:agent so unrelated profiles never lump
+	const cfgKeep = setupSandbox();
+	const keepRun = fakeRunner({
+		waitStates: ["working"],
+		agents: [{ name: "omp-coder", kind: "omp", paneId: "w1:p42", state: "done", cwd: TOY }],
+	});
+	const keepCode = await runSpawn(
+		["--agent", "omp-coder", "--name", "xk", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1", "--no-wait", "--keep-pane"],
+		{ loadConfig: () => cfgKeep, getRunner: () => keepRun.runner, out: () => {}, err: () => {} },
+	);
+	expect(keepCode).toBe(0);
+	const keepRows = ocRows(cfgKeep);
+	expect(keepRows).toHaveLength(1);
+	expect(keepRows[0]).toMatchObject({ agent: "xk", model: "omp:omp-coder", plan: PLAN, cwd: TOY });
+	expect(keepRows[0]!.end).toBeUndefined();
+	expect(readSweepPanes(cfgKeep)).toEqual({
+		"w1:p42": { name: "xk", ts: expect.any(Number), run: keepRows[0]!.start as number, keep: true },
+	});
+
+	// a --no-wait helper that never picks up has its row ended exit 1 final false at once
+	const cfgLost = setupSandbox(OC_PROFILE);
+	const lostRun = fakeRunner({ waitStates: ["idle"], withKeys: true });
+	const lostCode = await runSpawn(
+		["--agent", "omp-coder", "--name", "xl", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1", "--no-wait", "--json"],
+		{ loadConfig: () => cfgLost, getRunner: () => lostRun.runner, out: () => {}, err: () => {} },
+	);
+	expect(lostCode).toBe(0);
+	const lostRows = ocRows(cfgLost);
+	expect(lostRows).toHaveLength(1);
+	expect(lostRows[0]).toMatchObject({ agent: "xl", exit: 1, final: false });
+	expect(typeof lostRows[0]!.end).toBe("number");
+	expect(readSweepPanes(cfgLost)).toEqual({});
 });
 
 test("neurastream spawn list, read, and stop management subcommands", async () => {

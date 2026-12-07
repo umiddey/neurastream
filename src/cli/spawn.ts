@@ -7,6 +7,7 @@ import { allAdapters, getAdapter, type HarnessAdapter } from "../adapters/index.
 import { MultiRunSource } from "../core/adapter.ts";
 import { nowSec } from "../core/clock.ts";
 import { ConfigError, loadConfig, type Config } from "../core/config.ts";
+import { appendRunRow, endRunRow } from "../core/oc-run.ts";
 import { checkSpawn, reviewSpawnEnd } from "../core/guards.ts";
 import { defaultRunner } from "../core/mr-sweep.ts";
 import { agentProvider, agentRole, reachableAgentsForRole, recordOut, resetEpochFromText } from "../core/provider-state.ts";
@@ -389,13 +390,21 @@ async function finishNoWait(opts: {
 	harness: string;
 	fallbackFrom?: string;
 	failoverFrom?: string;
+	run?: number;
 }): Promise<number> {
 	const pickedUp = await confirmPickUp(opts.runner, opts.handle);
-	if (!opts.keepPane && pickedUp) {
+	if (pickedUp) {
 		try {
-			recordSweepPane(opts.cfg, opts.handle.paneId, opts.handle.name, Date.now());
+			recordSweepPane(opts.cfg, opts.handle.paneId, opts.handle.name, Date.now(), opts.run, opts.keepPane);
 		} catch {
 			// a failed record just leaves the pane hand-stoppable; never fail the spawn
+		}
+	} else if (opts.run !== undefined) {
+		// never picked up: no sweep entry will ever close this pane, so end the open row now
+		try {
+			endRunRow(opts.cfg, opts.handle.name, opts.run, { exit: 1, final: false });
+		} catch {
+			// a failed ledger write must never fail the spawn
 		}
 	}
 	if (opts.json) {
@@ -582,6 +591,9 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 		let runner: AgentRunner | null = null;
 		let keepPane = parsed.keepPane;
 		let waitingOnHelper = false;
+		let run: number | undefined;
+		let outcome: { exit: number; final: boolean } = { exit: 1, final: false };
+		let sweepOwnsPane = false;
 
 		try {
 			profile = resolveSpawnProfile(currentAgent, cfg, {
@@ -634,12 +646,26 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 				handle = await startWithHarness(resolvedProfile.fallbackHarness);
 			}
 
+			// The pane exists: give the run its oc-runs row. A failed write leaves `run` undefined
+			// and every later end call skips — a ledger write must never fail the spawn.
+			try {
+				run = appendRunRow(cfg, {
+					agent: agentId,
+					model: resolvedProfile.model ?? `${activeHarness}:${resolvedProfile.agent}`,
+					plan: planPath ?? "",
+					cwd,
+				});
+			} catch {
+				// a failed ledger write must never fail the spawn
+			}
+
 			if (parsed.noWait) {
 				await activeRunner.send(handle, brief, { wait: false });
 				keepPane = true;
 				// The pane stays open (the finally above skips stop); finishNoWait carries the
 				// pick-up wait, the one Enter on the unsent-brief path, and the sweep record.
 				// `--keep-pane` is the only opt-out from the sweep.
+				sweepOwnsPane = true;
 				return finishNoWait({
 					runner: activeRunner,
 					handle,
@@ -651,6 +677,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 					harness: activeHarness,
 					...(fallbackFrom ? { fallbackFrom } : {}),
 					...(failoverFrom ? { failoverFrom } : {}),
+					run,
 				});
 			}
 
@@ -673,6 +700,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 
 			const blocked = sent.state === "blocked";
 			const failed = blocked || rateLimitHit;
+			outcome = { exit: failed ? 1 : 0, final: !failed && output.trim() !== "" };
 			if (blocked && !rateLimitHit) {
 				keepPane = true;
 			}
@@ -711,10 +739,11 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 			if (waitingOnHelper && handle && !parsed.keepPane && /failed \[timeout\]/.test(msg)) {
 				keepPane = true;
 				try {
-					recordSweepPane(cfg, handle.paneId, handle.name, Date.now());
+					recordSweepPane(cfg, handle.paneId, handle.name, Date.now(), run, false);
 				} catch {
 					// a failed record just leaves the pane hand-stoppable
 				}
+				sweepOwnsPane = true;
 				deps.err(`spawn: ${handle.name} still running in pane ${handle.paneId} after the wait timeout; pane kept, the sweep closes it when done`);
 			}
 			const eventNow = nowSec();
@@ -743,6 +772,16 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 			}
 			return 1;
 		} finally {
+			// One end per attempt, here, not at each return. The sweep owns the row when the pane
+			// was handed off (timeout keep, or the --no-wait return, whose finally runs before
+			// finishNoWait settles) — then the sweep ends the row instead.
+			if (run !== undefined && !sweepOwnsPane) {
+				try {
+					endRunRow(cfg, agentId, run, outcome);
+				} catch {
+					// a failed ledger write must never fail the spawn
+				}
+			}
 			if (!keepPane && handle && runner) {
 				try {
 					await runner.stop(handle);

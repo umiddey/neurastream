@@ -7,13 +7,16 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Config } from "./config.ts";
 import type { AgentLifecycleState, RunnerAgentInfo } from "./runner.ts";
+import { endRunRow } from "./oc-run.ts";
 import { withFileLock, writeAtomicSync } from "./file-lock.ts";
 
-/** One recorded pane: the helper name it was launched with, when pick-up was confirmed, and when a sweep first saw its turn ended. */
+/** One recorded pane: the helper name it was launched with, when pick-up was confirmed, and when a sweep first saw its turn ended. `run` is the spawn's oc-runs row start (the sweep ends that row when the pane goes), `keep` marks a `--keep-pane` pane the sweep never stops. */
 export interface SweepPaneEntry {
 	name: string;
 	ts: number;
 	ended?: number;
+	run?: number;
+	keep?: true;
 }
 
 /**
@@ -35,9 +38,13 @@ export function readSweepPanes(cfg: Config): Record<string, SweepPaneEntry> {
 		const out: Record<string, SweepPaneEntry> = {};
 		for (const [paneId, value] of Object.entries(parsed as Record<string, unknown>)) {
 			if (!value || typeof value !== "object" || Array.isArray(value)) continue;
-			const entry = value as { name?: unknown; ts?: unknown; ended?: unknown };
+			const entry = value as { name?: unknown; ts?: unknown; ended?: unknown; run?: unknown; keep?: unknown };
 			if (typeof entry.name !== "string" || typeof entry.ts !== "number") continue;
-			out[paneId] = typeof entry.ended === "number" ? { name: entry.name, ts: entry.ts, ended: entry.ended } : { name: entry.name, ts: entry.ts };
+			const read: SweepPaneEntry = { name: entry.name, ts: entry.ts };
+			if (typeof entry.ended === "number") read.ended = entry.ended;
+			if (typeof entry.run === "number") read.run = entry.run;
+			if (entry.keep === true) read.keep = true;
+			out[paneId] = read;
 		}
 		return out;
 	} catch {
@@ -50,11 +57,14 @@ export function readSweepPanes(cfg: Config): Record<string, SweepPaneEntry> {
  * read-modify-write this file. The upsert also drops any stale entry for a reused paneId in the
  * same locked write (revautoc3 12:19), with no second write path.
  */
-export function recordSweepPane(cfg: Config, paneId: string, name: string, now: number): void {
+export function recordSweepPane(cfg: Config, paneId: string, name: string, now: number, run?: number, keep?: boolean): void {
 	const file = sweepPanesFile(cfg);
 	withFileLock(`${file}.lock`, () => {
 		const panes = readSweepPanes(cfg);
-		panes[paneId] = { name, ts: now };
+		const entry: SweepPaneEntry = { name, ts: now };
+		if (run !== undefined) entry.run = run;
+		if (keep) entry.keep = true;
+		panes[paneId] = entry;
 		writeAtomicSync(file, `${JSON.stringify(panes, null, 2)}\n`);
 	});
 }
@@ -76,7 +86,9 @@ type SweepVerdict = { paneId: string; verdict: "prune" | "keep" | "closed"; entr
  * clears it. `working`/`blocked`/`unknown` and unlisted panes are never touched. An empty list does
  * nothing — no stops, no write, entries kept — because a runner's `list()` also returns `[]` when
  * `.result.agents` is missing, and pruning then would wipe the allow-list. A failed stop keeps that
- * pane and its entry; the rest continue. One locked write, only when something changed.
+ * pane and its entry; the rest continue. One locked write, only when something changed. A `keep`
+ * entry past the grace is pruned without a stop (kept panes are never stopped), and every dropped
+ * entry that carries a `run` ends its spawn's oc-runs row.
  */
 export async function sweepDoneSpawns(cfg: Config, seams: SweepSeams, now = Date.now()): Promise<{ closed: string[]; kept: string[] }> {
 	const closed: string[] = [];
@@ -89,10 +101,14 @@ export async function sweepDoneSpawns(cfg: Config, seams: SweepSeams, now = Date
 			const listed = agents.find((a) => a.paneId === paneId);
 			if (!listed || listed.name !== entry.name) return { paneId, verdict: "prune" }; // hand-closed, or a reused paneId
 			if (listed.state !== "done" && listed.state !== "idle") {
-				return entry.ended === undefined ? { paneId, verdict: "keep" } : { paneId, verdict: "keep", entry: { name: entry.name, ts: entry.ts } };
+				const working: SweepPaneEntry = { name: entry.name, ts: entry.ts };
+				if (entry.run !== undefined) working.run = entry.run;
+				if (entry.keep) working.keep = true;
+				return entry.ended === undefined ? { paneId, verdict: "keep" } : { paneId, verdict: "keep", entry: working };
 			}
 			if (entry.ended === undefined) return { paneId, verdict: "keep", entry: { ...entry, ended: now } };
 			if (now - entry.ended < SWEEP_ENDED_GRACE_MS) return { paneId, verdict: "keep" };
+			if (entry.keep) return { paneId, verdict: "prune" }; // a kept pane is never stopped: dropped, so it stops counting as running
 			try {
 				await seams.stop(paneId);
 				return { paneId, verdict: "closed" };
@@ -117,6 +133,21 @@ export async function sweepDoneSpawns(cfg: Config, seams: SweepSeams, now = Date
 			}
 			writeAtomicSync(file, `${JSON.stringify(next, null, 2)}\n`);
 		});
+	}
+	// Each pane the sweep dropped ends its spawn's oc-runs row: a pane seen ended (closed, or
+	// `ended` stamped) finished; one gone or hand-closed without ever being seen done did not.
+	// Entries recorded before the run ledger existed carry no `run` and end nothing, and no
+	// ledger write may fail a sweep.
+	for (const { paneId, verdict } of verdicts) {
+		if (verdict !== "closed" && verdict !== "prune") continue;
+		const entry = panes[paneId]!;
+		if (entry.run === undefined) continue;
+		const seenEnded = verdict === "closed" || entry.ended !== undefined;
+		try {
+			endRunRow(cfg, entry.name, entry.run, seenEnded ? { exit: 0, final: true } : { exit: 1, final: false });
+		} catch {
+			// no ledger write may fail a sweep
+		}
 	}
 	return { closed, kept };
 }

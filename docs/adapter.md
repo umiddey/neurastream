@@ -58,7 +58,7 @@ Core never opens a session file. The omp reader (only `src/adapters/omp/sessions
 - `tool_execution_start` with `toolName == "wait"` means waiting
 - status strings and the OVER-BUDGET suffix stay byte-for-byte with `agent-ledger` (thresholds from config)
 
-External runs (the `oc-run` log) are core state under `paths.score_state`, not an adapter. `agent-score` merges them after `listRuns`. Their cost stays 0, matching today.
+External runs (the `oc-run` log, `oc-runs.jsonl`) are core state under `paths.score_state`, not an adapter. Three writers share it through `appendRunRow`/`endRunRow` (`src/core/oc-run.ts`) under one file lock: `oc-run`, `neurastream spawn` (a row per helper, ended when a waited spawn returns), and the pane sweep (ends the row of a `--no-wait` or kept helper when its pane is closed or dropped). `agent-score` merges them after `listRuns`; a named sub run from `listRuns` wins over the same agent's row. Their cost stays 0, matching today.
 
 Steering cost is core: split each main assistant turn's cost across agent ids named in that turn or in the previous non-assistant text.
 
