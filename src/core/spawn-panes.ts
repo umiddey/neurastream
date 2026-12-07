@@ -9,11 +9,19 @@ import type { Config } from "./config.ts";
 import type { AgentLifecycleState, RunnerAgentInfo } from "./runner.ts";
 import { withFileLock, writeAtomicSync } from "./file-lock.ts";
 
-/** One recorded pane: the helper name it was launched with, and when pick-up was confirmed. */
+/** One recorded pane: the helper name it was launched with, when pick-up was confirmed, and when a sweep first saw its turn ended. */
 export interface SweepPaneEntry {
 	name: string;
 	ts: number;
+	ended?: number;
 }
+
+/**
+ * How long a pane must stay `done`/`idle` before the sweep closes it. Some harnesses read `done`
+ * between their own turns while a helper is still mid-task (du1fiximpl6, 2026-12-07: closed
+ * mid-phase), so one ended reading is not proof the helper finished; two sweeps this far apart are.
+ */
+export const SWEEP_ENDED_GRACE_MS = 10 * 60_000;
 
 export function sweepPanesFile(cfg: Config): string {
 	return join(cfg.paths.queue_state, "spawn-sweep-panes.json");
@@ -27,8 +35,9 @@ export function readSweepPanes(cfg: Config): Record<string, SweepPaneEntry> {
 		const out: Record<string, SweepPaneEntry> = {};
 		for (const [paneId, value] of Object.entries(parsed as Record<string, unknown>)) {
 			if (!value || typeof value !== "object" || Array.isArray(value)) continue;
-			const entry = value as { name?: unknown; ts?: unknown };
-			if (typeof entry.name === "string" && typeof entry.ts === "number") out[paneId] = { name: entry.name, ts: entry.ts };
+			const entry = value as { name?: unknown; ts?: unknown; ended?: unknown };
+			if (typeof entry.name !== "string" || typeof entry.ts !== "number") continue;
+			out[paneId] = typeof entry.ended === "number" ? { name: entry.name, ts: entry.ts, ended: entry.ended } : { name: entry.name, ts: entry.ts };
 		}
 		return out;
 	} catch {
@@ -56,29 +65,34 @@ export interface SweepSeams {
 	stop: (paneId: string) => Promise<void>;
 }
 
-/** Per-entry sweep verdict, decided in parallel (panes are independent) then folded below. */
-type SweepVerdict = "prune" | "keep" | "closed";
+/** Per-entry sweep verdict, decided in parallel (panes are independent) then folded below; `entry` is a changed entry to write back. */
+type SweepVerdict = { paneId: string; verdict: "prune" | "keep" | "closed"; entry?: SweepPaneEntry };
 
 /**
- * Closes every allow-listed helper pane whose turn has ended (`done`/`idle` — a recorded `idle`
- * is an ended turn because recording happens only after a confirmed pick-up) and whose listed
- * name still equals the stored name (a reused paneId drops the stale entry and keeps the pane).
- * `working`/`blocked`/`unknown` and unlisted panes are never touched. An empty list does nothing —
- * no stops, no write, entries kept — because a runner's `list()` also returns `[]` when `.result.agents`
- * is missing, and pruning then would wipe the allow-list. A failed stop keeps that pane and its
- * entry; the rest continue. One locked write, only when something changed.
+ * Closes every allow-listed helper pane whose turn has stayed ended (`done`/`idle` — a recorded
+ * `idle` is an ended turn because recording happens only after a confirmed pick-up) for at least
+ * SWEEP_ENDED_GRACE_MS, and whose listed name still equals the stored name (a reused paneId drops
+ * the stale entry and keeps the pane). The first ended reading only stamps `ended`; any other state
+ * clears it. `working`/`blocked`/`unknown` and unlisted panes are never touched. An empty list does
+ * nothing — no stops, no write, entries kept — because a runner's `list()` also returns `[]` when
+ * `.result.agents` is missing, and pruning then would wipe the allow-list. A failed stop keeps that
+ * pane and its entry; the rest continue. One locked write, only when something changed.
  */
-export async function sweepDoneSpawns(cfg: Config, seams: SweepSeams): Promise<{ closed: string[]; kept: string[] }> {
+export async function sweepDoneSpawns(cfg: Config, seams: SweepSeams, now = Date.now()): Promise<{ closed: string[]; kept: string[] }> {
 	const closed: string[] = [];
 	const kept: string[] = [];
 	const agents = await seams.list();
 	if (agents.length === 0) return { closed, kept };
 	const panes = readSweepPanes(cfg);
 	const verdicts = await Promise.all(
-		Object.entries(panes).map(async ([paneId, entry]): Promise<{ paneId: string; verdict: SweepVerdict }> => {
+		Object.entries(panes).map(async ([paneId, entry]): Promise<SweepVerdict> => {
 			const listed = agents.find((a) => a.paneId === paneId);
 			if (!listed || listed.name !== entry.name) return { paneId, verdict: "prune" }; // hand-closed, or a reused paneId
-			if (listed.state !== "done" && listed.state !== "idle") return { paneId, verdict: "keep" };
+			if (listed.state !== "done" && listed.state !== "idle") {
+				return entry.ended === undefined ? { paneId, verdict: "keep" } : { paneId, verdict: "keep", entry: { name: entry.name, ts: entry.ts } };
+			}
+			if (entry.ended === undefined) return { paneId, verdict: "keep", entry: { ...entry, ended: now } };
+			if (now - entry.ended < SWEEP_ENDED_GRACE_MS) return { paneId, verdict: "keep" };
 			try {
 				await seams.stop(paneId);
 				return { paneId, verdict: "closed" };
@@ -87,16 +101,20 @@ export async function sweepDoneSpawns(cfg: Config, seams: SweepSeams): Promise<{
 			}
 		}),
 	);
-	const next: Record<string, SweepPaneEntry> = { ...panes };
 	for (const { paneId, verdict } of verdicts) {
 		if (verdict === "closed") closed.push(paneId);
 		else if (verdict === "keep") kept.push(paneId);
-		if (verdict !== "keep") delete next[paneId];
 	}
-	const changed = verdicts.some((v) => v.verdict !== "keep");
-	if (changed) {
+	if (verdicts.some((v) => v.verdict !== "keep" || v.entry)) {
 		const file = sweepPanesFile(cfg);
+		// Re-read under the lock: a spawn may have recorded a pane while the stops ran.
 		withFileLock(`${file}.lock`, () => {
+			const next = readSweepPanes(cfg);
+			for (const { paneId, verdict, entry } of verdicts) {
+				if (next[paneId]?.name !== panes[paneId]!.name || next[paneId]?.ts !== panes[paneId]!.ts) continue; // re-recorded meanwhile
+				if (verdict !== "keep") delete next[paneId];
+				else if (entry) next[paneId] = entry;
+			}
 			writeAtomicSync(file, `${JSON.stringify(next, null, 2)}\n`);
 		});
 	}

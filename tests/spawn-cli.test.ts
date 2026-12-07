@@ -537,17 +537,16 @@ test("neurastream spawn: --no-wait records the pane after pick-up and `spawn swe
 	expect(readSweepPanes(cfg)).toEqual({ "w1:p42": { name: "omp-coder", ts: expect.any(Number) } });
 	expect(existsSync(join(STATE, "spawn-sweep-panes.json"))).toBe(true);
 
-	// The sweep with the same runner listing the pane done stops that paneId and drops the entry.
+	// The first sweep that sees the pane done only stamps `ended`; it closes once that reading is older than the grace.
 	out.length = 0;
-	const sweepCode = await runSpawn(["sweep", "--json"], {
-		loadConfig: () => cfg,
-		getRunner: () => runner,
-		out: (l) => out.push(l),
-		err: () => {},
-	});
-	expect(sweepCode).toBe(0);
+	const sweep = () => runSpawn(["sweep", "--json"], { loadConfig: () => cfg, getRunner: () => runner, out: (l) => out.push(l), err: () => {} });
+	expect(await sweep()).toBe(0);
+	expect(JSON.parse(out.at(-1)!)).toEqual({ ok: true, closed: [], kept: ["w1:p42"] });
+	expect(calls.map((c) => c.op)).toEqual(["start", "send", "wait", "list"]);
+	writeFileSync(join(STATE, "spawn-sweep-panes.json"), JSON.stringify({ "w1:p42": { name: "omp-coder", ts: 1, ended: 0 } }));
+	expect(await sweep()).toBe(0);
 	expect(JSON.parse(out.at(-1)!)).toEqual({ ok: true, closed: ["w1:p42"], kept: [] });
-	expect(calls.map((c) => c.op)).toEqual(["start", "send", "wait", "list", "stop"]);
+	expect(calls.map((c) => c.op)).toEqual(["start", "send", "wait", "list", "list", "stop"]);
 	expect(calls.at(-1)!.arg).toBe("w1:p42");
 	expect(readSweepPanes(cfg)).toEqual({});
 });

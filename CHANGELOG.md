@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.38
+
+### Fixed
+
+- `neurastream spawn sweep` (and Main's tick) closes a helper's pane only after it has read `done`/`idle` for 10 minutes. An agy helper reads `done` between its own turns, so one reading closed it mid-task.
+
 ## 0.3.37
 
 ### Added
