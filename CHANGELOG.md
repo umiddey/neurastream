@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.39
+
+### Changed
+
+- `queue.auto_close_min` defaults to 2 (was 15). Main's tick (queue auto-close, done-helper wake, pane sweep) now runs every 2 minutes, so a finished helper wakes Main within about 2 minutes instead of 15. Still a setting: set `queue.auto_close_min` in `~/.config/neurastream/config.yml`.
+
 ## 0.3.38
 
 ### Fixed

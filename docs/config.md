@@ -181,7 +181,7 @@ queue:
   progress_keep: 6
   priority_id: "^[A-Z]{2}[0-9]{2}$"
   cancel_min_words: 3
-  auto_close_min: 15
+  auto_close_min: 2
   repo_index: "INDEX.md"
   cancelled_rel: "docs/plans/CANCELLED.md"
   waiting_check_ttl_sec: 600     # a hold's `still true if` result is reused this long (key: plan mtime, command, HEAD)
