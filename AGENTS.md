@@ -15,5 +15,5 @@ What this is: the owner's agent-orchestration system (plan queue, guards, blocke
 - Every ported command matches the original script it replaces (same exit codes, same refusal rules). Golden tests compare against recorded output of the original.
 - Never read, copy or commit secrets: `~/.config/gateforge/**`, `*.env*`, `*keys*.txt`, `mcp.json`, keyrings.
 - Never touch the live setup (`~/.omp/agent`, `~/.local/bin`, `~/.local/state`): read only. Tests and smokes run under a sandbox `HOME=/tmp/neurastream-home-*`.
-- Never publish to npm. Never link/install into the real HOME. Never push. Main does push, cutover and publish with the owner.
+- Never publish to npm. Never link/install into the real HOME. Never push. Main does push, cutover and publish (no owner approval needed outside `tier strict`).
 - INDEX.md stays out of git.
