@@ -23,17 +23,17 @@ const HOME = join(TMP, "home");
 const QUEUE = join(TMP, "queue-state");
 const STATE = { queue_state: QUEUE };
 
-const homeBefore = process.env.HOME;
+const homeBefore = process.env["HOME"];
 const queueEnvBefore = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith("QUEUE_")));
-process.env.HOME = HOME;
+process.env["HOME"] = HOME;
 for (const k of Object.keys(queueEnvBefore)) delete process.env[k];
 
 afterAll(() => {
 	rmSync(TMP, { recursive: true, force: true });
 	for (const k of Object.keys(process.env)) if (k.startsWith("QUEUE_")) delete process.env[k];
 	Object.assign(process.env, queueEnvBefore);
-	if (homeBefore === undefined) delete process.env.HOME;
-	else process.env.HOME = homeBefore;
+	if (homeBefore === undefined) delete process.env["HOME"];
+	else process.env["HOME"] = homeBefore;
 });
 
 const row = (paneId: string, name: string, state: AgentLifecycleState): RunnerAgentInfo => ({

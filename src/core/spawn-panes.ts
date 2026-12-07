@@ -120,7 +120,7 @@ export interface HelperWake {
 /**
  * The pure core wake rule: computes Main's wakes for recorded helper panes from one runner
  * `list()`, beside `sweepDoneSpawns` (the only core module holding recorded-pane state; a second
- * module would duplicate the paneId/name matching). No fs, no cfg — the omp adapter owns the tick
+ * module would duplicate the paneId/name matching). No fs, no cfg — the adapter owns the tick
  * wiring and the per-session in-memory dedupe map. Rules: `list()` is called once and a throw
  * propagates (the caller catches); an EMPTY list is a no-op returning `prev` untouched (the
  * no-prune rule — a runner's `list()` also returns `[]` when `.result.agents` is missing); a row
