@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Config } from "../src/core/config.ts";
 import type { RunnerAgentInfo } from "../src/core/runner.ts";
-import { readSweepPanes, recordSweepPane, sweepDoneSpawns, sweepPanesFile, type SweepSeams } from "../src/core/spawn-panes.ts";
+import { readSweepPanes, recordSweepPane, SWEEP_ENDED_GRACE_MS, sweepDoneSpawns, sweepPanesFile, type SweepSeams } from "../src/core/spawn-panes.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "ns-spawn-panes-"));
 afterAll(() => rmSync(TMP, { recursive: true, force: true }));
@@ -60,24 +60,43 @@ test("a corrupt or malformed allow-list file reads as {}", () => {
 	expect(join(state, "spawn-sweep-panes.json")).toBe(sweepPanesFile(cfg));
 });
 
-test("a done recorded pane is closed, its entry dropped, and unlisted panes never stopped", async () => {
+const T0 = 1_000;
+const LATER = T0 + SWEEP_ENDED_GRACE_MS;
+
+test("a done recorded pane closes only once it stayed done for the grace; unlisted panes never stopped", async () => {
 	const { cfg } = sandbox();
 	recordSweepPane(cfg, "w1:p1", "helper", 1);
 	const stopped: string[] = [];
-	const res = await sweepDoneSpawns(cfg, seams([agent("w1:p1", "helper", "done"), agent("w9:p9", "other-main", "done")], stopped));
-	expect(res).toEqual({ closed: ["w1:p1"], kept: [] });
+	const list = [agent("w1:p1", "helper", "done"), agent("w9:p9", "other-main", "done")];
+	expect(await sweepDoneSpawns(cfg, seams(list, stopped), T0)).toEqual({ closed: [], kept: ["w1:p1"] });
+	expect(await sweepDoneSpawns(cfg, seams(list, stopped), LATER - 1)).toEqual({ closed: [], kept: ["w1:p1"] });
+	expect(stopped).toEqual([]);
+	expect(await sweepDoneSpawns(cfg, seams(list, stopped), LATER)).toEqual({ closed: ["w1:p1"], kept: [] });
 	expect(stopped).toEqual(["w1:p1"]);
 	expect(readSweepPanes(cfg)).toEqual({});
 });
 
-test("an idle recorded pane closes too (pick-up was confirmed at record time)", async () => {
+test("an idle recorded pane closes too after the grace (pick-up was confirmed at record time)", async () => {
 	const { cfg } = sandbox();
 	recordSweepPane(cfg, "w1:p2", "helper", 1);
 	const stopped: string[] = [];
-	const res = await sweepDoneSpawns(cfg, seams([agent("w1:p2", "helper", "idle")], stopped));
+	await sweepDoneSpawns(cfg, seams([agent("w1:p2", "helper", "idle")], stopped), T0);
+	const res = await sweepDoneSpawns(cfg, seams([agent("w1:p2", "helper", "idle")], stopped), LATER);
 	expect(res).toEqual({ closed: ["w1:p2"], kept: [] });
 	expect(stopped).toEqual(["w1:p2"]);
 	expect(readSweepPanes(cfg)).toEqual({});
+});
+
+test("a helper that reads done between its turns and then works again is never closed", async () => {
+	const { cfg } = sandbox();
+	recordSweepPane(cfg, "w1:p3", "agy-helper", 1);
+	const stopped: string[] = [];
+	await sweepDoneSpawns(cfg, seams([agent("w1:p3", "agy-helper", "done")], stopped), T0);
+	await sweepDoneSpawns(cfg, seams([agent("w1:p3", "agy-helper", "working")], stopped), T0 + 1);
+	expect(readSweepPanes(cfg)).toEqual({ "w1:p3": { name: "agy-helper", ts: 1 } });
+	const res = await sweepDoneSpawns(cfg, seams([agent("w1:p3", "agy-helper", "done")], stopped), LATER);
+	expect(res).toEqual({ closed: [], kept: ["w1:p3"] });
+	expect(stopped).toEqual([]);
 });
 
 test("working/blocked/unknown recorded panes are kept with their entries", async () => {
@@ -132,13 +151,12 @@ test("one failed stop keeps its pane and entry; the rest still close", async () 
 	recordSweepPane(cfg, "w1:p1", "helper", 1);
 	recordSweepPane(cfg, "w1:p2", "helper", 2);
 	const stopped: string[] = [];
-	const res = await sweepDoneSpawns(
-		cfg,
-		seams([agent("w1:p1", "helper", "done"), agent("w1:p2", "helper", "done")], stopped, { failStop: "w1:p1" }),
-	);
+	const list = [agent("w1:p1", "helper", "done"), agent("w1:p2", "helper", "done")];
+	await sweepDoneSpawns(cfg, seams(list, stopped), T0);
+	const res = await sweepDoneSpawns(cfg, seams(list, stopped, { failStop: "w1:p1" }), LATER);
 	expect(res).toEqual({ closed: ["w1:p2"], kept: ["w1:p1"] });
 	expect(stopped).toEqual(["w1:p2"]);
-	expect(readSweepPanes(cfg)).toEqual({ "w1:p1": { name: "helper", ts: 1 } });
+	expect(readSweepPanes(cfg)).toEqual({ "w1:p1": { name: "helper", ts: 1, ended: T0 } });
 });
 
 test("a throwing list rejects and never stops or writes", async () => {
