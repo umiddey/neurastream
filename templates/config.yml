@@ -124,7 +124,7 @@ queue:
   progress_keep: 6   # progress entries kept
   priority_id: '^[A-Z]{2}[0-9]{2}$'   # declared only; no code reads it yet
   cancel_min_words: 3   # declared only; no code reads it yet
-  auto_close_min: 15   # minutes before an item auto-closes
+  auto_close_min: 2   # minutes between Main ticks: queue auto-close, done-helper wake, pane sweep
   repo_index: "INDEX.md"   # declared only; no code reads it yet
   cancelled_rel: "docs/plans/CANCELLED.md"   # declared only; no code reads it yet
   waiting_check_ttl_sec: 600     # a hold's `still true if` result is reused this long (key: plan mtime, command, HEAD)
