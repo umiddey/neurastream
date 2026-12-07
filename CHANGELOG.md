@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.40
+
+### Fixed
+
+- Every `neurastream spawn` helper now gets a run row in `oc-runs.jsonl`, ended when the spawn returns or when the sweep closes or drops its pane (kept panes too). So `agent-score accept|diagnose|penalty <name>` works for gemini/agy helpers, which before failed with `no run`.
+
 ## 0.3.39
 
 ### Changed
