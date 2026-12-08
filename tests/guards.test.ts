@@ -14,7 +14,7 @@ import type { Run, RunSource, ToolEvent } from "../src/core/adapter.ts";
 import { CANCEL_TODO, MAIN_PLAN_FILE, checkTool, planGate, reviewHash } from "../src/core/guards.ts";
 import { autoClose } from "../src/adapters/omp/index.ts";
 import { ompRunSource, SPAWN_NAME_ENTRY } from "../src/adapters/omp/sessions.ts";
-import { recordSweepPane } from "../src/core/spawn-panes.ts";
+import { readSweepPanes, recordSweepPane } from "../src/core/spawn-panes.ts";
 import { lastCloseResult, protectedHit, touchedPaths } from "../src/core/queue/lib.ts";
 import { loadConfig } from "../src/core/config.ts";
 import { recordPagePlan } from "../src/core/plan-approval.ts";
@@ -952,6 +952,19 @@ test("stale helper: a pane send past the window is refused; a resume launch is r
 			expect(d.reason, command).toContain("spawn.resume_commands refused a session resume");
 			expect(d.reason.endsWith(" [rule tool.stale-resume]")).toBe(true);
 		}
+	} finally {
+		unpin();
+	}
+});
+
+test("a fresh pane send re-stamps the recorded pane (ts moves to now, run and keep survive)", () => {
+	fresh();
+	const unpin = pinNow();
+	try {
+		const cfg = loadConfig({ home: HOME, env: {} });
+		recordSweepPane(cfg, "w1:p1", "fiximpl", (NOW - 60) * 1000, 42, true);
+		expect(checkTool(toolEvent("bash", { command: "herdr agent prompt fiximpl 'status?'" }, "main"), cfg).allow).toBe(true);
+		expect(readSweepPanes(cfg)).toEqual({ "w1:p1": { name: "fiximpl", ts: NOW * 1000, run: 42, keep: true } });
 	} finally {
 		unpin();
 	}
