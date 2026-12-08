@@ -58,6 +58,10 @@ describe("spawn config", () => {
 			start_timeout_ms: 30000,
 			timeout_ms: 600000,
 			profiles: {},
+			cache_window_min: 5,
+			cache_window_by_provider: {},
+			resume_commands: ["omp -r", "omp --resume", "omp --restore", "omp -c", "omp --continue"],
+			pane_send_commands: ["herdr agent prompt", "herdr agent send-keys", "herdr pane send-text", "herdr pane send-keys"],
 		});
 	});
 
