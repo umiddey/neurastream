@@ -30,6 +30,14 @@ export interface Config {
 		start_timeout_ms: number;
 		timeout_ms: number;
 		profiles: Record<string, SpawnProfileConfig>;
+		/** Minutes after a helper's last activity that Main's resume paths refuse it: past the window its prompt cache is cold and a resume re-bills the whole context. 0 refuses every measurable resume. */
+		cache_window_min: number;
+		/** Per-provider overrides of cache_window_min, keyed by provider slug (the provider half of a run's model pin). */
+		cache_window_by_provider: Record<string, number>;
+		/** Shell command prefixes that resume a harness session; Main may never run one. Defaults ship in templates/config.yml because they name harnesses. */
+		resume_commands: string[];
+		/** Shell command prefixes that deliver text into an existing helper pane; a stale target is refused, a fresh one allowed and re-stamped. Defaults ship in templates/config.yml. */
+		pane_send_commands: string[];
 	};
 	/** Live project rules (src/core/repo-rules.ts): a repo's own AGENTS.md, handed to the agent that works in it. */
 	rules: {
@@ -582,6 +590,23 @@ function checkSpawnConfig(spawn: Config["spawn"]): void {
 	}
 	if (typeof spawn.timeout_ms !== "number" || !Number.isFinite(spawn.timeout_ms) || !(spawn.timeout_ms > 0)) {
 		throw new ConfigError("spawn.timeout_ms must be a number > 0");
+	}
+	if (typeof spawn.cache_window_min !== "number" || !Number.isInteger(spawn.cache_window_min) || spawn.cache_window_min < 0) {
+		throw new ConfigError("spawn.cache_window_min must be an integer >= 0");
+	}
+	if (!isObj(spawn.cache_window_by_provider)) {
+		throw new ConfigError("spawn.cache_window_by_provider must be an object");
+	}
+	for (const [provider, win] of Object.entries(spawn.cache_window_by_provider)) {
+		if (typeof win !== "number" || !Number.isInteger(win) || win < 0) {
+			throw new ConfigError(`spawn.cache_window_by_provider.${provider} must be an integer >= 0`);
+		}
+	}
+	for (const key of ["resume_commands", "pane_send_commands"] as const) {
+		const list = spawn[key];
+		if (!Array.isArray(list) || list.some(entry => typeof entry !== "string" || entry.trim() === "")) {
+			throw new ConfigError(`spawn.${key} must be a list of non-empty command strings`);
+		}
 	}
 	if (!isObj(spawn.profiles)) {
 		throw new ConfigError("spawn.profiles must be an object");

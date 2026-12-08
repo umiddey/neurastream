@@ -32,6 +32,10 @@ spawn:
   start_timeout_ms: 30000   # startup readiness timeout in milliseconds
   timeout_ms: 600000   # default prompt and wait timeout in milliseconds
   profiles: {}   # per-agent overrides ({harness, fallback_harness, runner, model, provider, role, direction, start_timeout_ms, timeout_ms, args, env})
+  cache_window_min: 5   # minutes a helper may sit idle before Main's resume paths refuse it (its prompt cache is cold; spawn a fresh helper instead); 0 refuses every measurable resume
+  cache_window_by_provider: {}   # per-provider overrides of cache_window_min, keyed by provider slug ({zai: 10})
+  resume_commands: ["omp -r", "omp --resume", "omp --restore", "omp -c", "omp --continue"]   # session-resume launches Main may never run; the guard refuses them with the fresh-spawn path
+  pane_send_commands: ["herdr agent prompt", "herdr agent send-keys", "herdr pane send-text", "herdr pane send-keys"]   # pane-text sends: refused when the target helper has been idle past cache_window_min, allowed (and re-stamped) while fresh
 
 # Live project rules (src/core/repo-rules.ts): the repo's own AGENTS.md, handed to the agent that
 # works in it — a subagent on its plan's repo, Main the first time a session touches the repo.
