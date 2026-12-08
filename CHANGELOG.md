@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.41
+
+### Fixed
+
+- A review verdict line with a date but no time (`- 2026-12-08 Rev: PLAN REVIEW: PASS`) is now refused and restored by plan-guard. Before, it was neither refused nor recorded, so a reviewer's PASS was silently lost.
+
 ## 0.3.40
 
 ### Fixed

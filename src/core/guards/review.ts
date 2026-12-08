@@ -89,8 +89,8 @@ function writePlanReviewsUnlocked(reviews: Record<string, PlanReview>, code: Rec
 
 /** The progress entry that records a review — PLAN for the spawn gate, CODE for the phase tick gate (P6); only a subagent's edit can carry one. The verdict is the match, never a substring. The time may carry a `~` and a zone word (`~23:35 CET`); the author segment may carry a note (`Rev (re-verify): `) because the recorded name comes from the spawn, never from the line. */
 export const REVIEW_LINE = /^- (?:\d{4}-\d{2}-\d{2} ~?\d{2}:\d{2}(?: [A-Z]{2,5})? [^:\n]+?: )?(PLAN|CODE) REVIEW: (PASS|FAIL)\b/;
-/** Any entry that opens like a review line; one that REVIEW_LINE does not match is restored, not recorded. */
-export const REVIEW_LOOKALIKE = /^- (?:\d{4}-\d{2}-\d{2} ~?\d{2}:\d{2}(?: [A-Z]{2,5})? [^:\n]+?: )?(PLAN|CODE) REVIEW\b/;
+/** Any entry that opens like a review line (any short head ending in `: ` right before the verdict word, e.g. a date without a time); one that REVIEW_LINE does not match is restored, not recorded. */
+export const REVIEW_LOOKALIKE = /^- (?:[^\n]{0,80}?: )?(PLAN|CODE) REVIEW\b/;
 
 /**
  * P2 (plan 20261028_1600): a spawn on a plan needs a recorded reviewer PASS whose hash still
