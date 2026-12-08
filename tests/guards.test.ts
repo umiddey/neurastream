@@ -9,10 +9,13 @@ import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { existsSync, utimesSync } from "node:fs";
 import { helpText } from "../src/cli/dispatch.ts";
-import type { ToolEvent } from "../src/core/adapter.ts";
-import { CANCEL_TODO, MAIN_PLAN_FILE, planGate, reviewHash } from "../src/core/guards.ts";
+import type { Run, RunSource, ToolEvent } from "../src/core/adapter.ts";
+import { CANCEL_TODO, MAIN_PLAN_FILE, checkTool, planGate, reviewHash } from "../src/core/guards.ts";
 import { autoClose } from "../src/adapters/omp/index.ts";
+import { ompRunSource, SPAWN_NAME_ENTRY } from "../src/adapters/omp/sessions.ts";
+import { readSweepPanes, recordSweepPane, sweepPanesFile } from "../src/core/spawn-panes.ts";
 import { lastCloseResult, protectedHit, touchedPaths } from "../src/core/queue/lib.ts";
 import { loadConfig } from "../src/core/config.ts";
 import { recordPagePlan } from "../src/core/plan-approval.ts";
@@ -821,4 +824,207 @@ describe("P2b: the reuse map's own directories are protected", () => {
 	test("a sibling name is not protected", () => {
 		expect(protectedHit(["/r/repo/graphify-outx/a"], paths)).toBeNull();
 	});
+});
+
+// --- stale-helper resume refusal (plan 20261208_1550): after spawn.cache_window_min of helper
+// idle, every Main resume path is refused with one fresh-spawn naming; fresh spawns and anchors
+// with nothing measurable stay allowed. NEURASTREAM_NOW pins the guard's clock.
+
+const NOW = 1_800_000_000;
+
+function stubRun(id: string, model: string, lastWriteAt: number): Run {
+	return {
+		id,
+		kind: "sub",
+		model,
+		calls: 0,
+		tokens: 0,
+		cacheRead: 0,
+		cost: 0,
+		inputTokens: 0,
+		prefillTokens: 0,
+		status: "running",
+		statusDetail: "",
+		startedAt: NOW - 3600,
+		lastWriteAt,
+		endedAt: null,
+		messages: [],
+		scoreModel: model,
+		scoreCost: 0,
+		scoreHours: 0,
+		scoreRunning: false,
+		scoreSurvived: false,
+		scoreEnd: "",
+	};
+}
+
+function runsOf(...runs: Run[]): RunSource {
+	return { listRuns: () => runs, mainSession: () => null };
+}
+
+function pinNow(): () => void {
+	process.env.NEURASTREAM_NOW = String(NOW);
+	return () => {
+		delete process.env.NEURASTREAM_NOW;
+	};
+}
+
+test("mapping proof: a helper's run id equals its agent:// id — spawn-named helper and task-sub stem", () => {
+	fresh();
+	const sessions = join(AGENT, "sessions", "2026-12-08");
+	mkdirSync(sessions, { recursive: true });
+	// A herdr-spawned helper: a dated session file whose SPAWN_NAME_ENTRY line names the spawn.
+	writeFileSync(
+		join(sessions, "2026-12-08T12-00-00-000z_abcdef.jsonl"),
+		`${JSON.stringify({ type: "custom", customType: SPAWN_NAME_ENTRY, data: { id: "fiximpl" } })}\n`,
+	);
+	// A task sub: its session stem is the task name.
+	writeFileSync(join(sessions, "myimpl.jsonl"), "{}\n");
+	const cfg = loadConfig({ home: HOME, env: {} });
+	const src = ompRunSource(join(HOME, ".omp/agent/sessions"), cfg);
+	const runs = src.listRuns(0);
+	expect(runs.find(r => r.id === "fiximpl")).toMatchObject({ kind: "sub" });
+	expect(runs.find(r => r.id === "myimpl")).toMatchObject({ kind: "sub" });
+	// The id the write tool addresses is the run id, and a fresh helper stays writable.
+	expect(checkTool(toolEvent("write", { path: "agent://fiximpl", content: "status?" }, "main"), cfg, src).allow).toBe(true);
+});
+
+test("stale helper: an agent:// write past the cache window is refused with the fresh-spawn path", () => {
+	fresh();
+	const unpin = pinNow();
+	try {
+		const cfg = loadConfig({ home: HOME, env: {} });
+		const runs = runsOf(stubRun("fiximpl", "zai/glm", NOW - 11 * 60));
+		const d = checkTool(toolEvent("write", { path: "agent://fiximpl", content: "status?" }, "main"), cfg, runs);
+		expect(d.allow).toBe(false);
+		expect(d.reason).toContain("fiximpl has been idle 11 min (> spawn.cache_window_min 5)");
+		expect(d.reason).toContain("Spawn a fresh helper: `neurastream spawn --agent <profile> --brief-file <handoff.md>`");
+		expect(d.reason.endsWith(" [rule tool.stale-resume]")).toBe(true);
+	} finally {
+		unpin();
+	}
+});
+
+test("stale helper: an agent:// write to ids all/peers or an anchorless target is never refused", () => {
+	fresh();
+	const unpin = pinNow();
+	try {
+		const cfg = loadConfig({ home: HOME, env: {} });
+		const runs = runsOf(stubRun("fiximpl", "zai/glm", NOW - 11 * 60));
+		expect(checkTool(toolEvent("write", { path: "agent://all", content: "x" }, "main"), cfg, runs).allow).toBe(true);
+		expect(checkTool(toolEvent("write", { path: "agent://peers", content: "x" }, "main"), cfg, runs).allow).toBe(true);
+		expect(checkTool(toolEvent("write", { path: "agent://nobody", content: "x" }, "main"), cfg, runs).allow).toBe(true);
+		// Main's own run is not a resume target.
+		expect(checkTool(toolEvent("write", { path: "agent://MAIN 12-00-00", content: "x" }, "main"), cfg, runs).allow).toBe(true);
+	} finally {
+		unpin();
+	}
+});
+
+test("cache_window_by_provider overrides the default window for the run's provider", () => {
+	fresh();
+	const unpin = pinNow();
+	try {
+		const cfg = loadConfig({ home: HOME, env: {} });
+		cfg.spawn.cache_window_by_provider = { zai: 10 };
+		expect(
+			checkTool(toolEvent("write", { path: "agent://fiximpl", content: "x" }, "main"), cfg, runsOf(stubRun("fiximpl", "zai/glm", NOW - 8 * 60))).allow,
+		).toBe(true);
+		const d = checkTool(toolEvent("write", { path: "agent://fiximpl", content: "x" }, "main"), cfg, runsOf(stubRun("fiximpl", "zai/glm", NOW - 12 * 60)));
+		expect(d.allow).toBe(false);
+		expect(d.reason).toContain("(> spawn.cache_window_min 10)");
+	} finally {
+		unpin();
+	}
+});
+
+test("stale helper: a pane send past the window is refused; a resume launch is refused at any idle", () => {
+	fresh();
+	const unpin = pinNow();
+	try {
+		const cfg = loadConfig({ home: HOME, env: {} });
+		recordSweepPane(cfg, "w1:p1", "fiximpl", (NOW - 11 * 60) * 1000);
+		const send = checkTool(toolEvent("bash", { command: "herdr agent prompt fiximpl 'status?'" }, "main"), cfg);
+		expect(send.allow).toBe(false);
+		expect(send.reason).toContain("fiximpl has been idle 11 min");
+		for (const command of ["omp -r", "omp --resume", "omp --restore", "omp -c", "omp --continue", "env O=1 bash -c 'omp -r'"]) {
+			const d = checkTool(toolEvent("bash", { command }, "main"), cfg);
+			expect(d.allow, command).toBe(false);
+			expect(d.reason, command).toContain("spawn.resume_commands refused a session resume");
+			expect(d.reason.endsWith(" [rule tool.stale-resume]")).toBe(true);
+		}
+	} finally {
+		unpin();
+	}
+});
+
+test("a fresh pane send re-stamps the recorded pane (ts moves to now, run and keep survive)", () => {
+	fresh();
+	const unpin = pinNow();
+	try {
+		const cfg = loadConfig({ home: HOME, env: {} });
+		recordSweepPane(cfg, "w1:p1", "fiximpl", (NOW - 60) * 1000, 42, true);
+		expect(checkTool(toolEvent("bash", { command: "herdr agent prompt fiximpl 'status?'" }, "main"), cfg).allow).toBe(true);
+		expect(readSweepPanes(cfg)).toEqual({ "w1:p1": { name: "fiximpl", ts: NOW * 1000, run: 42, keep: true } });
+	} finally {
+		unpin();
+	}
+});
+
+test("fresh paths are never blocked: task spawn, fresh-spawn launch, Main's own pane, sub's own shell", () => {
+	fresh();
+	const unpin = pinNow();
+	try {
+		const cfg = loadConfig({ home: HOME, env: {} });
+		const runs = runsOf(stubRun("fiximpl", "zai/glm", NOW - 11 * 60));
+		const task = checkTool(toolEvent("task", { tasks: [{ name: "w1", agent: "toy-worker", task: `Work ${PLAN} on P1`, context: "" }] }, "main"), cfg, runs);
+		expect(task.allow).toBe(true);
+		const launch = checkTool(toolEvent("bash", { command: `neurastream spawn --agent fiximpl --brief-file ${join(HOME, "handoff.md")}` }, "main"), cfg, runs);
+		expect(launch.allow).toBe(true);
+		// Main's own pane: no recorded entry, no run — fail-open, and nothing is written.
+		const own = checkTool(toolEvent("bash", { command: "herdr agent prompt main-pane-1 wrap up" }, "main"), cfg, runs);
+		expect(own.allow).toBe(true);
+		expect(existsSync(sweepPanesFile(cfg))).toBe(false);
+		const subShell = checkTool({ ...toolEvent("bash", { command: "omp -r" }, "main"), agent: "sub", agentId: "w1" }, cfg, runs);
+		expect(subShell.allow).toBe(true);
+	} finally {
+		unpin();
+	}
+});
+
+test("a within-window agent:// write passes and moves nothing", () => {
+	fresh();
+	const unpin = pinNow();
+	try {
+		const cfg = loadConfig({ home: HOME, env: {} });
+		const runs = runsOf(stubRun("fiximpl", "zai/glm", NOW - 60));
+		expect(checkTool(toolEvent("write", { path: "agent://fiximpl", content: "status?" }, "main"), cfg, runs).allow).toBe(true);
+		expect(existsSync(sweepPanesFile(cfg))).toBe(false);
+	} finally {
+		unpin();
+	}
+});
+
+test("stale helper end to end: a real session file's mtime anchors the agent:// refusal", () => {
+	fresh();
+	const unpin = pinNow();
+	try {
+		const cfg = loadConfig({ home: HOME, env: {} });
+		const sessions = join(AGENT, "sessions", "2026-12-08");
+		mkdirSync(sessions, { recursive: true });
+		const file = join(sessions, "2026-12-08T12-00-00-000z_abcdef.jsonl");
+		writeFileSync(file, `${JSON.stringify({ type: "custom", customType: SPAWN_NAME_ENTRY, data: { id: "fiximpl" } })}\n`);
+		const old = new Date((NOW - 11 * 60) * 1000);
+		utimesSync(file, old, old);
+		const src = ompRunSource(join(HOME, ".omp/agent/sessions"), cfg);
+		const d = checkTool(toolEvent("write", { path: "agent://fiximpl", content: "status?" }, "main"), cfg, src);
+		expect(d.allow).toBe(false);
+		expect(d.reason).toContain("fiximpl has been idle 11 min");
+		// The hook bridge (guard pre-tool) carries no runs: the same call fails open there.
+		const cli = guardCli("pre-tool", toolEvent("bash", { command: "omp --continue" }, "main"));
+		expect(cli.code).toBe(2);
+		expect(cli.d.reason).toContain("spawn.resume_commands refused a session resume");
+	} finally {
+		unpin();
+	}
 });

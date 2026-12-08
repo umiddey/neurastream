@@ -8,8 +8,10 @@ import { nowSec } from "../clock.ts";
 import type { Config } from "../config.ts";
 import { removalFlags, stagedDiff, type RemovalFlag } from "../diff-check.ts";
 import { notifyProtectedPaths, notifySecretReadHit } from "../notify.ts";
+import { providerOfModel } from "../provider-state.ts";
 import * as q from "../queue/lib.ts";
 import type { Plan } from "../queue/lib.ts";
+import { readSweepPanes, recordSweepPane } from "../spawn-panes.ts";
 import { plannerSpawnPlan } from "./planner.ts";
 import { matchReviewSpawn, readReviewSpawns, reviewLockProblem } from "./review.ts";
 import { bypassLaunch, taskLaunch } from "./spawn.ts";
@@ -417,7 +419,109 @@ function mainTool(e: ToolEvent, input: Record<string, unknown>, cfg: Config, run
 		const why = bypassLaunch(command, cfg, "main", runs);
 		if (why) return deny(`main-guard: ${why}`, "main.bypass-launch");
 	}
+	const stale = freshResumeRefusal(e, input, cfg, runs);
+	if (stale) {
+		log(cfg.paths.guard_log, `BLOCK stale-resume tool=${e.tool} rule=tool.stale-resume`);
+		return deny(stale, "tool.stale-resume");
+	}
 	return editWindow(e, input, cfg);
+}
+
+// --- stale-helper resume refusal (plan 20261208_1550, I-20261208-7): after spawn.cache_window_min
+// of helper idle, every Main resume path — an agent://<id> write, a pane send, a session-resume
+// launch — is refused once with the fresh-spawn path: a resumed helper's prompt cache is cold and
+// a resume re-bills its whole context as a cold prefill. Fresh spawns, Main's own pane and any
+// target with no measurable anchor (no sub run, no recorded pane entry) stay allowed — fail-open,
+// never guess. Only Main is gated: a subagent's own shell keeps today's behaviour, and the owner
+// resumes helpers in a terminal whenever he wants.
+
+const AGENT_PATH_RE = /^agent:\/\//;
+
+const FRESH_TAIL =
+	"Spawn a fresh helper: `neurastream spawn --agent <profile> --brief-file <handoff.md>` with a short handoff (done / found / next).";
+
+/** The words after the first `resume_commands`/`pane_send_commands` entry matched in a command segment, or null. Entry words must sit contiguously after the runsSpawner launcher walk, so a quoted entry line under `bash -c` is seen and a fresh-spawn launch is not. bypassRegExp cannot stand in: its `\btail\b` never matches a tail that starts with a flag, and the shipped resume defaults all end in one ("-r"). */
+function commandHit(text: string, entries: string[]): { rest: string[] } | null {
+	for (const seg of text.split(/&&|\|\||;|\||\n|\$\(|`/)) {
+		const raw = seg
+			.trim()
+			.split(/\s+/)
+			.filter(Boolean)
+			.map(w => w.replace(/^["'(]+|["')]+$/g, ""));
+		let i = 0;
+		while (i < raw.length && (LAUNCHERS[raw[i] ?? ""] === true || /^\w+=/.test(raw[i] ?? "") || /(^|\/)main\.ts$/.test(raw[i] ?? ""))) {
+			if (bin(raw[i]) === "neurastream") break;
+			i++;
+		}
+		const words = raw.slice(i);
+		for (const entry of entries) {
+			const entryWords = entry.trim().split(/\s+/).filter(Boolean);
+			for (let at = 0; at + entryWords.length <= words.length; at++) {
+				if (!entryWords.every((w, k) => words[at + k] === w)) continue;
+				return { rest: words.slice(at + entryWords.length) };
+			}
+		}
+	}
+	return null;
+}
+
+/** The cache window for a run's provider: the per-provider override when its model pin names one, else spawn.cache_window_min. */
+function cacheWindow(cfg: Config, model: string): number {
+	return cfg.spawn.cache_window_by_provider[providerOfModel(model) ?? ""] ?? cfg.spawn.cache_window_min;
+}
+
+function idleRefusal(target: string, idleMin: number, window: number): string {
+	return `main-guard: ${target} has been idle ${idleMin} min (> spawn.cache_window_min ${window}): its prompt cache is cold and a resume re-bills the whole context. ${FRESH_TAIL}`;
+}
+
+/** The verdict for one named target: the sub run whose id is the spawn name anchors on its session mtime, else the recorded pane entry on its record time; no anchor stays allowed. A fresh entry-anchored send re-stamps that entry (recordSweepPane's ts=now upsert also drops a stale `ended`), so chained contacts stay allowed — the bump is this conditional call, no second writer. */
+function targetVerdict(target: string, cfg: Config, runs: RunSource | undefined, now: number, bump: boolean): string | null {
+	const run = runs?.listRuns(0).find(r => r.id === target && r.kind === "sub");
+	if (run) {
+		const window = cacheWindow(cfg, run.model);
+		const idleSec = now - run.lastWriteAt;
+		return idleSec > window * 60 ? idleRefusal(target, Math.floor(idleSec / 60), window) : null;
+	}
+	const panes = readSweepPanes(cfg);
+	const paneId = Object.keys(panes).find(id => id === target) ?? Object.keys(panes).find(id => panes[id]?.name === target);
+	if (paneId === undefined) return null;
+	const entry = panes[paneId]!;
+	const idleSec = now - entry.ts / 1000;
+	if (idleSec > cfg.spawn.cache_window_min * 60) return idleRefusal(target, Math.floor(idleSec / 60), cfg.spawn.cache_window_min);
+	if (bump) recordSweepPane(cfg, paneId, entry.name, now * 1000, entry.run, entry.keep);
+	return null;
+}
+
+/**
+ * Main's stale-resume refusal, or null. A shell tool is judged on its command text: a
+ * `resume_commands` hit refuses outright (a resumed session's cache state is unknowable), a
+ * `pane_send_commands` hit resolves the send target — the first word after the entry that is not
+ * a flag — and judges its idle. A write to `agent://<id>` judges the id's run: writeTargets drops
+ * every `://` path, so no other rule ever saw this write. `now` is unix seconds (NEURASTREAM_NOW
+ * pins it in tests); run anchors use Run.lastWriteAt seconds, pane anchors the entry's ms `ts`.
+ */
+export function freshResumeRefusal(e: ToolEvent, input: Record<string, unknown>, cfg: Config, runs?: RunSource, now: number = nowSec()): string | null {
+	if (e.tool === "write") {
+		const p = typeof input.path === "string" ? input.path : "";
+		if (!AGENT_PATH_RE.test(p)) return null;
+		const id = p.slice("agent://".length);
+		if (id === "" || id === "all" || id === "peers") return null;
+		const run = runs?.listRuns(0).find(r => r.id === id && r.kind === "sub");
+		if (!run) return null;
+		const window = cacheWindow(cfg, run.model);
+		const idleSec = now - run.lastWriteAt;
+		return idleSec > window * 60 ? idleRefusal(id, Math.floor(idleSec / 60), window) : null;
+	}
+	if (!cfg.guards.shell_tools.includes(e.tool)) return null;
+	const text = shellText(input);
+	if (text === "") return null;
+	const resume = commandHit(text, cfg.spawn.resume_commands);
+	if (resume) return `main-guard: spawn.resume_commands refused a session resume: the cache is cold either way. ${FRESH_TAIL}`;
+	const send = commandHit(text, cfg.spawn.pane_send_commands);
+	if (!send) return null;
+	const target = send.rest.find(w => !w.startsWith("-")) ?? "";
+	if (target === "") return null;
+	return targetVerdict(target, cfg, runs, now, true);
 }
 
 // Main's per-turn call cap (plan 20261028_1545 P2): the sub call-cap shape — warn at
