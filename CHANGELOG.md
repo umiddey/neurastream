@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.42
+
+### Fixed
+
+- A paused helper whose last activity is older than `spawn.cache_window_min` (default 5, per-provider overrides in `spawn.cache_window_by_provider`) is no longer resumable at a cold prompt cache: Main's `agent://<id>` writes, shell sends into the helper's recorded pane (`spawn.pane_send_commands`), and session-resume launches (`spawn.resume_commands`, refused at any idle) are each refused with the fresh-spawn path (`neurastream spawn --agent <profile> --brief-file <handoff.md>`, I-20261208-7). The `agent://` write was invisible to every rule before (write targets drop `://` paths). Fresh spawns, Main's own pane, and targets with no measurable anchor stay allowed; a fresh pane send re-stamps the recorded pane, so chained contacts stay allowed.
+
 ## 0.3.41
 
 ### Fixed

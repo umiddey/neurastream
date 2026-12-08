@@ -9,12 +9,13 @@ import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { existsSync, utimesSync } from "node:fs";
 import { helpText } from "../src/cli/dispatch.ts";
 import type { Run, RunSource, ToolEvent } from "../src/core/adapter.ts";
 import { CANCEL_TODO, MAIN_PLAN_FILE, checkTool, planGate, reviewHash } from "../src/core/guards.ts";
 import { autoClose } from "../src/adapters/omp/index.ts";
 import { ompRunSource, SPAWN_NAME_ENTRY } from "../src/adapters/omp/sessions.ts";
-import { readSweepPanes, recordSweepPane } from "../src/core/spawn-panes.ts";
+import { readSweepPanes, recordSweepPane, sweepPanesFile } from "../src/core/spawn-panes.ts";
 import { lastCloseResult, protectedHit, touchedPaths } from "../src/core/queue/lib.ts";
 import { loadConfig } from "../src/core/config.ts";
 import { recordPagePlan } from "../src/core/plan-approval.ts";
@@ -965,6 +966,64 @@ test("a fresh pane send re-stamps the recorded pane (ts moves to now, run and ke
 		recordSweepPane(cfg, "w1:p1", "fiximpl", (NOW - 60) * 1000, 42, true);
 		expect(checkTool(toolEvent("bash", { command: "herdr agent prompt fiximpl 'status?'" }, "main"), cfg).allow).toBe(true);
 		expect(readSweepPanes(cfg)).toEqual({ "w1:p1": { name: "fiximpl", ts: NOW * 1000, run: 42, keep: true } });
+	} finally {
+		unpin();
+	}
+});
+
+test("fresh paths are never blocked: task spawn, fresh-spawn launch, Main's own pane, sub's own shell", () => {
+	fresh();
+	const unpin = pinNow();
+	try {
+		const cfg = loadConfig({ home: HOME, env: {} });
+		const runs = runsOf(stubRun("fiximpl", "zai/glm", NOW - 11 * 60));
+		const task = checkTool(toolEvent("task", { tasks: [{ name: "w1", agent: "toy-worker", task: `Work ${PLAN} on P1`, context: "" }] }, "main"), cfg, runs);
+		expect(task.allow).toBe(true);
+		const launch = checkTool(toolEvent("bash", { command: `neurastream spawn --agent fiximpl --brief-file ${join(HOME, "handoff.md")}` }, "main"), cfg, runs);
+		expect(launch.allow).toBe(true);
+		// Main's own pane: no recorded entry, no run — fail-open, and nothing is written.
+		const own = checkTool(toolEvent("bash", { command: "herdr agent prompt main-pane-1 wrap up" }, "main"), cfg, runs);
+		expect(own.allow).toBe(true);
+		expect(existsSync(sweepPanesFile(cfg))).toBe(false);
+		const subShell = checkTool({ ...toolEvent("bash", { command: "omp -r" }, "main"), agent: "sub", agentId: "w1" }, cfg, runs);
+		expect(subShell.allow).toBe(true);
+	} finally {
+		unpin();
+	}
+});
+
+test("a within-window agent:// write passes and moves nothing", () => {
+	fresh();
+	const unpin = pinNow();
+	try {
+		const cfg = loadConfig({ home: HOME, env: {} });
+		const runs = runsOf(stubRun("fiximpl", "zai/glm", NOW - 60));
+		expect(checkTool(toolEvent("write", { path: "agent://fiximpl", content: "status?" }, "main"), cfg, runs).allow).toBe(true);
+		expect(existsSync(sweepPanesFile(cfg))).toBe(false);
+	} finally {
+		unpin();
+	}
+});
+
+test("stale helper end to end: a real session file's mtime anchors the agent:// refusal", () => {
+	fresh();
+	const unpin = pinNow();
+	try {
+		const cfg = loadConfig({ home: HOME, env: {} });
+		const sessions = join(AGENT, "sessions", "2026-12-08");
+		mkdirSync(sessions, { recursive: true });
+		const file = join(sessions, "2026-12-08T12-00-00-000z_abcdef.jsonl");
+		writeFileSync(file, `${JSON.stringify({ type: "custom", customType: SPAWN_NAME_ENTRY, data: { id: "fiximpl" } })}\n`);
+		const old = new Date((NOW - 11 * 60) * 1000);
+		utimesSync(file, old, old);
+		const src = ompRunSource(join(HOME, ".omp/agent/sessions"), cfg);
+		const d = checkTool(toolEvent("write", { path: "agent://fiximpl", content: "status?" }, "main"), cfg, src);
+		expect(d.allow).toBe(false);
+		expect(d.reason).toContain("fiximpl has been idle 11 min");
+		// The hook bridge (guard pre-tool) carries no runs: the same call fails open there.
+		const cli = guardCli("pre-tool", toolEvent("bash", { command: "omp --continue" }, "main"));
+		expect(cli.code).toBe(2);
+		expect(cli.d.reason).toContain("spawn.resume_commands refused a session resume");
 	} finally {
 		unpin();
 	}
