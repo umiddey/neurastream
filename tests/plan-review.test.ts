@@ -340,6 +340,16 @@ test("a PLAN REVIEW line outside the exact form is restored with a reason", () =
 	});
 });
 
+test("a review line with a date but no time is restored, not silently ignored", () => {
+	rmSync(REVIEWS, { force: true });
+	const before = readFileSync(LOCKED, "utf8");
+	expect(checkPlanEdit({ path: LOCKED, before, after: before + DATED_PASS.replace("09:55 RevX", "RevX"), agent: "sub" }, gcfg)).toMatchObject({
+		allow: false,
+		reason: expect.stringMatching(/does not match/),
+		restore: { path: LOCKED, text: before },
+	});
+});
+
 // --- P4h: the queue summary counts done phases; ticking a phase box does not expire a PASS ---
 
 const THREE_PHASES = fixturePlan().replace(
