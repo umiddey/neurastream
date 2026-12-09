@@ -488,7 +488,7 @@ function targetVerdict(target: string, cfg: Config, runs: RunSource | undefined,
 	const entry = panes[paneId]!;
 	const idleSec = now - entry.ts / 1000;
 	if (idleSec > cfg.spawn.cache_window_min * 60) return idleRefusal(target, Math.floor(idleSec / 60), cfg.spawn.cache_window_min);
-	if (bump) recordSweepPane(cfg, paneId, entry.name, now * 1000, entry.run, entry.keep);
+	if (bump) recordSweepPane(cfg, paneId, entry.name, now * 1000, entry.run);
 	return null;
 }
 

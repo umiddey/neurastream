@@ -958,14 +958,14 @@ test("stale helper: a pane send past the window is refused; a resume launch is r
 	}
 });
 
-test("a fresh pane send re-stamps the recorded pane (ts moves to now, run and keep survive)", () => {
+test("a fresh pane send re-stamps the recorded pane (ts moves to now, run survives)", () => {
 	fresh();
 	const unpin = pinNow();
 	try {
 		const cfg = loadConfig({ home: HOME, env: {} });
-		recordSweepPane(cfg, "w1:p1", "fiximpl", (NOW - 60) * 1000, 42, true);
+		recordSweepPane(cfg, "w1:p1", "fiximpl", (NOW - 60) * 1000, 42);
 		expect(checkTool(toolEvent("bash", { command: "herdr agent prompt fiximpl 'status?'" }, "main"), cfg).allow).toBe(true);
-		expect(readSweepPanes(cfg)).toEqual({ "w1:p1": { name: "fiximpl", ts: NOW * 1000, run: 42, keep: true } });
+		expect(readSweepPanes(cfg)).toEqual({ "w1:p1": { name: "fiximpl", ts: NOW * 1000, run: 42 } });
 	} finally {
 		unpin();
 	}

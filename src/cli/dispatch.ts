@@ -116,7 +116,7 @@ export function helpText(): string {
 		`                                (${GUARD_USAGE.slice(GUARD_USAGE.indexOf("(") + 1, -1)})`,
 		"  neurastream main [--harness <omp|agy|claude|codex>] [args]",
 		"                                run Main under the chosen or configured harness (omp includes automatic session rollover)",
-		"  neurastream spawn --agent <profile> [--plan <path>] [--cwd <dir>] (--brief <text> | --brief-file <path>) [--no-wait] [--keep-pane] [--json]",
+		"  neurastream spawn --agent <profile> [--plan <path>] [--cwd <dir>] (--brief <text> | --brief-file <path>) [--no-wait] [--json]",
 		"                                spawn a guarded subagent in a managed runner pane",
 		"  neurastream spawn list | read <target> | stop <pane_id>",
 		"                                inspect or stop runner-managed helper panes",
