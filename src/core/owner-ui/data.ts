@@ -100,6 +100,8 @@ export interface ScoresData {
 	header: string[];
 	rows: string[][];
 	text: string[];
+	/** The `## Planners` section's own table; present only when the board ranks planners. */
+	planners?: { header: string[]; rows: string[][] };
 }
 
 export interface MachineRow {
@@ -272,14 +274,21 @@ export function incidentRows(cfg: Config): IncidentRow[] {
 
 export function scoresData(cfg: Config): ScoresData {
 	const out: ScoresData = { header: [], rows: [], text: [] };
+	let planners: ScoresData["planners"] | undefined;
 	for (const raw of readFileSync(cfg.paths.ranking_board, "utf8").split("\n")) {
 		const line = raw.trim();
+		if (line === "## Planners") {
+			planners = { header: [], rows: [] };
+			out.planners = planners;
+			continue;
+		}
 		if (line.startsWith("|") && line.endsWith("|")) {
 			const cells = line.slice(1, -1).split("|").map(c => c.trim());
 			if (cells.every(c => /^:?-{2,}:?$/.test(c))) continue;
-			if (!out.header.length) out.header = cells;
-			else out.rows.push(cells);
-		} else if (line) {
+			const target = planners ?? out;
+			if (!target.header.length) target.header = cells;
+			else target.rows.push(cells);
+		} else if (line && !planners) {
 			out.text.push(line);
 		}
 	}

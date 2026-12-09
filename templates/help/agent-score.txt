@@ -14,5 +14,7 @@ Cost = the worker's own list cost + Main's steering cost (Main tokens spent on t
   agent-score check [--repo R] [--branch B]                 exit 1 = commits on the branch since the base with no accept/exempt record
   agent-score base <sha> [--repo R] [--branch B]            set where `check` starts (one-time per branch)
   agent-score board [--days 7]                              print the ranking and write ~/.omp/agent/notes/subagent-ranking.md
+  agent-score backfill-planners [--dry-run] [--since <YYYY-MM-DD|Nd>]
+        score every archived closed plan that names a Planner with the same record a close writes; --dry-run prints the counts first, --since cuts by close date
   agent-score gate <Agent-or-model>                         before a spawn: WARN when the chosen worker ranks below another worker (never blocks)
   oc-run <Agent> -- <PLAN=... opencode run ...>             (separate wrapper) logs OpenCode runs, which agent-ledger cannot see

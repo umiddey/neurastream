@@ -344,7 +344,8 @@ test("agent-score matches the original", () => {
 	// compares exactly.
 	const toOracle = (s: string): string =>
 		s.split("\n")
-			.filter(l => !l.startsWith("  agent-score validate") && !l.startsWith("        validation phase with proof"))
+			.filter(l => !l.startsWith("  agent-score validate") && !l.startsWith("        validation phase with proof")
+				&& !l.startsWith("  agent-score backfill-planners") && !l.startsWith("        score every archived closed plan"))
 			.join("\n")
 			.replaceAll("Accepted (diag/val)", "Accepted (diag)")
 			.replace(/\((\d+)\/(\d+)\)/g, "($1)")

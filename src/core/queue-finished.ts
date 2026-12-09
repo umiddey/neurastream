@@ -3,6 +3,7 @@
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Config } from "./config.ts";
+import { gitOut } from "./labels.ts";
 import { finishedEntry, finishedKey, finishedPath, parsePlan, planRepo, prependFinished, repoRoot } from "./queue/lib.ts";
 
 const USAGE = "usage: queue-finished --backfill | --dedupe | queue-finished <word>";
@@ -61,13 +62,20 @@ function stampDate(file: string): string {
 	}
 }
 
-function archivedPlans(roots: string[]): string[] {
+/** Every archived plan under the work roots' docs/plans/archive dirs. Main checkouts sort first;
+ *  a linked worktree adds only plan file names the main checkout lacks (same repo + basename =
+ *  the same plan); separate clones of one remote hold the same archive, so only the first is
+ *  scanned. Shared with src/core/agent-score.ts (backfill-planners). */
+export function archivedPlans(roots: string[]): string[] {
 	const files: string[] = [];
 	const seen = new Set<string>();
-	// Main checkouts sort first; a linked worktree adds only plan file names the main checkout lacks.
+	const seenOrigins = new Set<string>();
 	const dirs = repoRoots(roots).map(dir => ({ dir, repo: repoRoot(dir) ?? dir }));
 	dirs.sort((a, b) => Number(b.repo === b.dir) - Number(a.repo === a.dir));
 	for (const { dir, repo } of dirs) {
+		const origin = gitOut(repo, ["config", "--get", "remote.origin.url"])?.trim();
+		if (origin && seenOrigins.has(origin)) continue;
+		if (origin) seenOrigins.add(origin);
 		const found: string[] = [];
 		walkMd(path.join(dir, "docs/plans/archive"), found);
 		for (const file of found) {

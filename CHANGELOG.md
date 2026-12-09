@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.45
+
+### Added
+
+- Planners are now scored. When `queue-close` closes a plan, each planner it names gets one score record, worked out from what is already recorded: the phases' difficulty, cut for reworked phases and for plan-blamed flips, times a review factor (1.0 when the first plan review passed, lower after each FAIL). Example: a 3-phase plan (difficulty 2+3+2) that passed review first time scores 7; after 2 FAILs it scores 4.2.
+- `agent-score board` shows planners in their own `## Planners` table; the Workers table no longer counts planner runs. `agent-score gate` handles planners too.
+- `agent-score backfill-planners [--dry-run] [--since <YYYY-MM-DD|Nd>]` scores older archived plans the same way; running it twice adds nothing the second time.
+
 ## 0.3.44
 
 ### Changed

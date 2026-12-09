@@ -154,7 +154,10 @@ function scoresHtml(d: ScoresData): string {
 	const body = d.rows.length ? `<tbody>${d.rows.map(r => `<tr>${r.map(c => `<td>${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody>` : "";
 	const table = head ? `<table>${head}${body}</table>` : "";
 	const text = d.text.map(t => `<p>${esc(t)}</p>`).join("");
-	return table + text;
+	const planners = d.planners && d.planners.header.length
+		? `<h3>Planners</h3><table><thead><tr>${d.planners.header.map(c => `<th>${esc(c)}</th>`).join("")}</tr></thead><tbody>${d.planners.rows.map(r => `<tr>${r.map(c => `<td>${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`
+		: "";
+	return table + text + planners;
 }
 
 function machineHtml(_cfg: Config, m: MachineRow): string {
