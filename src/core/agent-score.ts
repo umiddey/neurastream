@@ -1,5 +1,5 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { Config } from "./config.ts";
 import type { Run, RunSource, TraceSource } from "./adapter.ts";
 import { nowSec, strftime } from "./clock.ts";
@@ -8,6 +8,9 @@ import { formatG, pyFixed, pyPercent0 } from "./pyfmt.ts";
 import { PyFloat, pyDumps } from "./pyjson.ts";
 import { gitRaw } from "./proc.ts";
 import { flippedEpisodes } from "./labels.ts";
+import { planRepo } from "./queue/lib.ts";
+import { plannerRolePlan, readPlannerSpawns } from "./guards/planner.ts";
+import { REVIEW_LINE } from "./guards/review.ts";
 import { efficiencyRules, runEfficiency } from "./trace-efficiency.ts";
 
 function opt(args: string[], name: string): string | undefined {
@@ -26,7 +29,7 @@ function needOpt(args: string[], name: string): string {
 	return args[i + 1]!;
 }
 
-import { outUntil, pinModel, providerOfModel } from "./provider-state.ts";
+import { agentRole, outUntil, pinModel, providerOfModel } from "./provider-state.ts";
 
 function eventsPath(cfg: Config): string {
 	return join(cfg.paths.score_state, "events.jsonl");
@@ -227,10 +230,171 @@ function ocRuns(cfg: Config, cut: number): { agent: string; model: string; cost:
 /** scoreModel of the named sub-run in the score window, else the external-run log's model, else null. */
 function namedRunModel(cfg: Config, source: RunSource, agent: string): string | null {
 	const cut = nowSec() - cfg.score.board_days * 86400;
-	const sub = source.listRuns(cut).find(r => r.kind === "sub" && r.id === agent);
+	const sub = source.listRuns(cut, { subOnly: true }).find(r => r.kind === "sub" && r.id === agent);
 	if (sub) return sub.scoreModel;
 	const oc = ocRuns(cfg, cut).findLast(r => r.agent === agent);
 	return oc ? oc.model : null;
+}
+
+// --- planner scoring (plan 20261209_1521): a closed plan earns each named planner one
+// `type: "plan"` record in the same events.jsonl, computed only from facts already recorded. ---
+
+function round1(x: number): number {
+	return Math.round(x * 10) / 10;
+}
+
+/** A plan's identity across its close: `<repo basename>/<file basename>` — identical before and after docs/plans/archive/<YYYYMM>/. */
+export function planKeyOf(file: string): string {
+	return `${basename(planRepo(file))}/${basename(file)}`;
+}
+
+/** The plan's trimmed-out Progress (archive/<stem>-progress.md) when trimPlanProgress moved it there, else "". */
+function siblingProgress(file: string): string {
+	const p = join(dirname(file), "archive", `${basename(file, ".md")}-progress.md`);
+	if (!existsSync(p)) return "";
+	try {
+		return readFileSync(p, "utf8");
+	} catch {
+		return "";
+	}
+}
+
+/** Every planner a closed plan names: `Planner:` headers above the first `##`, backticked/quoted
+ *  `Planner: <name>` renames in ## Progress (+ its trimmed sibling, never prose like `VerbPlanner: plan`),
+ *  and planner-spawns.json keys bound to this plan's basename. Headerless plans are Main's: []. */
+export function extractPlanPlanners(file: string, text: string, plannerSpawns: Record<string, string>): string[] {
+	const out: string[] = [];
+	const push = (name: string | undefined): void => {
+		if (name && !out.includes(name)) out.push(name);
+	};
+	for (const line of text.split("\n")) {
+		if (line.startsWith("## ")) break;
+		push(/^Planner:\s*`?([A-Za-z0-9_-]+)`?\s*$/.exec(line)?.[1]);
+	}
+	for (const body of [sectionBody(text, "## Progress") ?? "", siblingProgress(file)]) {
+		for (const m of body.matchAll(/`Planner:\s*([A-Za-z0-9_-]+)`/g)) push(m[1]);
+		for (const m of body.matchAll(/"Planner:\s*([A-Za-z0-9_-]+)"/g)) push(m[1]);
+	}
+	for (const [name, plan] of Object.entries(plannerSpawns)) {
+		if (basename(plan) === basename(file)) push(name);
+	}
+	return out;
+}
+
+/** Deterministic plan score from recorded facts only: the `## Phases` difficulty sum (a reworked
+ *  phase takes 0.5x, a plan/both flip loses flip_weight x d, floor 0), times the PLAN REVIEW
+ *  multiplier (1 first-pass, max(0.4, 1 - 0.2 x fails) after FAILs, 0.8 unreviewed, 0.4 FAIL-only). */
+export function computePlanScore(
+	file: string,
+	text: string,
+	status: "complete" | "cancelled",
+	events: Record<string, unknown>[],
+	flips: Map<string, string>,
+	flipWeight: number,
+): { phasePts: number; reviewMult: number; planPts: number; passes: number; fails: number; reworkPhases: string[]; firstPass: boolean } {
+	const plan = basename(file);
+	const phaseLines: { id: string; d: number }[] = [];
+	for (const line of (sectionBody(text, "## Phases") ?? "").split("\n")) {
+		const m = /^- \[[ xX]\] (\S+)/.exec(line);
+		if (!m) continue;
+		phaseLines.push({ id: m[1]!, d: Number(/difficulty:\s*(\d+)/.exec(line)?.[1] ?? 1) });
+	}
+	let passes = 0;
+	let fails = 0;
+	for (const line of [sectionBody(text, "## Progress") ?? "", siblingProgress(file)].join("\n").split("\n")) {
+		const review = REVIEW_LINE.exec(line);
+		const legacy = review ? null : /^- \d{4}-\d{2}-\d{2}.*\bPLAN REVIEW: (PASS|FAIL)\b/.exec(line);
+		const verdict = review ? (review[1] === "PLAN" ? review[2] : null) : legacy?.[1];
+		if (verdict === "PASS") passes++;
+		if (verdict === "FAIL") fails++;
+	}
+	let phasePts = 0;
+	const reworkPhases: string[] = [];
+	if (status === "complete") {
+		for (const { id, d } of phaseLines) {
+			const matched = events.filter(e => (e.type === "accept" || e.type === "validate") && basename(String(e.plan ?? "")) === plan && e.phase === id);
+			const rework = matched.some(e => e.rework === true);
+			let credit = rework ? 0.5 * d : d;
+			for (const [episode, party] of flips) {
+				if (party !== "plan" && party !== "both") continue;
+				const parts = episode.split(":");
+				const flipPlan = parts[parts.length - 2]!;
+				if (parts.length >= 3 && parts[parts.length - 1] === id && (flipPlan === plan || flipPlan === file)) {
+					credit -= flipWeight * d;
+					break;
+				}
+			}
+			phasePts += Math.max(0, credit);
+			if (rework) reworkPhases.push(id);
+		}
+	}
+	const firstPass = passes >= 1 && fails === 0;
+	const reviewMult = firstPass ? 1 : passes >= 1 ? Math.max(0.4, 1 - 0.2 * fails) : fails === 0 ? 0.8 : 0.4;
+	return { phasePts, reviewMult, planPts: round1(phasePts * reviewMult), passes, fails, reworkPhases, firstPass };
+}
+
+/** agent → scoreModel over sub runs in the window (Main transcripts skipped via subOnly); unknown models never enter. */
+function runModelMap(source: RunSource, since: number): Map<string, string> {
+	const out = new Map<string, string>();
+	for (const r of source.listRuns(since, { subOnly: true })) {
+		if (r.scoreModel && r.scoreModel !== "unknown" && r.scoreModel !== "?" && !out.has(r.id)) out.set(r.id, r.scoreModel);
+	}
+	return out;
+}
+
+/** agent → model over all oc-runs.jsonl rows; an agent's last row wins. */
+function ocModelMap(cfg: Config): Map<string, string> {
+	const out = new Map<string, string>();
+	for (const r of ocRuns(cfg, 0)) out.set(r.agent, r.model);
+	return out;
+}
+
+/** Planner name → model with zero guesses: sub runs, oc runs, spawn profile, pin (exact then -<digits>-stripped), else unknown. */
+export function resolvePlannerModel(agent: string, cfg: Config, runById: Map<string, string>, ocById: Map<string, string>): string {
+	const profile = cfg.spawn.profiles[agent]?.model;
+	return runById.get(agent) || ocById.get(agent) || (profile || undefined) || pinModel(cfg, agent) || pinModel(cfg, agent.replace(/-\d+$/, "")) || "unknown";
+}
+
+const NO_RUN_SOURCE: RunSource = { listRuns: () => [], mainSession: () => null };
+
+/** Score one closed plan's planners and append their `type: "plan"` records. One record per new
+ *  (agent, plan_key) — the idempotency key joins them with a NUL; already-scored planners are
+ *  skipped; dryRun computes and writes nothing. */
+export function scorePlanOnClose(
+	file: string,
+	text: string,
+	status: "complete" | "cancelled",
+	cfg: Config,
+	opts: { source?: RunSource; ts?: number; dryRun?: boolean; runById?: Map<string, string>; ocById?: Map<string, string>; existing?: Set<string>; events?: Record<string, unknown>[]; flips?: Map<string, string>; plannerSpawns?: Record<string, string> } = {},
+): { planners: string[]; added: number; alreadyScored: boolean; unresolved: string[]; records: Record<string, unknown>[] } {
+	const planners = extractPlanPlanners(file, text, opts.plannerSpawns ?? readPlannerSpawns(cfg.paths));
+	if (planners.length === 0) return { planners, added: 0, alreadyScored: false, unresolved: [], records: [] };
+	const events = opts.events ?? readEvents(cfg);
+	const flips = opts.flips ?? new Map(flippedEpisodes(cfg.paths.score_state).map(f => [f.episode, f.party]));
+	const planKey = planKeyOf(file);
+	const existing = opts.existing
+		?? new Set(events.filter(e => e.type === "plan").map(e => `${String(e.agent)}\0${String(e.plan_key ?? planKeyOf(String(e.plan ?? "")))}`));
+	const runById = opts.runById ?? runModelMap(opts.source ?? NO_RUN_SOURCE, nowSec() - cfg.score.board_days * 86400);
+	const ocById = opts.ocById ?? ocModelMap(cfg);
+	const { phasePts, reviewMult, planPts, passes, fails, reworkPhases, firstPass } = computePlanScore(file, text, status, events, flips, cfg.labels.flip_weight);
+	const weight = round1(planPts / planners.length);
+	const records: Record<string, unknown>[] = [];
+	const unresolved: string[] = [];
+	for (const p of planners) {
+		if (existing.has(`${p}\0${planKey}`)) continue;
+		const model = resolvePlannerModel(p, cfg, runById, ocById);
+		if (model === "unknown") unresolved.push(p);
+		records.push({
+			type: "plan", agent: p, plan: file, plan_key: planKey, weight, phase_pts: phasePts, review_mult: reviewMult,
+			passes, fails, rework_phases: reworkPhases, planners, status, first_pass: firstPass, model,
+		});
+	}
+	if (!opts.dryRun && records.length > 0) {
+		mkdirSync(dirname(eventsPath(cfg)), { recursive: true });
+		const ts = new PyFloat(opts.ts ?? nowSec());
+		for (const r of records) appendFileSync(eventsPath(cfg), `${pyDumps({ ...r, ts })}\n`);
+	}
+	return { planners, added: records.length, alreadyScored: records.length === 0, unresolved, records };
 }
 
 function unnamedRefusal(agent: string): number {
@@ -255,7 +419,12 @@ function steering(runs: Run[], names: string[]): Record<string, number> {
 	return out;
 }
 
-function table(days: number, cfg: Config, source: RunSource): { rows: Row[]; byAgent: Map<string, { model: string }> } {
+function table(days: number, cfg: Config, source: RunSource): {
+	rows: Row[];
+	plannerRows: Row[];
+	byAgent: Map<string, { model: string }>;
+	plannerAgents: Set<string>;
+} {
 	const cut = nowSec() - days * 86400;
 	const listed = source.listRuns(cut);
 	const subs = listed.filter(r => r.kind === "sub");
@@ -273,29 +442,48 @@ function table(days: number, cfg: Config, source: RunSource): { rows: Row[]; byA
 		if (byAgent.has(r.agent)) continue; // a named sub run (with cost) wins over the agent's cost-0 oc row
 		byAgent.set(r.agent, { model: r.model, cost: 0, hours: r.hours, survived: r.survived, running: r.running });
 	}
-	const steer = steering(listed, [...byAgent.keys()]);
 	const evs = readEvents(cfg).filter(e => Number(e.ts) >= cut);
+	// Planner runs and planner points never mix into the Workers table; the signals are per-run,
+	// never per-model (one model may hold both roles): a scored plan, a bound planner spawn, the
+	// profile's role, or the run's own "Planner role for <plan>" brief.
+	const planEventAgents = new Set<string>();
+	for (const e of evs) if (e.type === "plan") planEventAgents.add(String(e.agent));
+	const plannerSpawns = readPlannerSpawns(cfg.paths);
+	const runById = new Map(subs.map(r => [r.id, r]));
+	const isPlanner = (name: string): boolean =>
+		planEventAgents.has(name)
+		|| Object.hasOwn(plannerSpawns, name)
+		|| Object.hasOwn(plannerSpawns, name.replace(/-\d+$/, ""))
+		|| cfg.spawn.profiles[name]?.role === "planner"
+		|| plannerRolePlan(runById.get(name)?.messages[0]?.text ?? "") !== null;
+	const steer = steering(listed, [...byAgent.keys()]);
 	const agentModel = new Map<string, string>();
 	for (const [n, r] of byAgent) agentModel.set(n, r.model);
 	const rows = new Map<string, Row>();
-	for (const r of byAgent.values()) {
-		const m = rows.get(r.model) ?? blankRow(r.model);
+	const plannerRows = new Map<string, Row>();
+	const tableFor = (name: string): Map<string, Row> => (isPlanner(name) ? plannerRows : rows);
+	for (const [n, r] of byAgent) {
+		const target = tableFor(n);
+		const m = target.get(r.model) ?? blankRow(r.model);
 		m.runs += 1;
 		m.running += r.running ? 1 : 0;
 		m.done += r.survived ? 1 : 0;
 		m.cost += r.cost;
 		m.hours += Math.max(r.hours, 0);
-		rows.set(r.model, m);
+		target.set(r.model, m);
 	}
 	for (const [n, r] of byAgent) {
-		const m = rows.get(r.model)!;
+		const target = tableFor(n);
+		const m = target.get(r.model)!;
 		m.steer += steer[n] ?? 0;
+		target.set(r.model, m);
 	}
 	const flips = new Map(flippedEpisodes(cfg.paths.score_state).map(f => [f.episode, f.party]));
 	for (const e of evs) {
 		const agent = String(e.agent ?? "");
 		const model = (typeof e.model === "string" && e.model) || agentModel.get(agent) || "?";
-		const m = rows.get(model) ?? blankRow(model);
+		const target = tableFor(agent);
+		const m = target.get(model) ?? blankRow(model);
 		if (e.type === "accept" || e.type === "diagnose" || e.type === "validate") {
 			m.pts += Number(e.weight);
 			if (e.type === "accept") {
@@ -315,31 +503,40 @@ function table(days: number, cfg: Config, source: RunSource): { rows: Row[]; byA
 			m.first += e.rework ? 0 : 1;
 			m.diag += e.type === "diagnose" ? 1 : 0;
 			m.val += e.type === "validate" ? 1 : 0;
+		} else if (e.type === "plan") {
+			m.pts += Number(e.weight);
+			m.acc += 1;
+			m.first += e.first_pass ? 1 : 0;
 		} else if (e.type === "penalty") {
 			m.pen += cfg.score.penalties[String(e.kind)] ?? 0;
 		}
 		if (typeof e.calls === "number") m.calls += e.calls;
 		if (typeof e.wasted === "number") m.wasted += e.wasted;
-		rows.set(model, m);
+		target.set(model, m);
 	}
-	const out: Row[] = [];
-	for (const m of rows.values()) {
-		m.net = m.pts - m.pen;
-		m.total = m.cost + m.steer;
-		const finished = m.runs - m.running;
-		m.surv = finished ? m.done / finished : null;
-		m.ppd = m.total > cfg.score.min_dollars ? m.net / m.total : null;
-		m.pph = m.hours > cfg.score.min_hours ? m.net / m.hours : null;
-		m.fp = m.acc ? m.first / m.acc : null;
-		out.push(m);
-	}
-	out.sort((a, b) => {
-		const ap = rankPpd(a, cfg);
-		const bp = rankPpd(b, cfg);
-		if (bp !== ap) return bp - ap;
-		return (b.pph || 0) - (a.pph || 0);
-	});
-	return { rows: out, byAgent };
+	const plannerAgents = new Set<string>(planEventAgents);
+	for (const n of byAgent.keys()) if (isPlanner(n)) plannerAgents.add(n);
+	const finalize = (src: Map<string, Row>): Row[] => {
+		const out: Row[] = [];
+		for (const m of src.values()) {
+			m.net = m.pts - m.pen;
+			m.total = m.cost + m.steer;
+			const finished = m.runs - m.running;
+			m.surv = finished ? m.done / finished : null;
+			m.ppd = m.total > cfg.score.min_dollars ? m.net / m.total : null;
+			m.pph = m.hours > cfg.score.min_hours ? m.net / m.hours : null;
+			m.fp = m.acc ? m.first / m.acc : null;
+			out.push(m);
+		}
+		out.sort((a, b) => {
+			const ap = rankPpd(a, cfg);
+			const bp = rankPpd(b, cfg);
+			if (bp !== ap) return bp - ap;
+			return (b.pph || 0) - (a.pph || 0);
+		});
+		return out;
+	};
+	return { rows: finalize(rows), plannerRows: finalize(plannerRows), byAgent, plannerAgents };
 }
 
 /**
@@ -359,7 +556,7 @@ function fmt(v: number | null, kind: "pct" | "1f"): string {
 }
 
 function board(days: number, cfg: Config, source: RunSource): void {
-	const { rows } = table(days, cfg, source);
+	const { rows, plannerRows } = table(days, cfg, source);
 	const lines = [
 		`# Subagent ranking board (GENERATED by \`agent-score board --days ${formatG(days)}\`; do not hand-edit)`,
 		`Updated ${strftime(nowSec(), "%Y-%m-%d %H:%M")}. Rank = net points per $ (worker list cost + Main steering cost), then points per run-hour.`,
@@ -375,6 +572,20 @@ function board(days: number, cfg: Config, source: RunSource): void {
 			`| ${i + 1} | ${r.model} | ${r.runs} (${r.running}) | ${fmt(r.surv, "pct")} | ${r.acc} (${r.diag}/${r.val}) | ${fmt(r.fp, "pct")} | ${r.net} | ${pyFixed(r.cost, 2)} | ${pyFixed(r.steer, 2)} | ${fmt(r.ppd, "1f")} | ${fmt(r.pph, "1f")} | ${r.acc > 0 && r.calls > 0 ? pyFixed(r.calls / r.acc, 1) : "-"} | ${r.calls > 0 ? pyPercent0(r.wasted / r.calls) : "-"} |`,
 		);
 	});
+	if (plannerRows.length > 0) {
+		lines.push(
+			"",
+			"## Planners",
+			"",
+			"| # | Planner model | Runs (live) | Survival | Plans | First-pass | Net pts | $ planner | $ steering | pts/$ | pts/h | Calls/plan | Waste |",
+			"|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+		);
+		plannerRows.forEach((r, i) => {
+			lines.push(
+				`| ${i + 1} | ${r.model} | ${r.runs} (${r.running}) | ${fmt(r.surv, "pct")} | ${r.acc} | ${fmt(r.fp, "pct")} | ${r.net} | ${pyFixed(r.cost, 2)} | ${pyFixed(r.steer, 2)} | ${fmt(r.ppd, "1f")} | ${fmt(r.pph, "1f")} | ${r.acc > 0 && r.calls > 0 ? pyFixed(r.calls / r.acc, 1) : "-"} | ${r.calls > 0 ? pyPercent0(r.wasted / r.calls) : "-"} |`,
+			);
+		});
+	}
 	const text = `${lines.join("\n")}\n`;
 	mkdirSync(dirname(cfg.paths.ranking_board), { recursive: true });
 	writeFileSync(cfg.paths.ranking_board, text);
@@ -556,16 +767,37 @@ export function agentScore(args: string[], cfg: Config, source: RunSource, trace
 			return 0;
 		}
 		if (cmd === "gate") {
-			const who = rest[0] ?? "";
-			const { rows, byAgent } = table(cfg.score.gate_days, cfg, source);
-			const target = byAgent.get(who)?.model ?? who;
-			const ranked = rows.filter(r => r.acc).map(r => r.model);
+			const roleIdx = rest.indexOf("--role");
+			const role = roleIdx >= 0 ? rest[roleIdx + 1] : undefined;
+			const pos = roleIdx >= 0 ? [...rest.slice(0, roleIdx), ...rest.slice(roleIdx + 2)] : rest;
+			const who = pos[0] ?? "";
+			const { rows, plannerRows, byAgent, plannerAgents } = table(cfg.score.gate_days, cfg, source);
+			const target = byAgent.get(who)?.model ?? cfg.spawn.profiles[who]?.model ?? pinModel(cfg, who) ?? who;
+			const matches = (m: string): boolean => m.includes(target) || target.includes(m);
+			// Planner mode: --role planner, the profile's role, a scored plan or bound spawn naming
+			// the agent, or a target model only planner rows hold.
+			const plannerMode = role === "planner"
+				|| cfg.spawn.profiles[who]?.role === "planner"
+				|| plannerAgents.has(who)
+				|| (plannerRows.some(r => matches(r.model)) && !rows.some(r => matches(r.model)));
+			const ranked = (plannerMode ? plannerRows : rows).filter(r => r.acc).map(r => r.model);
+			const suffix = plannerMode ? " (planners)" : "";
+			const unrated = plannerMode
+				? `gate: ${target} has no scored plans in ${cfg.score.gate_days} days (unrated)`
+				: `gate: ${target} has no accepted work in ${cfg.score.gate_days} days (unrated)`;
+			const printRanked = (): void => {
+				const mine = ranked.findIndex(m => m.includes(target));
+				if (mine < 0) printText(unrated);
+				else if (mine > 0) printText(`WARN gate: ${ranked[mine]} ranks #${mine + 1}${suffix}; better-ranked: ${ranked.slice(0, mine).join(", ")}. Use one of those if available, or say why not.`);
+				else printText(`gate: ${ranked[mine]} ranks #1${suffix}`);
+			};
 			if (cfg.ledger.prefer.length) {
 				// The owner's pick order outranks the score (plan 20261025_1700 P3, owner 2026-10-27:
 				// paid haiku spawned over free glm five times). A higher prefer agent with a free
 				// provider — known from its pin, accepted work or not — is named instead of the
 				// target; a later paid agent is never recommended while an earlier one is free.
-				const prefer = cfg.ledger.prefer;
+				// In planner mode only planner-role prefer entries compete.
+				const prefer = plannerMode ? cfg.ledger.prefer.filter(name => agentRole(cfg, name) === "planner") : cfg.ledger.prefer;
 				const rankOf = (model: string): number => prefer.findIndex(p => model.toLowerCase().includes(p.toLowerCase()));
 				const targetRank = rankOf(target);
 				let blocked: string | null = null;
@@ -587,17 +819,11 @@ export function agentScore(args: string[], cfg: Config, source: RunSource, trace
 						? `gate: ${target} is free and no higher prefer agent is free → use it`
 						: `gate: ${target} is out and no higher prefer agent is free`);
 				} else {
-					const mine = ranked.findIndex(m => m.includes(target));
-					if (mine < 0) printText(`gate: ${target} has no accepted work in ${cfg.score.gate_days} days (unrated)`);
-					else if (mine > 0) printText(`WARN gate: ${ranked[mine]} ranks #${mine + 1}; better-ranked: ${ranked.slice(0, mine).join(", ")}. Use one of those if available, or say why not.`);
-					else printText(`gate: ${ranked[mine]} ranks #1`);
+					printRanked();
 				}
 				return 0;
 			}
-			const mine = ranked.findIndex(m => m.includes(target));
-			if (mine < 0) printText(`gate: ${target} has no accepted work in ${cfg.score.gate_days} days (unrated)`);
-			else if (mine > 0) printText(`WARN gate: ${ranked[mine]} ranks #${mine + 1}; better-ranked: ${ranked.slice(0, mine).join(", ")}. Use one of those if available, or say why not.`);
-			else printText(`gate: ${ranked[mine]} ranks #1`);
+			printRanked();
 			return 0;
 		}
 		return exitText(`unknown command ${cmd}; see agent-score --help`);

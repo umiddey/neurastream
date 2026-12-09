@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Run, RunSource } from "../src/core/adapter.ts";
-import { agentScore } from "../src/core/agent-score.ts";
+import { agentScore, computePlanScore, extractPlanPlanners, resolvePlannerModel, scorePlanOnClose } from "../src/core/agent-score.ts";
 import { nowSec } from "../src/core/clock.ts";
 import { ConfigError, loadConfig, type Config } from "../src/core/config.ts";
 import { appendLabel } from "../src/core/labels.ts";
@@ -225,4 +225,167 @@ test("endRunRow twice keeps the first end and leaves other rows untouched", () =
 	expect(typeof rows[0]!.end).toBe("number");
 	expect(rows[1]).toMatchObject({ agent: "other", model: "m" });
 	expect(rows[1]!.end).toBeUndefined();
+});
+
+// --- planner scoring model (plan 20261209_1521 P1) ---
+
+const PLAN_FILE = "20261208_1200_scored.md";
+
+function scoredPlan(opts: { reviews?: ("PASS" | "FAIL")[]; planners?: string[] } = {}): string {
+	const lines = ["# Scored plan", "Summary: planner scoring", ...(opts.planners ?? ["freshplan"]).map(p => `Planner: ${p}`), "", "## Goal", "- g", "", "## Phases", "- [ ] P1 — difficulty: 2", "- [x] P2 — difficulty: 3", "- [ ] P3 — difficulty: 2", "", "## Done check", "`true`", "", "## Progress", "Status: complete"];
+	for (const r of opts.reviews ?? ["PASS"]) lines.push(`- 2026-12-09 15:41 planscorerev: PLAN REVIEW: ${r} — redundant: none`);
+	return `${lines.join("\n")}\n`;
+}
+
+test("computePlanScore: first-pass PASS over 3 phases scores 7", () => {
+	const s = computePlanScore(PLAN_FILE, scoredPlan(), "complete", [], new Map(), 1);
+	expect(s.planPts).toBe(7);
+	expect(s.reviewMult).toBe(1);
+	expect(s.firstPass).toBe(true);
+	expect(s.phasePts).toBe(7);
+});
+
+test("computePlanScore: two FAILs before PASS cut to 0.6x (4.2)", () => {
+	const s = computePlanScore(PLAN_FILE, scoredPlan({ reviews: ["FAIL", "FAIL", "PASS"] }), "complete", [], new Map(), 1);
+	expect(s.planPts).toBe(4.2);
+	expect(s.reviewMult).toBe(0.6);
+	expect(s.firstPass).toBe(false);
+	expect(s.passes).toBe(1);
+	expect(s.fails).toBe(2);
+});
+
+test("computePlanScore: a reworked phase takes 0.5x (5.5); a plan-party flip cuts flip_weight x d", () => {
+	const rework = computePlanScore(PLAN_FILE, scoredPlan(), "complete", [{ type: "accept", plan: `docs/plans/${PLAN_FILE}`, phase: "P2", rework: true }], new Map(), 1);
+	expect(rework.planPts).toBe(5.5);
+	expect(rework.reworkPhases).toEqual(["P2"]);
+	const flipped = computePlanScore(PLAN_FILE, scoredPlan(), "complete", [], new Map([["impl:20261208_1200_scored.md:P1", "plan"]]), 1);
+	expect(flipped.planPts).toBe(5);
+	const both = computePlanScore(PLAN_FILE, scoredPlan(), "complete", [], new Map([["impl:20261208_1200_scored.md:P3", "both"]]), 0.5);
+	expect(both.planPts).toBe(6);
+	const implementerFlip = computePlanScore(PLAN_FILE, scoredPlan(), "complete", [], new Map([["impl:20261208_1200_scored.md:P1", "implementer"]]), 1);
+	expect(implementerFlip.planPts).toBe(7);
+});
+
+test("computePlanScore: a cancelled plan scores 0; unreviewed plans take 0.8x", () => {
+	expect(computePlanScore(PLAN_FILE, scoredPlan(), "cancelled", [], new Map(), 1).planPts).toBe(0);
+	const unreviewed = computePlanScore(PLAN_FILE, scoredPlan({ reviews: [] }), "complete", [], new Map(), 1);
+	expect(unreviewed.planPts).toBe(5.6);
+	expect(unreviewed.reviewMult).toBe(0.8);
+	expect(unreviewed.firstPass).toBe(false);
+});
+
+test("extractPlanPlanners: headers above ##, Progress renames, planner-spawns keys; never prose or headerless", () => {
+	const text = [
+		"# Plan", "Planner: autocloseplan3", "", "## Goal", "- g", "", "## Progress",
+		"Status: open",
+		"- 2026-12-06 main: first planner hit the template limit; `Planner: autocloseplan` retried.",
+		'- 2026-12-06 main: second retry recorded "Planner: autocloseplan2".',
+		"- 2026-12-06 main: prose names no one: RenewPlanner: plan stays prose.",
+	].join("\n");
+	expect(extractPlanPlanners("/r/docs/plans/20261206_0625_p.md", text, {})).toEqual(["autocloseplan3", "autocloseplan", "autocloseplan2"]);
+	// planner-spawns.json keys join by the plan's basename
+	expect(extractPlanPlanners("/r/docs/plans/20261206_0625_p.md", "# Plan\n\n## Progress\nStatus: open\n", { "autocloseplan9": "/r/docs/plans/20261206_0625_p.md" })).toEqual(["autocloseplan9"]);
+	// a headerless plan (Main-authored) is skipped
+	expect(extractPlanPlanners("/r/docs/plans/20261201_x.md", "# Plan\n\n## Progress\nStatus: open\n", {})).toEqual([]);
+});
+
+test("scorePlanOnClose splits planPts across planners, sums conserved, idempotent by (agent, plan_key)", () => {
+	const cfg = cfgOf();
+	const text = scoredPlan({ reviews: ["FAIL", "FAIL", "PASS"], planners: ["alpha", "beta"] });
+	const r1 = scorePlanOnClose(PLAN_FILE, text, "complete", cfg, { dryRun: true, events: [], flips: new Map() });
+	expect(r1.planners).toEqual(["alpha", "beta"]);
+	expect(r1.added).toBe(2);
+	expect(r1.records.map(r => r.weight)).toEqual([2.1, 2.1]);
+	// real write
+	const r2 = scorePlanOnClose(PLAN_FILE, text, "complete", cfg, {});
+	expect(r2.added).toBe(2);
+	const stored = readFileSync(join(cfg.paths.score_state, "events.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l) as Record<string, unknown>);
+	expect(stored).toHaveLength(2);
+	expect(stored.every(e => e.type === "plan")).toBe(true);
+	expect(String(stored[0]!.plan_key)).toContain(`/${PLAN_FILE}`);
+	expect(stored[0]!.model).toBe("unknown"); // no runs, no profiles: never guessed
+	// re-running scores nothing new
+	const r3 = scorePlanOnClose(PLAN_FILE, text, "complete", cfg, {});
+	expect(r3.added).toBe(0);
+	expect(r3.alreadyScored).toBe(true);
+	const still = readFileSync(join(cfg.paths.score_state, "events.jsonl"), "utf8").trim().split("\n");
+	expect(still).toHaveLength(2);
+});
+
+test("scorePlanOnClose resolves each planner's model through runs and profiles", () => {
+	const cfg = cfgOf("spawn:\n  profiles:\n    beta:\n      model: prof/m\n");
+	const source: RunSource = { listRuns: () => [sub("alpha", "run/m")], mainSession: () => null };
+	const r = scorePlanOnClose(PLAN_FILE, scoredPlan({ planners: ["alpha", "beta"] }), "complete", cfg, { source, events: [], flips: new Map() });
+	expect(r.unresolved).toEqual([]);
+	expect(r.records.map(rec => rec.model)).toEqual(["run/m", "prof/m"]);
+});
+
+test("resolvePlannerModel cascades run map, oc map, profile, then unknown", () => {
+	const cfg = cfgOf("spawn:\n  profiles:\n    profiled:\n      model: prof/m\n");
+	expect(resolvePlannerModel("ran", cfg, new Map([["ran", "run/m"]]), new Map())).toBe("run/m");
+	expect(resolvePlannerModel("ocd", cfg, new Map(), new Map([["ocd", "oc/m"]]))).toBe("oc/m");
+	expect(resolvePlannerModel("profiled", cfg, new Map(), new Map())).toBe("prof/m");
+	expect(resolvePlannerModel("nobody", cfg, new Map(), new Map())).toBe("unknown");
+});
+
+function plannerBoard(cfg: Config): string {
+	const ts = nowSec();
+	mkdirSync(cfg.paths.score_state, { recursive: true });
+	writeFileSync(join(cfg.paths.score_state, "events.jsonl"), [
+		{ type: "accept", agent: "WorkerA", plan: "plan.md", phase: "P2", weight: 4, ts, rework: false, model: "shared/m" },
+		{ type: "plan", agent: "freshplan", plan: "p.md", plan_key: "toy/p.md", weight: 7, phase_pts: 7, review_mult: 1, passes: 1, fails: 0, rework_phases: [], planners: ["freshplan"], status: "complete", first_pass: true, model: "shared/m", ts },
+	].map(e => JSON.stringify(e)).join("\n") + "\n");
+	return board(cfg, { listRuns: () => [sub("WorkerA", "shared/m"), sub("freshplan", "shared/m")], mainSession: () => null });
+}
+
+test("board separates planner runs into ## Planners and keeps workers even when one model ran both roles", () => {
+	const text = plannerBoard(cfgOf());
+	const workers = text.split("## Planners")[0]!;
+	const planners = text.split("## Planners")[1] ?? "";
+	expect(text).toContain("## Planners");
+	// Workers: only the worker run and its accept; the planner's run and points stay out.
+	expect(workers).toContain("| 1 (0) |");
+	expect(netOf(workers, "shared/m")).toBe(4);
+	// Planners: the plan points land on the same model in its own table.
+	expect(netOf(planners, "shared/m")).toBe(7);
+	expect(planners).toContain("| # | Planner model |");
+	expect(planners).toContain("| 100% |");
+});
+
+function gateOut(cfg: Config, args: string[]): string {
+	const ts = nowSec();
+	mkdirSync(cfg.paths.score_state, { recursive: true });
+	writeFileSync(join(cfg.paths.score_state, "events.jsonl"), [
+		{ type: "accept", agent: "WorkerA", plan: "plan.md", phase: "P2", weight: 4, ts, rework: false, model: "worker-m" },
+		{ type: "plan", agent: "planlow", plan: "p.md", plan_key: "toy/p.md", weight: 2, phase_pts: 2, review_mult: 1, passes: 1, fails: 0, rework_phases: [], planners: ["planlow"], status: "complete", first_pass: true, model: "low-m", ts },
+		{ type: "plan", agent: "planhigh", plan: "p2.md", plan_key: "toy/p2.md", weight: 7, phase_pts: 7, review_mult: 1, passes: 1, fails: 0, rework_phases: [], planners: ["planhigh"], status: "complete", first_pass: true, model: "high-m", ts },
+	].map(e => JSON.stringify(e)).join("\n") + "\n");
+	const source: RunSource = { listRuns: () => [sub("WorkerA", "worker-m"), sub("planlow", "low-m"), sub("planhigh", "high-m")], mainSession: () => null };
+	let out = "";
+	const spy = spyOn(process.stdout, "write").mockImplementation((chunk) => {
+		out += String(chunk);
+		return true;
+	});
+	try {
+		expect(agentScore(["gate", ...args], cfg, source)).toBe(0);
+	} finally {
+		spy.mockRestore();
+	}
+	return out;
+}
+
+test("gate ranks a planner against planner rows only: --role planner and auto-detect by plan events or model", () => {
+	const cfg = cfgOf();
+	const warn = gateOut(cfg, ["planlow", "--role", "planner"]);
+	expect(warn).toContain("WARN gate: low-m ranks #2 (planners); better-ranked: high-m");
+	expect(gateOut(cfg, ["planhigh", "--role", "planner"])).toContain("gate: high-m ranks #1 (planners)");
+	// plan events mark the agent a planner without the flag
+	expect(gateOut(cfg, ["planlow"])).toContain("(planners)");
+	// a model only present in planner rows also selects planner mode
+	expect(gateOut(cfg, ["high-m"])).toContain("gate: high-m ranks #1 (planners)");
+	// a worker stays in worker mode
+	expect(gateOut(cfg, ["WorkerA"])).toContain("gate: worker-m ranks #1");
+	expect(gateOut(cfg, ["WorkerA"])).not.toContain("(planners)");
+	// an unrated planner says scored plans, not accepted work
+	expect(gateOut(cfg, ["newplan", "--role", "planner"])).toContain("gate: newplan has no scored plans in 7 days (unrated)");
 });

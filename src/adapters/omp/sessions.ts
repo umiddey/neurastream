@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Config } from "../../core/config.ts";
 import type { MainSession, OwnerTurn, Run, RunMessage, RunSource, RunStatus, TaskResult } from "../../core/adapter.ts";
@@ -355,7 +355,7 @@ function readMain(file: string): MainSession {
 
 export function ompRunSource(root: string, cfg: Config): RunSource {
 	return {
-		listRuns(since: number): Run[] {
+		listRuns(since: number, opts?: { subOnly?: boolean }): Run[] {
 			const files = [...jsonlAt(root, 1), ...jsonlAt(root, 2)];
 			const runs: Run[] = [];
 			for (const file of files) {
@@ -366,6 +366,24 @@ export function ompRunSource(root: string, cfg: Config): RunSource {
 					continue;
 				}
 				if (mtime < since) continue;
+				// subOnly callers need sub models only: a dated Main transcript is multi-MB, so peek its
+				// first 4 KB and build it only when the spawn-name marker makes it a named helper
+				// (36.9 s → ~2 s across a 46-day scan). Undated files are already subs.
+				if (opts?.subOnly && /^\d{4}/.test(basename(file).slice(0, -6))) {
+					let head = "";
+					try {
+						const fd = openSync(file, "r");
+						try {
+							const buf = Buffer.alloc(4096);
+							head = buf.toString("utf8", 0, readSync(fd, buf, 0, 4096, 0));
+						} finally {
+							closeSync(fd);
+						}
+					} catch {
+						continue;
+					}
+					if (!head.includes(SPAWN_NAME_ENTRY)) continue;
+				}
 				const run = build(file, cfg, mtime, agentsDirOf(root, cfg));
 				if (run) runs.push(run);
 			}

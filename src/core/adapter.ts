@@ -45,7 +45,8 @@ export interface MainSession {
 }
 
 export interface RunSource {
-	listRuns(since: number): Run[];
+	/** `opts.subOnly` skips harness-main transcripts: only sub-run models are needed (planner scoring). */
+	listRuns(since: number, opts?: { subOnly?: boolean }): Run[];
 	mainSession(file?: string): MainSession | null;
 }
 
@@ -70,10 +71,10 @@ export class MultiRunSource implements RunSource {
 	 * Returns:
 	 *     Run[]: Merged deduplicated runs sorted newest-first
 	 */
-	listRuns(since: number): Run[] {
+	listRuns(since: number, opts?: { subOnly?: boolean }): Run[] {
 		const combined: Run[] = [];
 		for (const source of this.sources) {
-			combined.push(...source.listRuns(since));
+			combined.push(...source.listRuns(since, opts));
 		}
 		combined.sort((a, b) => b.lastWriteAt - a.lastWriteAt);
 		const seen = new Set<string>();

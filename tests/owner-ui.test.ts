@@ -1183,6 +1183,51 @@ test("scoresData parses a markdown table into header and rows, other lines as te
 	expect(d.text).toEqual(["# Subagent ranking board", "- alice 4.2 (7d)"]);
 });
 
+test("scoresData splits ## Planners into its own table and keeps worker rows out of it", () => {
+	const board = join(TMP, "planners-board.md");
+	writeFileSync(
+		board,
+		[
+			"# Subagent ranking board",
+			"",
+			"| # | Worker model | Runs (live) | Survival | Accepted (diag/val) | First-pass | Net pts | $ worker | $ steering | pts/$ | pts/h | Calls/acc | Waste |",
+			"|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+			"| 1 | m1 | 2 (0) | 100% | 2 (0/0) | 100% | 11 | 1.00 | 0.00 | 11.0 | 11.0 | - | - |",
+			"",
+			"## Planners",
+			"",
+			"| # | Planner model | Runs (live) | Survival | Plans | First-pass | Net pts | $ planner | $ steering | pts/$ | pts/h | Calls/plan | Waste |",
+			"|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+			"| 1 | pm | 1 (0) | 100% | 1 | 100% | 7 | 0.25 | 0.00 | 28.0 | 28.0 | - | - |",
+		].join("\n"),
+	);
+	const d = scoresData({ ...CFG, paths: { ...CFG.paths, ranking_board: board } });
+	expect(d.rows).toEqual([["1", "m1", "2 (0)", "100%", "2 (0/0)", "100%", "11", "1.00", "0.00", "11.0", "11.0", "-", "-"]]);
+	expect(d.planners?.header).toEqual(["#", "Planner model", "Runs (live)", "Survival", "Plans", "First-pass", "Net pts", "$ planner", "$ steering", "pts/$", "pts/h", "Calls/plan", "Waste"]);
+	expect(d.planners?.rows).toEqual([["1", "pm", "1 (0)", "100%", "1", "100%", "7", "0.25", "0.00", "28.0", "28.0", "-", "-"]]);
+});
+
+test("scoresHtml renders the Planners table only when present", () => {
+	const withPlanners = renderPage(
+		CFG,
+		{
+			...EMPTY_DATA,
+			scores: {
+				header: ["#", "Worker model"],
+				rows: [["1", "m1"]],
+				text: [],
+				planners: { header: ["#", "Planner model"], rows: [["1", "pm"]] },
+			},
+		},
+		new URLSearchParams("tab=agents"),
+		"n",
+	);
+	expect(withPlanners).toContain("<h3>Planners</h3>");
+	expect(withPlanners).toContain("<td>pm</td>");
+	const without = renderPage(CFG, { ...EMPTY_DATA, scores: { header: ["#", "Worker model"], rows: [["1", "m1"]], text: [] } }, new URLSearchParams("tab=agents"), "n");
+	expect(without).not.toContain("<h3>Planners</h3>");
+});
+
 test("machineRow: free GB, disk minimum, load, load max and cores", () => {
 	const m = machineRow(CFG);
 	expect(m.freeGb).toBeGreaterThan(0);
