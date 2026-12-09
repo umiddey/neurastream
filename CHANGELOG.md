@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.44
+
+### Changed
+
+- Auto-rollover: when Main wrote its handoff note while its own jobs were still running and those jobs have since finished, Main now gets exactly one hidden extra turn to update the note (or reply "note unchanged") before the session restarts. Example: a test run finishes after the note said "tests running"; the new session now starts from a note that has the result. The owner typing during that turn still restarts at once, as before.
+
 ## 0.3.43
 
 ### Removed
