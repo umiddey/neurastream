@@ -807,6 +807,27 @@ test("refresh: session_stop allows the stop before and after the grant, never re
 	}
 });
 
+test("refresh state: the owner's interactive text preempts the refresh turn and relaunches", async () => {
+	resetState();
+	jobs = [{ label: "sub-1" }];
+	const host = fakeHost();
+	createOmpAdapter(host, overCfg);
+	const ctx = mainCtx();
+	await armReady(host, ctx, "## In progress\nstep");
+	await host.emit("agent_end", {}, ctx); // wait-jobs observed under this note
+	jobs = [];
+	await host.emit("agent_end", {}, ctx); // the refresh grant goes out
+	const grants = host.messages.length;
+	expect(await host.emit("input", { text: "stop, do X instead", source: "interactive" }, ctx)).toEqual([{ handled: true }]);
+	// The owner's text starts the relaunch directly, carrying it as the draft; the launcher
+	// reads the note at relaunch time, so any refresh-turn update rides along.
+	// (requestRelaunch and the re-arm in handleInput each call shutdown, as for a ready rollover.)
+	expect(shutdowns).toBe(2);
+	expect(JSON.parse(readFileSync(relaunchPath(mainStateDir(baseCfg)), "utf8")).draft).toBe("stop, do X instead");
+	await host.emit("agent_end", {}, ctx);
+	expect(host.messages.length).toBe(grants); // no second refresh message after preemption
+});
+
 test("ready with an open incident and no plan: session_stop allows the stop", async () => {
 	resetState();
 	addIncident(stopCfg, { source: "main", kind: "fixture", summary: "open incident for the stop check" });
