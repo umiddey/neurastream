@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.43
+
+### Removed
+
+- `spawn --keep-pane` and the sweep's keep entries: a finished helper pane always closes itself, with no opt-out (INCIDENT I-20261209-6). Passing `--keep-pane` now fails as `unknown argument: --keep-pane`. A blocked helper's pane and a timed-out wait's pane still stay open as before.
+
 ## 0.3.42
 
 ### Fixed
