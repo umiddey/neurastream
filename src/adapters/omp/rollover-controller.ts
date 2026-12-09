@@ -8,7 +8,7 @@ import { mainStateDir } from "../../core/guards.ts";
 import { readOwnerAnswers, readOwnerMessages } from "../../core/incidents.ts";
 import { mainStartText } from "../../core/main-start.ts";
 import * as q from "../../core/queue/lib.ts";
-import { buildHandoff, holdsBlock, notePath, noteRequest, OWNER_AWAY, relaunchPath, rolloverState, unansweredOwnerMessages, type RolloverState } from "../../core/rollover.ts";
+import { buildHandoff, holdsBlock, notePath, noteRequest, OWNER_AWAY, refreshRequest, relaunchPath, rolloverState, unansweredOwnerMessages, type RolloverState } from "../../core/rollover.ts";
 import { adapterLog, runCliDoctor } from "./launch.ts";
 import { packageJsonPath, packageVersion } from "./package-root.ts";
 import { ompProviders } from "./providers.ts";
@@ -42,6 +42,7 @@ export interface RolloverSnapshot {
 
 export interface RolloverController {
 	isRelaunched(): boolean;
+	isRefreshSent(): boolean;
 	snapshot(c: RolloverCtx): RolloverSnapshot;
 	noteRequestFor(c: RolloverCtx, snap: { stale: boolean; liveVersion: string | null }): string;
 	requestRelaunch(c: RolloverCtx, note: string, draft?: string): boolean;
@@ -80,6 +81,13 @@ export function createRolloverController(pi: ExtensionHost, getCfg: () => Config
 	// request was sent for, so it gets exactly one new request and never a loop.
 	let asked: string | null = null;
 	let waitNoticeMs = 0;
+	// The note mtime a size check saw with own jobs still running (null: no such observation yet).
+	// Per note: a rewritten note has a new mtime and needs its own observation. Adapter-side
+	// because the observation happens between the pure-function calls; the core stays pure.
+	let jobsAfterNoteFor: number | null = null;
+	// Whether the one refresh turn (jobs finished since the note) has been granted: after it the
+	// next terminal turn end relaunches regardless of the note's mtime or age.
+	let refreshSent = false;
 
 	const snapshot = (c: RolloverCtx): RolloverSnapshot => {
 		const cfg = getCfg();
@@ -95,6 +103,7 @@ export function createRolloverController(pi: ExtensionHost, getCfg: () => Config
 			if (crossed?.file !== c.sessionFile) crossed = { file: c.sessionFile, atMs: nowMs };
 		} else if (bytes < maxMb * 1024 * 1024) crossed = null;
 		else if (crossed?.file !== c.sessionFile) crossed = { file: c.sessionFile, atMs: nowMs };
+		if (noteMtimeMs !== null && c.runningJobs().length > 0) jobsAfterNoteFor = noteMtimeMs;
 		return {
 			state: rolloverState({
 				sessionBytes: bytes,
@@ -104,6 +113,7 @@ export function createRolloverController(pi: ExtensionHost, getCfg: () => Config
 				noteMtimeMs,
 				nowMs,
 				stale,
+				jobsAfterNote: noteMtimeMs !== null && jobsAfterNoteFor === noteMtimeMs,
 			}),
 			noteMtimeMs,
 			stale,
@@ -147,7 +157,9 @@ export function createRolloverController(pi: ExtensionHost, getCfg: () => Config
 			adapterLog(cfg, `rollover: new session from ${previous}; note ${path}`);
 			await c.waitForIdle();
 			const again = snapshot(c).state;
-			if (relaunched || again !== "ready") {
+			// A spent refresh turn must not abort the fallback when the note aged during it
+			// (again would read need-note); waitForIdle above still drains running work first.
+			if (relaunched || (again !== "ready" && !refreshSent)) {
 				c.notify(`main-rollover: the state changed while waiting for idle (${relaunched ? "relaunch requested" : again}); no new session.`);
 				// The owner's text is not lost: it goes to this session as an ordinary message.
 				const pending = owner.filter(s => s !== "").join("\n");
@@ -248,14 +260,29 @@ export function createRolloverController(pi: ExtensionHost, getCfg: () => Config
 		const key = `${c.sessionFile}:${snap.noteMtimeMs ?? "none"}`;
 		// A terminal run end: omp 18.11.1 sets willContinue on a non-terminal agent_end.
 		const terminal = kind === "agent_end" && asRecord(e).willContinue !== true;
-		if (snap.state === "need-note" && asked !== key) {
+		if (snap.state === "need-note" && asked !== key && !refreshSent) {
 			asked = key;
 			pi.sendMessage(
 				{ customType: "main-guard.rollover", content: noteRequestFor(c, snap), display: false },
 				{ triggerTurn: true, deliverAs: "nextTurn" },
 			);
-		} else if (terminal && snap.state === "ready" && !relaunched && flight === null) {
+		} else if (terminal && !refreshSent && snap.state === "refresh" && !relaunched && flight === null) {
+			// The one refresh turn: jobs finished since the note was written under them. Main gets
+			// exactly one hidden message to update the note; the next terminal turn end relaunches,
+			// whether or not the note changed. No relaunch here.
+			refreshSent = true;
+			pi.sendMessage(
+				{
+					customType: "main-guard.rollover",
+					content: refreshRequest(notePath(c.sessionId, mainStateDir(cfg)), snap.noteMtimeMs ?? 0),
+					display: false,
+				},
+				{ triggerTurn: true, deliverAs: "nextTurn" },
+			);
+		} else if (terminal && !relaunched && flight === null && (snap.state === "ready" || (refreshSent && c.runningJobs().length === 0))) {
 			// flight !== null: an in-process rollover (the fallback) owns this session's end.
+			// Once the refresh turn is spent the ready gate no longer applies — the state may be
+			// refresh or need-note (the note aged mid-turn) — but the jobs guard stays.
 			requestRelaunch(c, notePath(c.sessionId, mainStateDir(cfg)));
 		} else if (terminal && relaunched) {
 			// A tool result mid-run never restarts the session (I-20261024-4), and omp's interactive
@@ -289,7 +316,10 @@ export function createRolloverController(pi: ExtensionHost, getCfg: () => Config
 		if (!cfg.rollover.enabled || !c || !isMain(ctx)) return undefined;
 		if (asString(e.source) !== "interactive" || text === "" || text.startsWith("/")) return undefined;
 		if (!relaunched) {
-			if (snapshot(c).state !== "ready") return undefined;
+			// The owner preempts the refresh turn: interactive text starts the relaunch in refresh
+			// exactly as in ready; the launcher reads the note at relaunch time, so any update rides along.
+			const state = snapshot(c).state;
+			if (state !== "ready" && state !== "refresh") return undefined;
 			// The message is the request's first owner text, so the editor draft is not carried.
 			if (!requestRelaunch(c, notePath(c.sessionId, mainStateDir(cfg)), "")) return undefined;
 		}
@@ -315,6 +345,7 @@ export function createRolloverController(pi: ExtensionHost, getCfg: () => Config
 
 	return {
 		isRelaunched: () => relaunched,
+		isRefreshSent: () => refreshSent,
 		snapshot,
 		noteRequestFor,
 		requestRelaunch,
@@ -326,6 +357,8 @@ export function createRolloverController(pi: ExtensionHost, getCfg: () => Config
 		clearState: () => {
 			clearGraceFn?.();
 			relaunched = false;
+			refreshSent = false;
+			jobsAfterNoteFor = null;
 			flight = null;
 		},
 		handleInput,

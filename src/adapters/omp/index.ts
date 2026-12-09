@@ -843,11 +843,25 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 		const rc = cfg.rollover.enabled ? asRolloverCtx(ctx) : null;
 		if (rc) {
 			const snap = rollover.snapshot(rc);
+			// The refresh turn's own stop, and any stop after it (the note may have aged mid-turn):
+			// always allowed — the grant is out, the next terminal turn end relaunches.
+			if (rollover.isRefreshSent()) {
+				adapterLog(cfg, "ALLOW stop: rollover refresh-sent");
+				recordTurnAnswer(reply);
+				return undefined;
+			}
 			if (snap.state === "need-note") {
 				adapterLog(cfg, "BLOCK stop: rollover need-note");
 				notifyHandback(reply, "blocked session_stop");
 				stopBlocked = true;
 				return { decision: "block", reason: rollover.noteRequestFor(rc, snap) };
+			}
+			// The rollover waits for the hidden refresh turn: agent_end grants it, so session_stop
+			// neither relaunches nor hands back — the reply is not a hand-back.
+			if (snap.state === "refresh") {
+				adapterLog(cfg, "ALLOW stop: rollover refresh");
+				recordTurnAnswer(reply);
+				return undefined;
 			}
 			if (snap.state === "ready" || snap.state === "wait-jobs") {
 				adapterLog(cfg, `ALLOW stop: rollover ${snap.state}`);
