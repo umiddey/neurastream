@@ -42,8 +42,6 @@ export interface RolloverCtx {
 	sessionId: string;
 	sessionFile: string;
 	runningJobs(): string[];
-	waitForIdle(): unknown;
-	newSession(opts: { parentSession: string }): unknown;
 	notify(message: string): void;
 	draft(): string;
 	shutdown(): void;
@@ -125,8 +123,6 @@ export function asRolloverCtx(v: unknown): RolloverCtx | null {
 			const running = asRecord(call(r, "getAsyncJobSnapshot")).running;
 			return Array.isArray(running) ? running.map(j => asString(asRecord(j).label, "job")) : [];
 		},
-		waitForIdle: () => call(r, "waitForIdle"),
-		newSession: opts => call(r, "newSession", [opts]),
 		notify: message => call(asRecord(r.ui), "notify", [message]),
 		draft: () => {
 			const text = call(asRecord(r.ui), "getEditorText");

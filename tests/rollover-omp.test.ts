@@ -1,6 +1,6 @@
 // Session rollover through the omp adapter, in-process with a fake extension host: the size check
-// and the one-time note instruction, the relaunch request and its draft, the in-process exit-grace
-// fallback, and the command that points at the next-message path. The session file is a temp file;
+// and the one-time note instruction, the relaunch request and its draft, the exit-grace shutdown
+// retry, and the command that points at the next-message path. The session file is a temp file;
 // the note is written under the queue state dir for a unique session id and removed afterwards.
 
 import { afterAll, expect, test, vi } from "bun:test";
@@ -12,8 +12,8 @@ import { spawnSync } from "node:child_process";
 import { loadConfig, type Config } from "../src/core/config.ts";
 import { mainStateDir } from "../src/core/guards.ts";
 import { notePath, relaunchPath } from "../src/core/rollover.ts";
-import { addIncident, incidentsFile, ownerMessagesFile } from "../src/core/incidents.ts";
-import { nowSec } from "../src/core/clock.ts";
+import { addIncident, incidentsFile } from "../src/core/incidents.ts";
+import { mainStartText } from "../src/core/main-start.ts";
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
 type CommandHandler = (args: string, ctx: MainCtx) => unknown;
@@ -352,32 +352,6 @@ function graceCfg(): Config {
 	return { ...baseCfg, rollover: { enabled: true, max_session_mb: 0.000001, exit_grace_s: 0.05 } };
 }
 
-/** Resolves when the adapter sends the handoff (its last step), so tests await a real signal
- *  instead of racing the microtask that follows newSession. */
-function handoffSignal(host: FakeHost): Promise<void> {
-	const { promise, resolve } = Promise.withResolvers<void>();
-	const sent = host.sendUserMessage.bind(host);
-	host.sendUserMessage = (content: string): void => {
-		sent(content);
-		resolve();
-	};
-	return promise;
-}
-
-/** A main ctx whose newSession resolves `opened` when the rollover reaches it (the awaited real signal). */
-function ctxAwaitingOpen(over: Partial<MainCtx> = {}): { ctx: MainCtx; opened: Promise<void> } {
-	const { promise, resolve } = Promise.withResolvers<void>();
-	const ctx = mainCtx({
-		newSession: async opts => {
-			newSessions.push(opts);
-			resolve();
-			return { cancelled: false };
-		},
-		...over,
-	});
-	return { ctx, opened: promise };
-}
-
 test("ready: relaunch.json has the three fields, omp shuts down and re-arms at the next run end", async () => {
 	resetState();
 	draft = "half-typed";
@@ -420,69 +394,35 @@ test("the relaunch is requested only at a real run end and re-armed at later one
 	expect(shutdowns).toBe(2);
 });
 
-test("omp still running past exit_grace_s rolls over in-process with the owner's typed message", async () => {
+test("omp still running past exit_grace_s: shutdown is asked again every grace, the request stays, no session opens here", async () => {
 	resetState();
+	draft = "half-typed";
 	const host = fakeHost();
-	createOmpAdapter(host, graceCfg(), undefined, { doctor: () => "doctor: ok\n" });
-	const handedOff = handoffSignal(host);
-	const { ctx, opened } = ctxAwaitingOpen();
-	await armReady(host, ctx, "## In progress\nstep");
-	await host.emit("agent_end", {}, ctx); // the relaunch is requested; omp does not exit here
-	expect(shutdowns).toBe(1);
-	await host.emit("input", { text: "a", source: "interactive" }, ctx);
-	await opened; // the fallback reached newSession: its own real signal, no guessed duration
-	await handedOff; // the handoff is sent
-	expect(newSessions).toEqual([{ parentSession: SESSION_FILE }]);
-	expect(host.sent.length).toBe(1);
-	expect(host.sent[0]?.endsWith("Owner's message:\na")).toBe(true);
-	expect(existsSync(relaunchPath(mainStateDir(baseCfg)))).toBe(false);
-	expect(shutdowns).toBe(2);
-	expect(notes.some(n => n.includes("omp did not restart"))).toBe(true);
-}, 60_000);
-
-test("the in-process fallback without an owner message carries the owner-away text", async () => {
-	resetState();
-	const host = fakeHost();
-	createOmpAdapter(host, graceCfg(), undefined, { doctor: () => "doctor: ok\n" });
-	const handedOff = handoffSignal(host);
-	const { ctx, opened } = ctxAwaitingOpen();
-	await armReady(host, ctx, "## In progress\nstep");
-	await host.emit("agent_end", {}, ctx);
-	await opened;
-	await handedOff;
-	expect(host.sent.length).toBe(1);
-	expect(host.sent[0]?.endsWith(
-		"Owner's message:\nOwner away (automatic rollover). Continue the work in the note and the queue; the owner reads results later.",
-	)).toBe(true);
-}, 60_000);
-
-test("a handoff after an unanswered owner message starts with the unanswered prefix", async () => {
-	resetState();
-	const store = ownerMessagesFile(baseCfg.paths);
-	mkdirSync(dirname(store), { recursive: true });
-	writeFileSync(store, `${JSON.stringify({ at: nowSec() - 30, text: "Who is ARB?" })}\n`);
+	createOmpAdapter(host, graceCfg());
+	const ctx = mainCtx();
+	vi.useFakeTimers();
 	try {
-		const host = fakeHost();
-		createOmpAdapter(host, graceCfg(), undefined, { doctor: () => "doctor: ok\n" });
-		const handedOff = handoffSignal(host);
-		const { ctx, opened } = ctxAwaitingOpen();
 		await armReady(host, ctx, "## In progress\nstep");
-		await host.emit("agent_end", {}, ctx);
-		await opened;
-		await handedOff;
-		expect(host.sent.length).toBe(1);
-		expect(host.sent[0]?.startsWith("UNANSWERED OWNER MESSAGES — answer these first, then end the turn so the reply reaches Discord:")).toBe(true);
-		expect(host.sent[0]).toContain("Who is ARB?");
-		expect(host.sent[0]).toContain("Previous session file: ");
+		await host.emit("agent_end", {}, ctx); // the relaunch is requested; omp does not exit
+		expect(shutdowns).toBe(1);
+		vi.advanceTimersByTime(50);
+		expect(shutdowns).toBe(2);
+		vi.advanceTimersByTime(50);
+		expect(shutdowns).toBe(3);
 	} finally {
-		rmSync(store, { force: true });
+		vi.useRealTimers();
 	}
-}, 60_000);
+	// The launcher does the switch whenever omp exits: the request and its draft stay, and an event
+	// hook never opens a session or sends the handoff into this one.
+	expect(JSON.parse(readFileSync(relaunchPath(mainStateDir(baseCfg)), "utf8")).draft).toBe("half-typed");
+	expect(newSessions.length).toBe(0);
+	expect(host.sent.length).toBe(0);
+});
 
-test("omp really shutting down (session_shutdown) cancels the in-process fallback", async () => {
+test("omp really shutting down (session_shutdown) cancels the shutdown retry", async () => {
 	resetState();
 	const host = fakeHost();
-	createOmpAdapter(host, graceCfg(), undefined, { doctor: () => "doctor: ok\n" });
+	createOmpAdapter(host, graceCfg());
 	const ctx = mainCtx();
 	vi.useFakeTimers();
 	try {
@@ -493,62 +433,9 @@ test("omp really shutting down (session_shutdown) cancels the in-process fallbac
 	} finally {
 		vi.useRealTimers();
 	}
-	expect(newSessions.length).toBe(0);
-	expect(host.sent.length).toBe(0);
-	// A fired fallback deletes the request synchronously; it must still be there.
+	expect(shutdowns).toBe(1);
 	expect(existsSync(relaunchPath(mainStateDir(baseCfg)))).toBe(true);
 });
-
-test("the exit-grace fallback still fires after the hook returns: the event loop keeps running", async () => {
-	resetState();
-	const host = fakeHost();
-	createOmpAdapter(host, graceCfg(), undefined, { doctor: () => "doctor: ok\n" });
-	const { ctx, opened } = ctxAwaitingOpen();
-	const handedOff = handoffSignal(host);
-	vi.useFakeTimers();
-	try {
-		await armReady(host, ctx, "## In progress\nstep");
-		await host.emit("agent_end", {}, ctx); // the hook returns here; the grace timer is now pending
-		expect(existsSync(relaunchPath(mainStateDir(baseCfg)))).toBe(true);
-		// Nothing in the hook runs the fallback: only the timer loop can fire it after the hook returned.
-		vi.advanceTimersByTime(60_000);
-	} finally {
-		vi.useRealTimers();
-	}
-	// A fired fallback deletes the request synchronously; the rollover then runs to its real end.
-	expect(existsSync(relaunchPath(mainStateDir(baseCfg)))).toBe(false);
-	await opened;
-	await handedOff;
-	expect(newSessions).toEqual([{ parentSession: SESSION_FILE }]);
-}, 60_000);
-
-test("a terminal run end during the in-process rollover does not request a new relaunch", async () => {
-	resetState();
-	const host = fakeHost();
-	createOmpAdapter(host, graceCfg(), undefined, { doctor: () => "doctor: ok\n" });
-	const handedOff = handoffSignal(host);
-	const { promise: idling, resolve: atIdle } = Promise.withResolvers<void>();
-	const { promise: idleGate, resolve: releaseIdle } = Promise.withResolvers<void>();
-	const { ctx, opened } = ctxAwaitingOpen({
-		waitForIdle: () => {
-			atIdle();
-			return idleGate;
-		},
-	});
-	await armReady(host, ctx, "## In progress\nstep");
-	await host.emit("agent_end", {}, ctx); // the relaunch is requested; omp does not exit
-	await idling; // the fallback's in-process rollover is waiting for idle
-	// A terminal run end now must not start a second relaunch: it would abort the running
-	// rollover, re-arm the grace and loop every exit_grace_s.
-	await host.emit("agent_end", {}, ctx);
-	expect(shutdowns).toBe(1);
-	expect(existsSync(relaunchPath(mainStateDir(baseCfg)))).toBe(false);
-	releaseIdle();
-	await opened;
-	await handedOff;
-	expect(newSessions).toEqual([{ parentSession: SESSION_FILE }]);
-	expect(host.sent.length).toBe(1);
-}, 60_000);
 
 test("own job running: no relaunch; once the job is gone one refresh turn, then the relaunch", async () => {
 	resetState();
@@ -636,24 +523,16 @@ test("main-rollover: the command only points at the next-message path; it never 
 	expect(notes.some(n => n.includes("neurastream main"))).toBe(true);
 });
 
-test("agent host: a child's stderr is appended to the handoff text, right after its stdout", async () => {
+test("main-start for a handoff: a child's stderr is appended right after its stdout", async () => {
 	resetState();
 	const bin = join(TMP, "home", ".local", "bin");
 	mkdirSync(bin, { recursive: true });
 	const check = join(bin, "queue-check");
 	writeFileSync(check, "#!/bin/sh\necho QC-OUT\necho QC-ERR 1>&2\n");
 	chmodSync(check, 0o755);
-	const host = fakeHost();
-	createOmpAdapter(host, graceCfg(), undefined, { doctor: () => "doctor: ok\n" });
-	const handedOff = handoffSignal(host);
-	const { ctx, opened } = ctxAwaitingOpen();
-	await armReady(host, ctx, "## In progress\nstep");
-	await host.emit("agent_end", {}, ctx); // the relaunch is requested; omp does not exit
-	await opened; // the fallback ran main-start with the fixture child
-	await handedOff;
-	const handoff = host.sent[0] ?? "";
-	expect(handoff).toContain("QC-ERR");
-	expect(handoff.indexOf("QC-OUT")).toBeLessThan(handoff.indexOf("QC-ERR"));
+	const text = await mainStartText([], graceCfg(), { inheritStdin: false }, { doctor: () => "doctor: ok\n" });
+	expect(text).toContain("QC-ERR");
+	expect(text.indexOf("QC-OUT")).toBeLessThan(text.indexOf("QC-ERR"));
 }, 60_000);
 
 test("a non-main session never relaunches", async () => {
@@ -893,40 +772,6 @@ test("the first owner message in the ready state starts the relaunch, its text i
 	});
 });
 
-test("a state change during the fallback's wait stops the rollover before the new session", async () => {
-	resetState();
-	const host = fakeHost();
-	createOmpAdapter(host, graceCfg(), undefined, { doctor: () => "doctor: ok\n" });
-	const { promise: idling, resolve: atIdle } = Promise.withResolvers<void>();
-	const { promise: idleGate, resolve: releaseIdle } = Promise.withResolvers<void>();
-	const { promise: aborted, resolve: atAbort } = Promise.withResolvers<void>();
-	const ctx = mainCtx({
-		waitForIdle: () => {
-			atIdle();
-			return idleGate;
-		},
-		ui: {
-			notify: message => {
-				notes.push(message);
-				if (message.includes("no new session")) atAbort();
-			},
-			getEditorText: () => draft,
-		},
-	});
-	draft = "half-typed";
-	await armReady(host, ctx, "## In progress\nstep");
-	await host.emit("agent_end", {}, ctx); // the relaunch is requested; omp does not exit
-	await idling; // the fallback's in-process rollover is waiting for idle
-	jobs = [{ label: "sub-1" }];
-	releaseIdle();
-	await aborted; // the abort's own notice: the real signal, no guessed duration
-	jobs = [];
-	expect(newSessions.length).toBe(0);
-	// The owner's text is not dropped: after an abort it goes to this session as an ordinary message.
-	expect(host.sent).toEqual(["half-typed"]);
-	expect(notes.some(n => n.includes("no new session"))).toBe(true);
-}, 60_000);
-
 test("main-rollover is refused; the launcher's relaunch is the only rollover path", async () => {
 	resetState();
 	const host = fakeHost();
@@ -943,7 +788,7 @@ test("reset clears the armed grace timer so a second createOmpAdapter setup star
 	// First adapter: arm the exit-grace timer via the relaunch path (graceCfg has a 50 ms grace).
 	resetState();
 	const host1 = fakeHost();
-	createOmpAdapter(host1, graceCfg(), undefined, { doctor: () => "doctor: ok\n" });
+	createOmpAdapter(host1, graceCfg());
 	const ctx = mainCtx();
 	vi.useFakeTimers();
 	try {
@@ -951,19 +796,19 @@ test("reset clears the armed grace timer so a second createOmpAdapter setup star
 		await host1.emit("agent_end", {}, ctx); // relaunch requested, grace timer armed (fake, 50 ms)
 		expect(shutdowns).toBe(1);
 		expect(existsSync(relaunchPath(mainStateDir(baseCfg)))).toBe(true);
-		// reset() must clear the armed timer and stale closure state (relaunched, flight, clearGrace).
+		// reset() must clear the armed timer and stale closure state (relaunched, clearGrace).
 		reset();
 		resetState();
-		// Advance past the grace period: if the timer were still armed, exitGraceElapsed would fire
-		// with host1's stale cfg and recreate torn-down dirs / start an in-process rollover.
+		// Advance past the grace period: if the timer were still armed, it would call shutdown()
+		// again with host1's stale ctx.
 		vi.advanceTimersByTime(100_000);
 	} finally {
 		vi.useRealTimers();
 	}
-	// No stale in-process rollover fired: the timer was cleared by reset().
+	expect(shutdowns).toBe(0);
 	expect(newSessions).toHaveLength(0);
 	expect(host1.sent).toHaveLength(0);
-	// Second adapter with a different config: no stale relaunched/flight/timer from host1.
+	// Second adapter with a different config: no stale relaunched/timer from host1.
 	const host2 = fakeHost();
 	createOmpAdapter(host2, belowCfg);
 	const ctx2 = mainCtx();
