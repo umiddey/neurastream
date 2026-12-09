@@ -3,7 +3,8 @@
 
 import { describe, expect, test } from "bun:test";
 import { loadConfig } from "../src/core/config.ts";
-import { buildHandoff, HANDOFF_PRECEDENCE, holdsBlock, MAX_NOTE_AGE_MS, noteRequest, notePath, ownerText, rolloverState, spawnRefusal, unansweredOwnerMessages, withUnanswered } from "../src/core/rollover.ts";
+import { buildHandoff, HANDOFF_PRECEDENCE, holdsBlock, MAX_NOTE_AGE_MS, noteRequest, notePath, ownerText, refreshRequest, rolloverState, spawnRefusal, unansweredOwnerMessages, withUnanswered } from "../src/core/rollover.ts";
+import { strftime } from "../src/core/clock.ts";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,6 +22,7 @@ function input(over: Partial<Parameters<typeof rolloverState>[0]> = {}) {
 		noteMtimeMs: null as number | null,
 		stale: false,
 		nowMs: CROSSED + 1_000,
+		jobsAfterNote: false,
 		...over,
 	};
 }
@@ -80,6 +82,18 @@ describe("rolloverState", () => {
 	test("a stale session with a fresh note and no jobs is ready", () => {
 		expect(rolloverState(input({ sessionBytes: 10 * MB - 1, stale: true, noteMtimeMs: CROSSED + 1 }))).toBe("ready");
 	});
+
+	test("a fresh note whose own jobs ran after it holds one refresh turn", () => {
+		expect(rolloverState(input({ noteMtimeMs: CROSSED + 1, jobsAfterNote: true }))).toBe("refresh");
+	});
+
+	test("running jobs still win over the refresh hold", () => {
+		expect(rolloverState(input({ noteMtimeMs: CROSSED + 1, runningJobs: ["sub-1"], jobsAfterNote: true }))).toBe("wait-jobs");
+	});
+
+	test("no jobs ran after the note rolls over exactly as today", () => {
+		expect(rolloverState(input({ noteMtimeMs: CROSSED + 1 }))).toBe("ready");
+	});
 });
 
 describe("spawnRefusal", () => {
@@ -96,6 +110,12 @@ describe("spawnRefusal", () => {
 		expect(spawnRefusal("below", ["sub-1"])).toBe(null);
 		expect(spawnRefusal("ready", [])).toBe(
 			"main-guard: rollover pending (ready); no new subagents until the session rolls over. Running: .",
+		);
+	});
+
+	test("refresh refuses the spawn like the other pending states", () => {
+		expect(spawnRefusal("refresh", ["sub-1"])).toBe(
+			"main-guard: rollover pending (refresh); no new subagents until the session rolls over. Running: sub-1.",
 		);
 	});
 });
@@ -255,6 +275,22 @@ describe("noteRequest", () => {
 	});
 	test("without a reason the size limit is the stated cause", () => {
 		expect(noteRequest("/s/n.md")).toContain("Session rollover: this session has grown past rollover.max_session_mb.");
+	});
+});
+
+describe("refreshRequest", () => {
+	const NOTE_MS = CROSSED * 1000 + 60_000;
+	test("asks for one note refresh or 'note unchanged' and names path and note time", () => {
+		const text = refreshRequest("/s/n.md", NOTE_MS);
+		expect(text.startsWith("Session rollover:")).toBe(true);
+		expect(text).toContain("jobs finished since your note");
+		expect(text).toContain(strftime(NOTE_MS / 1000, "%Y-%m-%d %H:%M"));
+		expect(text).toContain("update the note at /s/n.md now");
+		expect(text).toContain('reply "note unchanged"');
+		expect(text).toContain("whether or not the note changed");
+	});
+	test("it is machine text, not owner words", () => {
+		expect(ownerText(refreshRequest("/s/n.md", NOTE_MS))).toBeUndefined();
 	});
 });
 

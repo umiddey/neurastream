@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { strftime } from "./clock.ts";
 import type { OwnerAnswer, OwnerMessage } from "./incidents.ts";
 
-export type RolloverState = "below" | "need-note" | "wait-jobs" | "ready";
+export type RolloverState = "below" | "need-note" | "wait-jobs" | "ready" | "refresh";
 
 /** A note counts only if it is at most this old. */
 export const MAX_NOTE_AGE_MS = 60 * 60_000;
@@ -22,6 +22,8 @@ export interface RolloverInput {
 	crossedAtMs: number | null;
 	/** Mtime of the handoff note; null when the note does not exist. */
 	noteMtimeMs: number | null;
+	/** A size check saw own jobs running while this note existed (per note: a rewritten note needs its own observation). */
+	jobsAfterNote: boolean;
 	/** The running plugin differs from the installed package (or its version is unreadable). */
 	stale: boolean;
 	nowMs: number;
@@ -30,7 +32,9 @@ export interface RolloverInput {
 /**
  * below: under the threshold and not stale. need-note: over the threshold (or stale) with no fresh
  * note (written after the crossing, at most MAX_NOTE_AGE_MS old). wait-jobs: note is fresh but own
- * jobs still run (rolling over would cancel them). ready: the next owner message may roll over.
+ * jobs still run (rolling over would cancel them). refresh: the note was written while own jobs
+ * still ran and those jobs have since finished — Main first gets one hidden turn to update the
+ * note, then the rollover follows. ready: the next owner message may roll over.
  * A stale session counts like a crossed size threshold: even a small session rolls over, because
  * the running plugin is not the code the owner installed.
  */
@@ -42,7 +46,8 @@ export function rolloverState(p: RolloverInput): RolloverState {
 		p.noteMtimeMs > p.crossedAtMs &&
 		p.nowMs - p.noteMtimeMs <= MAX_NOTE_AGE_MS;
 	if (!noteFresh) return "need-note";
-	return p.runningJobs.length > 0 ? "wait-jobs" : "ready";
+	if (p.runningJobs.length > 0) return "wait-jobs";
+	return p.jobsAfterNote ? "refresh" : "ready";
 }
 
 /**
@@ -51,7 +56,7 @@ export function rolloverState(p: RolloverInput): RolloverState {
  * next idle, so a spawn now would be aborted. Returns the refusal text, or null when the spawn may proceed.
  */
 export function spawnRefusal(state: RolloverState, runningJobs: readonly string[]): string | null {
-	if (state !== "need-note" && state !== "wait-jobs" && state !== "ready") return null;
+	if (state !== "need-note" && state !== "wait-jobs" && state !== "ready" && state !== "refresh") return null;
 	return `main-guard: rollover pending (${state}); no new subagents until the session rolls over. Running: ${runningJobs.join(", ")}.`;
 }
 
@@ -173,6 +178,19 @@ export function noteRequest(path: string, reason = ""): string {
 /** Where Main writes the handoff note for one session. */
 export function notePath(sessionId: string, stateDir: string): string {
 	return join(stateDir, "rollover", `${sessionId}.md`);
+}
+
+/**
+ * The one-time refresh instruction for Main's hidden turn: the note was written while own jobs
+ * still ran and those jobs have finished since. Main updates the note or replies "note unchanged";
+ * either way the session restarts into a fresh one when the turn ends. Starts with the shared
+ * NOTE_REQUEST_PREFIX so ownerText() classifies it as machine text.
+ */
+export function refreshRequest(path: string, noteTimeMs: number): string {
+	return [
+		`${NOTE_REQUEST_PREFIX} jobs finished since your note (${strftime(noteTimeMs / 1000, "%Y-%m-%d %H:%M")}). If anything changed after it, update the note at ${path} now; if nothing changed, reply "note unchanged".`,
+		"When this turn ends, this session restarts into a fresh one that starts from this note verbatim plus the generated main-start state, whether or not the note changed.",
+	].join("\n");
 }
 
 /** The launcher's relaunch request file: written by the harness just before it exits under `neurastream main`. */

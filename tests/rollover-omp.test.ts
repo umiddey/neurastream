@@ -550,7 +550,7 @@ test("a terminal run end during the in-process rollover does not request a new r
 	expect(host.sent.length).toBe(1);
 }, 60_000);
 
-test("own job running: no relaunch; once the job is gone the next turn end relaunches", async () => {
+test("own job running: no relaunch; once the job is gone one refresh turn, then the relaunch", async () => {
 	resetState();
 	jobs = [{ label: "sub-1" }];
 	const host = fakeHost();
@@ -561,9 +561,57 @@ test("own job running: no relaunch; once the job is gone the next turn end relau
 	expect(shutdowns).toBe(0);
 	expect(existsSync(relaunchPath(mainStateDir(baseCfg)))).toBe(false);
 	jobs = [];
+	// The note was written while sub-1 ran: the jobs-done moment grants one hidden refresh
+	// turn instead of relaunching at once.
+	await host.emit("agent_end", {}, ctx);
+	expect(shutdowns).toBe(0);
+	expect(existsSync(relaunchPath(mainStateDir(baseCfg)))).toBe(false);
 	await host.emit("agent_end", {}, ctx);
 	expect(shutdowns).toBe(1);
 	expect(existsSync(relaunchPath(mainStateDir(baseCfg)))).toBe(true);
+});
+
+test("jobs ran while the note existed: one hidden refresh turn, then the relaunch", async () => {
+	resetState();
+	jobs = [{ label: "sub-1" }];
+	const host = fakeHost();
+	createOmpAdapter(host, overCfg);
+	const ctx = mainCtx();
+	writeFileSync(SESSION_FILE, BIG);
+	await host.emit("agent_end", {}, ctx); // the note request goes out
+	expect(host.messages.length).toBe(1);
+	mkdirSync(dirname(NOTE), { recursive: true });
+	writeFileSync(NOTE, "## In progress\nstep");
+	const later = (Date.now() + 5_000) / 1000;
+	utimesSync(NOTE, later, later);
+	await host.emit("agent_end", {}, ctx); // fresh note, job still running: wait-jobs
+	expect(shutdowns).toBe(0);
+	expect(existsSync(relaunchPath(mainStateDir(baseCfg)))).toBe(false);
+	// The job finishes: the state would be ready, but the note was written under it —
+	// no relaunch yet, exactly one hidden refresh message instead.
+	jobs = [];
+	await host.emit("agent_end", {}, ctx);
+	expect(shutdowns).toBe(0);
+	expect(existsSync(relaunchPath(mainStateDir(baseCfg)))).toBe(false);
+	expect(host.messages.length).toBe(2);
+	const grant = host.messages[1];
+	expect(grant?.message.customType).toBe("main-guard.rollover");
+	expect(grant?.message.display).toBe(false);
+	expect(grant?.options).toEqual({ triggerTurn: true, deliverAs: "nextTurn" });
+	expect(grant?.message.content.startsWith("Session rollover:")).toBe(true);
+	expect(grant?.message.content).toContain(NOTE);
+	// The refresh turn's own end relaunches, whether or not the note changed.
+	await host.emit("agent_end", {}, ctx);
+	expect(shutdowns).toBe(1);
+	expect(existsSync(relaunchPath(mainStateDir(baseCfg)))).toBe(true);
+	expect(host.messages.length).toBe(2); // still exactly one refresh message
+	// The note aging past the maximum mid-flow must not loop: refreshSent still relaunches,
+	// no second note request, no second refresh message.
+	const old = (Date.now() - 2 * 60 * 60_000) / 1000;
+	utimesSync(NOTE, old, old);
+	await host.emit("agent_end", {}, ctx);
+	expect(shutdowns).toBe(2);
+	expect(host.messages.length).toBe(2);
 });
 
 test("slash commands and non-interactive input are left alone", async () => {
@@ -724,6 +772,60 @@ test("wait-jobs: session_stop allows the stop while own jobs run, with an open p
 	} finally {
 		cleanup();
 	}
+});
+
+test("refresh: session_stop allows the stop before and after the grant, never relaunches", async () => {
+	resetState();
+	const cleanup = openPlanFixture();
+	try {
+		const host = fakeHost();
+		createOmpAdapter(host, stopCfg);
+		const ctx = mainCtx();
+		await armReady(host, ctx, "## In progress\nstep");
+		jobs = [{ label: "sub-1" }];
+		await host.emit("agent_end", {}, ctx); // the note was written while sub-1 ran
+		jobs = [];
+		// Before the grant: state refresh — the stop is allowed (an open plan would otherwise
+		// block), no relaunch from session_stop, no hand-back.
+		expect(await host.emit("session_stop", {}, ctx)).toEqual([]);
+		expect(shutdowns).toBe(0);
+		expect(existsSync(relaunchPath(mainStateDir(baseCfg)))).toBe(false);
+		expect(guardLog()).toContain("ALLOW stop: rollover refresh");
+		// agent_end grants the hidden refresh turn; the stop after it is allowed too.
+		await host.emit("agent_end", {}, ctx);
+		expect(host.messages.length).toBe(2); // [0] the note request from armReady, [1] the grant
+		expect(host.messages[1]?.message.content.startsWith("Session rollover:")).toBe(true);
+		expect(await host.emit("session_stop", {}, ctx)).toEqual([]);
+		expect(shutdowns).toBe(0);
+		expect(existsSync(relaunchPath(mainStateDir(baseCfg)))).toBe(false);
+		// The next terminal turn end relaunches.
+		await host.emit("agent_end", {}, ctx);
+		expect(shutdowns).toBe(1);
+		expect(existsSync(relaunchPath(mainStateDir(baseCfg)))).toBe(true);
+	} finally {
+		cleanup();
+	}
+});
+
+test("refresh state: the owner's interactive text preempts the refresh turn and relaunches", async () => {
+	resetState();
+	jobs = [{ label: "sub-1" }];
+	const host = fakeHost();
+	createOmpAdapter(host, overCfg);
+	const ctx = mainCtx();
+	await armReady(host, ctx, "## In progress\nstep");
+	await host.emit("agent_end", {}, ctx); // wait-jobs observed under this note
+	jobs = [];
+	await host.emit("agent_end", {}, ctx); // the refresh grant goes out
+	const grants = host.messages.length;
+	expect(await host.emit("input", { text: "stop, do X instead", source: "interactive" }, ctx)).toEqual([{ handled: true }]);
+	// The owner's text starts the relaunch directly, carrying it as the draft; the launcher
+	// reads the note at relaunch time, so any refresh-turn update rides along.
+	// (requestRelaunch and the re-arm in handleInput each call shutdown, as for a ready rollover.)
+	expect(shutdowns).toBe(2);
+	expect(JSON.parse(readFileSync(relaunchPath(mainStateDir(baseCfg)), "utf8")).draft).toBe("stop, do X instead");
+	await host.emit("agent_end", {}, ctx);
+	expect(host.messages.length).toBe(grants); // no second refresh message after preemption
 });
 
 test("ready with an open incident and no plan: session_stop allows the stop", async () => {
