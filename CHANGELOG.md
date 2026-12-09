@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.47
+
+### Fixed
+
+- Rollover no longer says it failed and pushes the handoff into the old session. When omp has not exited `rollover.exit_grace_s` after a relaunch request, the adapter now calls `shutdown()` again every `exit_grace_s` and keeps `relaunch.json`, so the launcher opens the new session with the handoff whenever omp exits. The in-process fallback (0.1.28) is removed: omp gives `newSession`/`waitForIdle` only to command handlers, so from an event hook it opened nothing and the old session got the handoff; it also deleted `relaunch.json`, so the later real exit reopened the same session without a handoff.
+
 ## 0.3.46
 
 ### Fixed

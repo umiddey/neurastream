@@ -1,18 +1,13 @@
 // Session rollover state machine (src/core/rollover.ts): size/version snapshot, note requests,
-// relaunch requests, exit-grace fallback timer, and in-process rollover.
+// relaunch requests and the exit-grace shutdown retry.
 
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Config } from "../../core/config.ts";
 import { mainStateDir } from "../../core/guards.ts";
-import { readOwnerAnswers, readOwnerMessages } from "../../core/incidents.ts";
-import { mainStartText } from "../../core/main-start.ts";
-import * as q from "../../core/queue/lib.ts";
-import { buildHandoff, holdsBlock, notePath, noteRequest, OWNER_AWAY, refreshRequest, relaunchPath, rolloverState, unansweredOwnerMessages, type RolloverState } from "../../core/rollover.ts";
-import { adapterLog, runCliDoctor } from "./launch.ts";
+import { notePath, noteRequest, refreshRequest, relaunchPath, rolloverState, type RolloverState } from "../../core/rollover.ts";
+import { adapterLog } from "./launch.ts";
 import { packageJsonPath, packageVersion } from "./package-root.ts";
-import { ompProviders } from "./providers.ts";
-import { defaultCompletedResults, defaultRunSource } from "./sessions.ts";
 import { asRecord, asRolloverCtx, asString, isMain, type ExtensionHost, type RolloverCtx } from "./types.ts";
 
 const WAIT_NOTICE_MS = 15 * 60_000;
@@ -54,25 +49,18 @@ export interface RolloverController {
 	registerCommand(): void;
 }
 
-export interface RolloverControllerOptions {
-	/** Optional doctor output supplier for `mainStartText` during in-process rollover fallback (default: `runCliDoctor`). */
-	doctor?: () => Promise<string> | string;
-}
-
 /**
  * Creates the per-adapter session rollover controller handling session size/version checks,
- * handoff note requests, launcher relaunch requests, and exit-grace in-process fallback.
+ * handoff note requests, launcher relaunch requests, and the exit-grace shutdown retry.
  *
  * Args:
  *     pi (ExtensionHost): Active extension host
  *     getCfg (() => Config): Accessor returning the adapter's current config
- *     opts (RolloverControllerOptions): Optional seams (such as `doctor` for tests)
  *
  * Returns:
  *     RolloverController: Controller bound to this adapter instance
  */
-export function createRolloverController(pi: ExtensionHost, getCfg: () => Config, opts: RolloverControllerOptions = {}): RolloverController {
-	const doctor = opts.doctor ?? runCliDoctor;
+export function createRolloverController(pi: ExtensionHost, getCfg: () => Config): RolloverController {
 	// The version this process loaded at start: the plugin code that is actually running.
 	const loadedVersion = packageVersion(packageJsonPath());
 	let crossed: { file: string; atMs: number } | null = null;
@@ -129,83 +117,23 @@ export function createRolloverController(pi: ExtensionHost, getCfg: () => Config
 	};
 
 	let relaunched = false;
-	// omp 18.11.1 defers an extension shutdown: it re-checks only when shutdown() is called again or
-	// an owner submission finishes, so a refused exit once left a dead UI that swallowed every owner
-	// message (I-20261024-4). One unref'd timer per request: if omp still has not exited
-	// rollover.exit_grace_s after the request, the adapter rolls over in-process. The timer keeps its
-	// own clearer: session_shutdown cancels the fallback when omp really exits.
+	// omp 18.11.1 defers an extension shutdown while a run is going: it re-checks only when
+	// shutdown() is called again or an owner submission finishes, so a refused exit once left a
+	// dead UI that swallowed every owner message (I-20261024-4). One unref'd timer per request:
+	// every rollover.exit_grace_s until omp exits, the adapter calls shutdown() again. relaunch.json
+	// stays, so whenever omp does exit the launcher opens the new session with the handoff. There is
+	// no in-process switch: omp gives newSession/waitForIdle only to command handlers, never to event
+	// hooks or timers. The timer keeps its own clearer: session_shutdown cancels it.
 	let clearGraceFn: (() => void) | null = null;
-	// One in-process rollover at a time: while it waits for idle, the size check must not start
-	// a relaunch over it.
-	let flight: string[] | null = null;
 
-	// The one in-process rollover, the exit-grace fallback: gather the generated state, wait for
-	// idle, then start a fresh session whose first message is the handoff. A state change during
-	// the wait sends the owner's text to this session as an ordinary message.
-	const rolloverInProcess = async (c: RolloverCtx, owner: string[], noticeText: string): Promise<void> => {
-		const cfg = getCfg();
-		const previous = c.sessionFile;
-		const path = notePath(c.sessionId, mainStateDir(cfg));
-		flight = owner;
-		try {
-			c.notify(noticeText);
-			const generated = [
-				await mainStartText([], cfg, { inheritStdin: false }, { source: defaultRunSource(cfg), results: defaultCompletedResults(cfg), providers: ompProviders(cfg), doctor }),
-				holdsBlock(q.ownerHolds(cfg.paths)),
-			].join("\n");
-			const note = readFileSync(path, "utf8");
-			adapterLog(cfg, `rollover: new session from ${previous}; note ${path}`);
-			await c.waitForIdle();
-			const again = snapshot(c).state;
-			// A spent refresh turn must not abort the fallback when the note aged during it
-			// (again would read need-note); waitForIdle above still drains running work first.
-			if (relaunched || (again !== "ready" && !refreshSent)) {
-				c.notify(`main-rollover: the state changed while waiting for idle (${relaunched ? "relaunch requested" : again}); no new session.`);
-				// The owner's text is not lost: it goes to this session as an ordinary message.
-				const pending = owner.filter(s => s !== "").join("\n");
-				if (pending !== "") pi.sendUserMessage(pending);
-				return;
-			}
-			const r = asRecord(await c.newSession({ parentSession: previous }));
-			if (r.cancelled === true) return;
-			// Read after the await: owner messages that arrived during newSession are part of the handoff.
-			const handoff = buildHandoff({
-				generated,
-				note,
-				previousSessionFile: previous,
-				ownerMessage: owner.filter(s => s !== "").join("\n"),
-				unanswered: unansweredOwnerMessages(readOwnerMessages(cfg.paths), readOwnerAnswers(cfg.paths)),
-			});
-			pi.sendUserMessage(handoff);
-		} finally {
-			flight = null;
-		}
-	};
-
-	// The grace elapsed without a session_shutdown: omp refused the exit. Read the request's draft,
-	// drop the request and roll over here, so the owner's messages reach a live session instead of a
-	// dead UI. The owner-away text stands in when nothing was typed.
-	const exitGraceElapsed = (c: RolloverCtx): void => {
-		const cfg = getCfg();
-		adapterLog(cfg, `rollover: omp did not exit within ${cfg.rollover.exit_grace_s}s; rolling over in-process`);
-		const reqFile = relaunchPath(mainStateDir(cfg));
-		let draft = "";
-		try {
-			draft = asString(asRecord(JSON.parse(readFileSync(reqFile, "utf8"))).draft);
-		} catch {}
-		rmSync(reqFile, { force: true });
-		relaunched = false;
-		rolloverInProcess(c, [draft.trim() === "" ? OWNER_AWAY : draft], "rollover: omp did not restart; continuing in a new session here").catch((err: unknown) => {
-			adapterLog(cfg, `rollover: in-process rollover failed: ${err instanceof Error ? err.message : String(err)}`);
-		});
-	};
-
-	const armGraceTimer = (c: RolloverCtx): void => {
+	const armGraceTimer = (c: RolloverCtx, retry = 1): void => {
 		const cfg = getCfg();
 		clearGraceFn?.();
 		const t = setTimeout(() => {
 			clearGraceFn = null;
-			exitGraceElapsed(c);
+			if (retry === 1) adapterLog(cfg, `rollover: omp did not exit within ${cfg.rollover.exit_grace_s}s; asking again every ${cfg.rollover.exit_grace_s}s`);
+			c.shutdown();
+			armGraceTimer(c, retry + 1);
 		}, cfg.rollover.exit_grace_s * 1000);
 		if (t && typeof t === "object" && "unref" in t && typeof t.unref === "function") t.unref();
 		clearGraceFn = () => {
@@ -266,7 +194,7 @@ export function createRolloverController(pi: ExtensionHost, getCfg: () => Config
 				{ customType: "main-guard.rollover", content: noteRequestFor(c, snap), display: false },
 				{ triggerTurn: true, deliverAs: "nextTurn" },
 			);
-		} else if (terminal && !refreshSent && snap.state === "refresh" && !relaunched && flight === null) {
+		} else if (terminal && !refreshSent && snap.state === "refresh" && !relaunched) {
 			// The one refresh turn: jobs finished since the note was written under them. Main gets
 			// exactly one hidden message to update the note; the next terminal turn end relaunches,
 			// whether or not the note changed. No relaunch here.
@@ -279,8 +207,7 @@ export function createRolloverController(pi: ExtensionHost, getCfg: () => Config
 				},
 				{ triggerTurn: true, deliverAs: "nextTurn" },
 			);
-		} else if (terminal && !relaunched && flight === null && (snap.state === "ready" || (refreshSent && c.runningJobs().length === 0))) {
-			// flight !== null: an in-process rollover (the fallback) owns this session's end.
+		} else if (terminal && !relaunched && (snap.state === "ready" || (refreshSent && c.runningJobs().length === 0))) {
 			// Once the refresh turn is spent the ready gate no longer applies — the state may be
 			// refresh or need-note (the note aged mid-turn) — but the jobs guard stays.
 			requestRelaunch(c, notePath(c.sessionId, mainStateDir(cfg)));
@@ -359,7 +286,6 @@ export function createRolloverController(pi: ExtensionHost, getCfg: () => Config
 			relaunched = false;
 			refreshSent = false;
 			jobsAfterNoteFor = null;
-			flight = null;
 		},
 		handleInput,
 		registerCommand,

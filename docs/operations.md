@@ -7,8 +7,8 @@ When Main's session file exceeds `rollover.max_session_mb` (default 5 MB) or the
 1. At turn end, Main is asked once to write a handoff note to `<queue_state>/mains/<id>/rollover/<session-id>.md`.
 2. While a rollover is pending, new `task` spawns are refused and the normal stop guard is lifted so running jobs can finish.
 3. Once the note is fresh (< 1 hour old) and no own jobs are running, `omp` writes `relaunch.json` and exits; `neurastream main` automatically starts a fresh session seeded with the handoff note, `main-start` state (including owner holds and unanswered owner messages), and any unsent editor draft.
-4. If `omp` does not exit within `rollover.exit_grace_s` (default 20s), the adapter falls back to an in-process session switch.
-5. Manual trigger: `/main-rollover <message>`. Disable via `rollover.enabled: false`.
+4. If `omp` does not exit within `rollover.exit_grace_s` (default 20s) — it defers the exit while a run is going — the adapter calls `shutdown()` again every `exit_grace_s` until it exits. `relaunch.json` stays, so the launcher always opens the new session with the handoff. There is no in-process switch: omp lets only command handlers open a session.
+5. `/main-rollover` only says the rollover starts from your next message. Disable via `rollover.enabled: false`.
 
 ## Provider rate limits, reset times, and pick order
 

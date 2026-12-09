@@ -1,19 +1,18 @@
 // Plan 20261103_1146 (limit probe): P1 — the probe child runs bun, never the harness binary;
 // P2 — a second live Main session with the same id is refused before any model call, while a
-// rollover's second in-process session_start is exempt. Both P2 tests start real processes
+// second session_start in the same process (omp's /new) is exempt. Both P2 tests start real processes
 // (a bun-compiled stand-in host, real flocks) under a sandbox HOME — no stubbed spawns.
-// P4 — a factory re-run must not drop the session lock; the rollover re-entry must keep it.
+// P4 — a factory re-run must not drop the session lock.
 
 import { afterAll, expect, test } from "bun:test";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { createOmpAdapter, limitProbeSpawn, reset as resetAdapter, type ExtensionHost } from "../src/adapters/omp/index.ts";
 import { MAIN_ENV } from "../src/adapters/omp/launch.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
-import { mainId, mainStateDir } from "../src/core/guards.ts";
-import { notePath } from "../src/core/rollover.ts";
+import { mainId } from "../src/core/guards.ts";
 
 test("limit probe never starts a harness session", () => {
 	const p = limitProbeSpawn({ [MAIN_ENV]: "1", PATH: "/usr/bin" });
@@ -157,9 +156,9 @@ test("second Main is refused", async () => {
 	await stop(d);
 }, 120_000);
 
-test("rollover in-process session_start is never refused", async () => {
-	// The rollover fallback re-enters session_start in the SAME process (newSession); its own
-	// lock must read as fine, although a second flock of the same file in one process is busy.
+test("a second session_start in the same process is never refused", async () => {
+	// omp's /new re-enters session_start in the SAME process; its own lock must read as fine,
+	// although a second flock of the same file in one process is busy.
 	const handlers = new Map<string, Handler[]>();
 	const host: ExtensionHost = {
 		on(event, cb) {
@@ -255,57 +254,3 @@ test("factory re-run keeps the session lock", async () => {
 		unpin();
 	}
 });
-
-test("rollover re-entry keeps the session lock", async () => {
-	resetAdapter();
-	const cfg: Config = {
-		...loadConfig({ home: HOME, env: {} }),
-		rollover: { enabled: true, max_session_mb: 0.000001, exit_grace_s: 0.05 },
-	};
-	expect(cfg.paths.guard_log).toBe(GUARD_LOG);
-	const unpin = pinSandbox(cfg);
-	const sessionFile = join(TMP, "p4-session.jsonl");
-	const sessionId = `limit-probe-p4-${process.pid}`;
-	const note = notePath(sessionId, mainStateDir(cfg));
-	try {
-		rmSync(GUARD_LOG, { force: true });
-		const { host, handlers } = recordingHost();
-		const { promise: opened, resolve: markOpened } = Promise.withResolvers<void>();
-		const ctx = {
-			agent: { kind: "main", id: "main" },
-			cwd: TMP,
-			sessionManager: {
-				getSessionId: () => sessionId,
-				getSessionFile: () => sessionFile,
-			},
-			getAsyncJobSnapshot: () => ({ running: [], recent: [], delivery: {} }),
-			waitForIdle: async () => {},
-			// omp re-enters session_start on the new session, in this same process.
-			newSession: async () => {
-				await emit(handlers, "session_start", {}, ctx);
-				markOpened();
-				return { cancelled: false };
-			},
-			shutdown: () => {},
-			ui: { notify: () => {}, getEditorText: () => "" },
-		};
-		createOmpAdapter(host, cfg);
-		await emit(handlers, "session_start", {}, ctx);
-		writeFileSync(sessionFile, "x".repeat(4096));
-		await emit(handlers, "agent_end", {}, ctx);
-		mkdirSync(dirname(note), { recursive: true });
-		writeFileSync(note, "## In progress\nstep");
-		const later = (Date.now() + 5_000) / 1000;
-		utimesSync(note, later, later);
-		await emit(handlers, "agent_end", {}, ctx);
-		await opened;
-		expect(otherProcessLock(join(cfg.paths.queue_state, "mains", mainId(), "session.lock"))).toBe(1);
-		const log = existsSync(GUARD_LOG) ? readFileSync(GUARD_LOG, "utf8") : "";
-		expect(log.includes("second Main main refused")).toBe(false);
-	} finally {
-		resetAdapter();
-		unpin();
-		rmSync(sessionFile, { force: true });
-		rmSync(note, { force: true });
-	}
-}, 60_000);

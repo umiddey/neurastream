@@ -59,12 +59,6 @@ import { asCtx, asRecord, asRolloverCtx, asString, call, isMain, lastAssistantIn
 
 export { adapterLog, autoClose, CLAIM_BEAT_MS, deliverOwnerInbox, limitProbeSpawn, OWNER_INBOX_POLL_MS, ownerInboxCursorPath, ownerInboxMessage, pendingInboxRecords, pressureTick, recordProviderOutFromRateLimit, spawnSweep, toExtensionResult, type ExtensionHost };
 
-/** Optional test/caller seams for `createOmpAdapter`. */
-export interface OmpAdapterOptions {
-	/** Overrides the `doctor` runner passed into `mainStartText` during in-process rollover fallback. */
-	doctor?: () => Promise<string> | string;
-}
-
 /**
  * Re-reads the config, then holds the planner mode facts to the owner's baseline (P2 d): a
  * non-owner write of the state file or of a mode key is reverted and the reverted config is
@@ -264,7 +258,7 @@ let activeAdapterReset: (() => void) | null = null;
 let heldSessionLock: HeldLock | null = null;
 
 /** Register the guard handlers on one extension host. `initial` is injectable for tests; `freshConfig` re-reads the config per guarded call. */
-export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig: () => Config = () => initial, opts: OmpAdapterOptions = {}): void {
+export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig: () => Config = () => initial): void {
 	// Guarded handlers take `cfg = freshConfig()` first, so an edited config.yml reaches the next call (P4e).
 	let cfg = initial;
 	// P2 d: the first seam — a mode fact another writer left behind is reverted before any handler runs.
@@ -276,7 +270,7 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 
 	const rateLimit = createRateLimitController(pi, getCfg);
 	const limitWake = createLimitWake(pi, getCfg);
-	const rollover = createRolloverController(pi, getCfg, { doctor: opts.doctor });
+	const rollover = createRolloverController(pi, getCfg);
 
 	// Clear the previous adapter's armed grace timer before this one overwrites the pointer (P3c).
 	// Do not release heldSessionLock: this runs on every factory re-entry, and the lock is
@@ -433,8 +427,8 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 		if (c.hasAgent && c.kind !== "main") return;
 		// One live Main session per id (plan 20261103_1146 P2): the first session_start in this
 		// process locks mains/<id>/session.lock for the process lifetime. A second session_start
-		// in the SAME process is the rollover fallback re-entering (newSession) — its own lock
-		// reads as fine. Busy means a DIFFERENT process holds it: another live Main with this id.
+		// in the SAME process (omp's /new re-entering) finds its own lock and goes on. Busy means a
+		// DIFFERENT process holds it: another live Main with this id.
 		if (heldSessionLock === null) {
 			const held = tryLock(join(mainStateDir(cfg), "session.lock"));
 			if (!held) {
