@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.46
+
+### Fixed
+
+- `agent-score board` shows Net pts rounded to one decimal. Example: `5.9`, not `5.900000000000077`.
+
 ## 0.3.45
 
 ### Added

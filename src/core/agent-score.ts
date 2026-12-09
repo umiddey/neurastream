@@ -575,7 +575,7 @@ function board(days: number, cfg: Config, source: RunSource): void {
 	];
 	rows.forEach((r, i) => {
 		lines.push(
-			`| ${i + 1} | ${r.model} | ${r.runs} (${r.running}) | ${fmt(r.surv, "pct")} | ${r.acc} (${r.diag}/${r.val}) | ${fmt(r.fp, "pct")} | ${r.net} | ${pyFixed(r.cost, 2)} | ${pyFixed(r.steer, 2)} | ${fmt(r.ppd, "1f")} | ${fmt(r.pph, "1f")} | ${r.acc > 0 && r.calls > 0 ? pyFixed(r.calls / r.acc, 1) : "-"} | ${r.calls > 0 ? pyPercent0(r.wasted / r.calls) : "-"} |`,
+			`| ${i + 1} | ${r.model} | ${r.runs} (${r.running}) | ${fmt(r.surv, "pct")} | ${r.acc} (${r.diag}/${r.val}) | ${fmt(r.fp, "pct")} | ${Math.round(r.net * 10) / 10} | ${pyFixed(r.cost, 2)} | ${pyFixed(r.steer, 2)} | ${fmt(r.ppd, "1f")} | ${fmt(r.pph, "1f")} | ${r.acc > 0 && r.calls > 0 ? pyFixed(r.calls / r.acc, 1) : "-"} | ${r.calls > 0 ? pyPercent0(r.wasted / r.calls) : "-"} |`,
 		);
 	});
 	if (plannerRows.length > 0) {
@@ -588,7 +588,7 @@ function board(days: number, cfg: Config, source: RunSource): void {
 		);
 		plannerRows.forEach((r, i) => {
 			lines.push(
-				`| ${i + 1} | ${r.model} | ${r.runs} (${r.running}) | ${fmt(r.surv, "pct")} | ${r.acc} | ${fmt(r.fp, "pct")} | ${r.net} | ${pyFixed(r.cost, 2)} | ${pyFixed(r.steer, 2)} | ${fmt(r.ppd, "1f")} | ${fmt(r.pph, "1f")} | ${r.acc > 0 && r.calls > 0 ? pyFixed(r.calls / r.acc, 1) : "-"} | ${r.calls > 0 ? pyPercent0(r.wasted / r.calls) : "-"} |`,
+				`| ${i + 1} | ${r.model} | ${r.runs} (${r.running}) | ${fmt(r.surv, "pct")} | ${r.acc} | ${fmt(r.fp, "pct")} | ${Math.round(r.net * 10) / 10} | ${pyFixed(r.cost, 2)} | ${pyFixed(r.steer, 2)} | ${fmt(r.ppd, "1f")} | ${fmt(r.pph, "1f")} | ${r.acc > 0 && r.calls > 0 ? pyFixed(r.calls / r.acc, 1) : "-"} | ${r.calls > 0 ? pyPercent0(r.wasted / r.calls) : "-"} |`,
 			);
 		});
 	}

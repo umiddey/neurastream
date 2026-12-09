@@ -353,6 +353,18 @@ test("board separates planner runs into ## Planners and keeps workers even when 
 	expect(planners).toContain("| 100% |");
 });
 
+test("board prints fractional planner points rounded to one decimal, not float noise", () => {
+	const cfg = cfgOf();
+	const ts = nowSec();
+	mkdirSync(cfg.paths.score_state, { recursive: true });
+	writeFileSync(join(cfg.paths.score_state, "events.jsonl"), [0.1, 0.2].map((w, i) => JSON.stringify(
+		{ type: "plan", agent: "fracplan", plan: `p${i}.md`, plan_key: `toy/p${i}.md`, weight: w, phase_pts: w, review_mult: 1, passes: 1, fails: 0, rework_phases: [], planners: ["fracplan"], status: "complete", first_pass: true, model: "frac/m", ts },
+	)).join("\n") + "\n");
+	const planners = board(cfg, { listRuns: () => [sub("fracplan", "frac/m")], mainSession: () => null }).split("## Planners")[1] ?? "";
+	expect(planners).toContain("| 0.3 |");
+	expect(planners).not.toContain("0.30000");
+});
+
 function gateOut(cfg: Config, args: string[]): string {
 	const ts = nowSec();
 	mkdirSync(cfg.paths.score_state, { recursive: true });
