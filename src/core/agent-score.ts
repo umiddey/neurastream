@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Config } from "./config.ts";
 import type { Run, RunSource, TraceSource } from "./adapter.ts";
@@ -8,9 +8,11 @@ import { formatG, pyFixed, pyPercent0 } from "./pyfmt.ts";
 import { PyFloat, pyDumps } from "./pyjson.ts";
 import { gitRaw } from "./proc.ts";
 import { flippedEpisodes } from "./labels.ts";
-import { planRepo } from "./queue/lib.ts";
+import { parsePlan, planRepo } from "./queue/lib.ts";
 import { plannerRolePlan, readPlannerSpawns } from "./guards/planner.ts";
 import { REVIEW_LINE } from "./guards/review.ts";
+import { archivedPlans } from "./queue-finished.ts";
+import { closeTime } from "./results.ts";
 import { efficiencyRules, runEfficiency } from "./trace-efficiency.ts";
 
 function opt(args: string[], name: string): string | undefined {
@@ -248,15 +250,19 @@ export function planKeyOf(file: string): string {
 	return `${basename(planRepo(file))}/${basename(file)}`;
 }
 
-/** The plan's trimmed-out Progress (archive/<stem>-progress.md) when trimPlanProgress moved it there, else "". */
+/** The plan's trimmed-out Progress when trimPlanProgress moved it to archive/<stem>-progress.md,
+ *  beside the open plan or beside its archive month dir, else "". */
 function siblingProgress(file: string): string {
-	const p = join(dirname(file), "archive", `${basename(file, ".md")}-progress.md`);
-	if (!existsSync(p)) return "";
-	try {
-		return readFileSync(p, "utf8");
-	} catch {
-		return "";
+	const stem = `${basename(file, ".md")}-progress.md`;
+	for (const p of [join(dirname(file), "archive", stem), join(dirname(file), "..", "archive", stem)]) {
+		if (!existsSync(p)) continue;
+		try {
+			return readFileSync(p, "utf8");
+		} catch {
+			return "";
+		}
 	}
+	return "";
 }
 
 /** Every planner a closed plan names: `Planner:` headers above the first `##`, backticked/quoted
@@ -764,6 +770,82 @@ export function agentScore(args: string[], cfg: Config, source: RunSource, trace
 		}
 		if (cmd === "board") {
 			board(Number(rest.includes("--days") ? needOpt(rest, "--days") : cfg.score.board_days), cfg, source);
+			return 0;
+		}
+		if (cmd === "backfill-planners") {
+			// P2 (plan 20261209_1521): score archived closed plans that name a Planner with the exact
+			// formula and idempotency key a live close uses; dry-run prints the counts and writes nothing.
+			const dryRun = rest.includes("--dry-run");
+			const sinceArg = opt(rest, "--since");
+			let sinceSec: number | null = null;
+			if (sinceArg !== undefined) {
+				const rel = /^(\d+)d$/.exec(sinceArg);
+				const abs = rel ? null : /^(\d{4})-(\d{2})-(\d{2})$/.exec(sinceArg);
+				if (rel) sinceSec = nowSec() - Number(rel[1]) * 86400;
+				else if (abs) sinceSec = Date.UTC(Number(abs[1]), Number(abs[2]) - 1, Number(abs[3])) / 1000;
+				else return exitText("--since needs YYYY-MM-DD or <N>d");
+			}
+			const events = readEvents(cfg);
+			const flips = new Map(flippedEpisodes(cfg.paths.score_state).map(f => [f.episode, f.party]));
+			const plannerSpawns = readPlannerSpawns(cfg.paths);
+			const existing = new Set(events.filter(e => e.type === "plan").map(e => `${String(e.agent)}\0${String(e.plan_key ?? planKeyOf(String(e.plan ?? "")))}`));
+			const runById = runModelMap(source, sinceSec ?? 0);
+			const ocById = ocModelMap(cfg);
+			let scanned = 0;
+			let withPlanner = 0;
+			let completePlans = 0;
+			let cancelledPlans = 0;
+			let noPlanner = 0;
+			let otherStatus = 0;
+			let added = 0;
+			let already = 0;
+			let unresolved = 0;
+			let minTs: number | null = null;
+			let maxTs: number | null = null;
+			const seen = new Set<string>();
+			for (const file of archivedPlans(cfg.paths.work_roots)) {
+				if (basename(file).endsWith("-progress.md")) continue;
+				let raw: string;
+				try {
+					raw = readFileSync(file, "utf8");
+				} catch {
+					continue;
+				}
+				const plan = parsePlan(planRepo(file), file, raw, cfg.paths.blockers, [], true, cfg.paths.agent_dir);
+				const dedupe = `${plan.title}\n${basename(file)}`; // finishedKey's (title, basename) rule
+				if (seen.has(dedupe)) continue;
+				seen.add(dedupe);
+				// Historical close: newest dated Progress line, else the queue stamp, else mtime.
+				const stamp = /^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})/.exec(basename(file));
+				const ts = closeTime(raw) ?? (stamp
+					? new Date(Number(stamp[1]), Number(stamp[2]) - 1, Number(stamp[3]), Number(stamp[4]), Number(stamp[5])).getTime() / 1000
+					: statSync(file).mtimeMs / 1000);
+				if (sinceSec !== null && ts < sinceSec) continue;
+				scanned++;
+				if (minTs === null || ts < minTs) minTs = ts;
+				if (maxTs === null || ts > maxTs) maxTs = ts;
+				if (extractPlanPlanners(file, raw, plannerSpawns).length === 0) {
+					noPlanner++;
+					continue;
+				}
+				withPlanner++;
+				if (plan.status !== "complete" && plan.status !== "cancelled") {
+					otherStatus++;
+					continue;
+				}
+				if (plan.status === "complete") completePlans++;
+				else cancelledPlans++;
+				const r = scorePlanOnClose(file, raw, plan.status, cfg, { ts, dryRun, source, runById, ocById, events, flips, plannerSpawns, existing });
+				added += r.added;
+				if (r.added === 0) already++;
+				unresolved += r.unresolved.length;
+			}
+			const dates = `${minTs === null ? "-" : strftime(minTs, "%Y-%m-%d")}..${maxTs === null ? "-" : strftime(maxTs, "%Y-%m-%d")}`;
+			printText(
+				`backfill-planners${dryRun ? " (dry-run)" : ""}: scanned ${scanned} archived (${dates}), ${withPlanner} with Planner`
+				+ ` (${completePlans} complete, ${cancelledPlans} cancelled), skipped ${noPlanner} without Planner (+ ${otherStatus} other status),`
+				+ ` ${dryRun ? "would add" : "added"} ${added} records (${already} already scored, ${unresolved} unresolved model)`,
+			);
 			return 0;
 		}
 		if (cmd === "gate") {

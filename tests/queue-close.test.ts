@@ -11,6 +11,7 @@ import { fileClaimStore } from "../src/core/claims.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
 import { isBusy, tryLock } from "../src/core/file-lock.ts";
 import { queueClose } from "../src/core/queue-close.ts";
+import { scorePlanOnClose } from "../src/core/agent-score.ts";
 import { sha } from "../src/core/queue/lib.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "ns-qclose-finished-"));
@@ -311,6 +312,44 @@ test("score.require_on_close: a complete plan closes only once agent-score has a
 	writeFileSync(events, `${JSON.stringify({ type: "penalty", agent: "glm", kind: "rule-break", plan: COMPLETE, note: "x" })}\n`, { flag: "a" });
 	expect(queueClose([COMPLETE], cfg)).toBe(0);
 	expect(existsSync(COMPLETE)).toBe(false);
+});
+
+const PLANNER_SUMMARY = "Summary: short summary of the work\nPlanner: freshplan";
+
+test("queueClose auto-scores the plan's planner once; a type: plan record never satisfies require_on_close; a cancel scores 0", () => {
+	const base = seed();
+	const events = join(base.paths.score_state, "events.jsonl");
+	const evs = (): Record<string, unknown>[] =>
+		readFileSync(events, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+	// (b) a type: "plan" record alone is not a worker score: require_on_close still refuses
+	rmSync(join(TOY, "docs/plans/archive"), { recursive: true, force: true });
+	rmSync(INDEX);
+	writeFileSync(INDEX, `${COMPLETE}\n${CANCELLED}\n`);
+	writeFileSync(COMPLETE, plan("Auto-score plan", "complete", []).replace("Summary: short summary of the work", PLANNER_SUMMARY));
+	writeFileSync(CANCELLED, plan("Auto-score cancel", "cancelled", ['Cancelled by owner: 2026-10-27 "stop this work now"']).replace("Summary: short summary of the work", PLANNER_SUMMARY));
+	mkdirSync(base.paths.score_state, { recursive: true });
+	writeFileSync(events, `${JSON.stringify({ type: "plan", agent: "freshplan", plan: COMPLETE, plan_key: "toy/20261020_1200_done.md", weight: 7 })}\n`);
+	const strict: Config = { ...base, score: { ...base.score, require_on_close: true } };
+	expect(queueClose([COMPLETE], strict)).toBe(1);
+	expect(existsSync(COMPLETE)).toBe(true);
+	// (a) a normal close auto-writes exactly one planner record; scoring again adds none
+	rmSync(events);
+	expect(queueClose([COMPLETE], base)).toBe(0);
+	const month = new Date().toISOString().slice(0, 7).replace("-", "");
+	const archived = join(TOY, "docs/plans/archive", month, "20261020_1200_done.md");
+	expect(existsSync(archived)).toBe(true);
+	let records = evs();
+	expect(records).toHaveLength(1);
+	expect(records[0]).toMatchObject({ type: "plan", agent: "freshplan", status: "complete", plan_key: "toy/20261020_1200_done.md" });
+	expect(scorePlanOnClose(archived, readFileSync(archived, "utf8"), "complete", base, {}).added).toBe(0);
+	expect(evs()).toHaveLength(1);
+	// (c) a cancelled close records a 0-pt planner event
+	rmSync(INDEX);
+	writeFileSync(INDEX, `${CANCELLED}\n`);
+	expect(queueClose([CANCELLED], base)).toBe(0);
+	records = evs();
+	expect(records).toHaveLength(2);
+	expect(records[1]).toMatchObject({ type: "plan", agent: "freshplan", status: "cancelled", weight: 0 });
 });
 
 afterAll(() => {

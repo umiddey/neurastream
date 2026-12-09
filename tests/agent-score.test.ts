@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Run, RunSource } from "../src/core/adapter.ts";
@@ -8,6 +8,7 @@ import { nowSec } from "../src/core/clock.ts";
 import { ConfigError, loadConfig, type Config } from "../src/core/config.ts";
 import { appendLabel } from "../src/core/labels.ts";
 import { appendRunRow, endRunRow } from "../src/core/oc-run.ts";
+import { closeTime } from "../src/core/results.ts";
 import { ompRunSource, SPAWN_NAME_ENTRY } from "../src/adapters/omp/sessions.ts";
 
 const dirs: string[] = [];
@@ -388,4 +389,71 @@ test("gate ranks a planner against planner rows only: --role planner and auto-de
 	expect(gateOut(cfg, ["WorkerA"])).not.toContain("(planners)");
 	// an unrated planner says scored plans, not accepted work
 	expect(gateOut(cfg, ["newplan", "--role", "planner"])).toContain("gate: newplan has no scored plans in 7 days (unrated)");
+});
+
+function scoreCli(cfg: Config, args: string[], source: RunSource): string {
+	let out = "";
+	const spy = spyOn(process.stdout, "write").mockImplementation((chunk) => {
+		out += String(chunk);
+		return true;
+	});
+	try {
+		expect(agentScore(args, cfg, source)).toBe(0);
+	} finally {
+		spy.mockRestore();
+	}
+	return out;
+}
+
+test("backfill-planners: dry-run counts match the real run; --since cuts; headerless and open skipped", () => {
+	const home = sandbox();
+	const repo = join(home, "work/toy");
+	const archive = join(repo, "docs/plans/archive");
+	mkdirSync(join(archive, "202612"), { recursive: true });
+	mkdirSync(join(archive, "202606"), { recursive: true });
+	mkdirSync(join(home, ".config/neurastream"), { recursive: true });
+	writeFileSync(join(home, ".config/neurastream/config.yml"), `paths:\n  work_roots: ["${repo}"]\n`);
+	const cfg = loadConfig({ home, env: {} });
+	const scored = [
+		"# Scored plan", "Summary: backfill", "Planner: alpha", "", "## Goal", "- g", "",
+		"## Phases", "- [x] P1 — difficulty: 2", "- [ ] P2 — difficulty: 3", "",
+		"## Done check", "`true`", "",
+		"## Progress", "Status: complete",
+		"- 2026-12-08 09:00 main: shipped.",
+		"- 2026-12-08 09:01 planscorerev: PLAN REVIEW: PASS",
+		"- 2026-12-08 09:02 main: retried as `Planner: alpha2`.",
+	].join("\n");
+	const headerless = ["# Main plan", "Summary: none", "", "## Goal", "- g", "", "## Phases", "- [x] P1 — difficulty: 1", "", "## Progress", "Status: complete", "- 2026-12-07 09:00 main: done."].join("\n");
+	const open = ["# Open plan", "Summary: wip", "Planner: beta", "", "## Goal", "- g", "", "## Progress", "Status: open", "- 2026-12-05 09:00 main: working."].join("\n");
+	const old = ["# Old plan", "Summary: old", "Planner: gamma", "", "## Goal", "- g", "", "## Phases", "- [x] P1 — difficulty: 1", "", "## Progress", "Status: complete", "- 2026-06-01 10:00 main: done long ago."].join("\n");
+	writeFileSync(join(archive, "202612", "20261208_0900_scored.md"), scored);
+	writeFileSync(join(archive, "202612", "20261207_0900_main.md"), headerless);
+	writeFileSync(join(archive, "202612", "20261205_0900_open.md"), open);
+	writeFileSync(join(archive, "202606", "20260601_0900_old.md"), old);
+	const source: RunSource = { listRuns: () => [sub("alpha", "run/m")], mainSession: () => null };
+	const eventsFile = join(cfg.paths.score_state, "events.jsonl");
+	// dry run: exact counts, nothing written
+	expect(scoreCli(cfg, ["backfill-planners", "--dry-run"], source)).toContain(
+		"backfill-planners (dry-run): scanned 4 archived (2026-06-01..2026-12-08), 3 with Planner (2 complete, 0 cancelled), skipped 1 without Planner (+ 1 other status), would add 3 records (0 already scored, 2 unresolved model)",
+	);
+	expect(existsSync(eventsFile)).toBe(false);
+	// --since cuts by close date
+	expect(scoreCli(cfg, ["backfill-planners", "--dry-run", "--since", "2026-12-01"], source)).toContain(
+		"backfill-planners (dry-run): scanned 3 archived (2026-12-05..2026-12-08), 2 with Planner (1 complete, 0 cancelled), skipped 1 without Planner (+ 1 other status), would add 2 records (0 already scored, 1 unresolved model)",
+	);
+	// real run: the dry-run counts become the written records
+	expect(scoreCli(cfg, ["backfill-planners"], source)).toContain(
+		"backfill-planners: scanned 4 archived (2026-06-01..2026-12-08), 3 with Planner (2 complete, 0 cancelled), skipped 1 without Planner (+ 1 other status), added 3 records (0 already scored, 2 unresolved model)",
+	);
+	const records = readFileSync(eventsFile, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+	expect(records).toHaveLength(3);
+	const alpha = records.find(r => r.agent === "alpha")!;
+	expect(alpha).toMatchObject({ type: "plan", weight: 2.5, model: "run/m", planners: ["alpha", "alpha2"], status: "complete", first_pass: true, phase_pts: 5 });
+	expect(Number(alpha.ts)).toBe(closeTime(scored)!); // historical ts, not now
+	expect(records.some(r => r.agent === "gamma" && r.model === "unknown")).toBe(true);
+	// idempotent: a second run adds nothing
+	expect(scoreCli(cfg, ["backfill-planners"], source)).toContain(
+		"backfill-planners: scanned 4 archived (2026-06-01..2026-12-08), 3 with Planner (2 complete, 0 cancelled), skipped 1 without Planner (+ 1 other status), added 0 records (2 already scored, 0 unresolved model)",
+	);
+	expect(readFileSync(eventsFile, "utf8").trim().split("\n")).toHaveLength(3);
 });

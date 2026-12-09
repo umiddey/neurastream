@@ -4,10 +4,11 @@ import path from "node:path";
 import { claimStoreFor } from "./team-client.ts";
 
 import type { Config } from "./config.ts";
+import type { RunSource } from "./adapter.ts";
 import { tryLock } from "./file-lock.ts";
 import { deleteSpawnRecord, mainId } from "./guards.ts";
 import { activePlans, cancelledFile, cancelledLine, closeLog, expandHome, finishedEntry, finishedPath, gitOut as git, landed, prependFinished, sha, updateIndex } from "./queue/lib.ts";
-import { readEvents } from "./agent-score.ts";
+import { readEvents, scorePlanOnClose } from "./agent-score.ts";
 import { fixedIncident } from "./incidents.ts";
 
 // P4 (plan 20261031_0911): the landing check lives in queue/lib.ts (queueProblems' landed lock
@@ -27,7 +28,7 @@ class AbortClose extends Error {}
  * Returns:
  *     number: Exit code (`0` closed, `1` refused, `3` already running, `4` awaiting merge)
  */
-export function queueClose(args: string[], cfg: Config): number {
+export function queueClose(args: string[], cfg: Config, source?: RunSource): number {
 	const INDEX = cfg.paths.queue_index;
 	const STATE_DIR = cfg.paths.queue_state;
 	const ARCHIVE_DAYS = cfg.queue.archive_days;
@@ -114,7 +115,7 @@ export function queueClose(args: string[], cfg: Config): number {
 	if (plan.errors.length) die(`plan does not match the template: ${plan.errors.join("; ")}`);
 	if (plan.status !== "complete" && plan.status !== "cancelled" && !(auto && plan.status === "open"))
 		die(`plan says "Status: ${plan.status}", not complete or cancelled`);
-	if (cfg.score.require_on_close && plan.status !== "cancelled" && !readEvents(cfg).some(e => typeof e.plan === "string" && path.resolve(e.plan) === file))
+	if (cfg.score.require_on_close && plan.status !== "cancelled" && !readEvents(cfg).some(e => ["accept", "validate", "diagnose", "penalty"].includes(String(e.type)) && typeof e.plan === "string" && path.resolve(e.plan) === file))
 		die(`score.require_on_close is on and agent-score has no record for this plan; run \`agent-score accept|validate|diagnose|penalty ... --plan ${file}\` first`);
 	const cancelling = plan.status === "cancelled";
 	if (plan.worktree && (plan.file === plan.worktree || plan.file.startsWith(`${plan.worktree}/`))) {
@@ -301,6 +302,15 @@ export function queueClose(args: string[], cfg: Config): number {
 		const listed = finishedPath(cfg.paths);
 		const added = prependFinished(finishedEntry(plan, dest, today), listed);
 		console.log(added ? `queue-close: recorded in ${listed}` : `queue-close: already in ${listed}`);
+	}
+
+	// Planner scoring (plan 20261209_1521 P2): the closed plan earns each named planner one
+	// type: "plan" record. Scoring trouble never fails the close.
+	try {
+		const scored = scorePlanOnClose(dest, plan.text, cancelling ? "cancelled" : "complete", cfg, { source });
+		if (scored.added > 0) console.log(`queue-close: scored ${scored.added} planner(s)`);
+	} catch (e) {
+		console.log(`queue-close: planner scoring failed (${e instanceof Error ? e.message : e}); the close stands`);
 	}
 
 	// One index: the closed plan's line leaves the main index; there is no repo INDEX.md.

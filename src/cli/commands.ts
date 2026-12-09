@@ -212,7 +212,7 @@ export async function runPorted(cmd: string, args: string[]): Promise<number> {
 		case "queue-trim":
 			return queueTrim(args, rt.cfg);
 		case "queue-close":
-			return queueClose(args, rt.cfg);
+			return queueClose(args, rt.cfg, combinedRunSource(rt.cfg));
 		case "queue-finished":
 			return queueFinished(args, rt.cfg);
 		case "queue-cancel":
