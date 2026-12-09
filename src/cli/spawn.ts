@@ -18,7 +18,7 @@ import { buildSubagentEnv, resolveSpawnProfile, type AgentLifecycleState, type A
 import { getRunner, knownRunners } from "../runners/index.ts";
 
 export const SPAWN_USAGE = [
-	"usage: neurastream spawn --agent <profile> [--name <id>] [--plan <path>] [--cwd <dir>] (--brief <text> | --brief-file <path>) [--no-wait] [--keep-pane] [--json]",
+	"usage: neurastream spawn --agent <profile> [--name <id>] [--plan <path>] [--cwd <dir>] (--brief <text> | --brief-file <path>) [--no-wait] [--json]",
 	"       neurastream spawn list [--runner <name>] [--json]",
 	"       neurastream spawn read <target> [--source <visible|recent|recent-unwrapped|detection>] [--lines <N>] [--runner <name>] [--json]",
 	"       neurastream spawn stop <pane_id> [--runner <name>] [--json]",
@@ -49,7 +49,6 @@ interface ParsedLaunchArgs {
 	brief?: string;
 	briefFile?: string;
 	noWait: boolean;
-	keepPane: boolean;
 	json: boolean;
 }
 
@@ -109,17 +108,12 @@ function parseLaunchArgs(args: string[]): ParsedLaunchArgs | { error: string } {
 	let brief: string | undefined;
 	let briefFile: string | undefined;
 	let noWait = false;
-	let keepPane = false;
 	let json = false;
 
 	for (let i = 0; i < args.length; i++) {
 		const arg = args[i] ?? "";
 		if (arg === "--no-wait") {
 			noWait = true;
-			continue;
-		}
-		if (arg === "--keep-pane") {
-			keepPane = true;
 			continue;
 		}
 		if (arg === "--json") {
@@ -158,7 +152,7 @@ function parseLaunchArgs(args: string[]): ParsedLaunchArgs | { error: string } {
 	if (!agent.trim()) return { error: "--agent <profile> is required" };
 	if (brief !== undefined && briefFile !== undefined) return { error: "pass either --brief or --brief-file, not both" };
 	if (brief === undefined && briefFile === undefined) return { error: "--brief <text> or --brief-file <path> is required" };
-	return { agent: agent.trim(), name, plan, cwd, brief, briefFile, noWait, keepPane, json };
+	return { agent: agent.trim(), name, plan, cwd, brief, briefFile, noWait, json };
 }
 
 function resolveRunnerName(args: string[], cfg: Config): { runnerName: string; rest: string[]; json: boolean } | { error: string } {
@@ -375,7 +369,7 @@ async function confirmPickUp(runner: AgentRunner, handle: SpawnHandle): Promise<
 
 /**
  * Finishes a `--no-wait` spawn: confirms pick-up (one Enter on the unsent-brief path), records the
- * pane for the sweep unless `--keep-pane`, and prints the result. `runSpawn` returns this promise
+ * pane for the sweep, and prints the result. `runSpawn` returns this promise
  * straight out of its launch loop — no new `await` may sit in that loop body (lint). All failures
  * here are caught: the spawn must not fail because a wait, a wake or a record did.
  */
@@ -383,7 +377,6 @@ async function finishNoWait(opts: {
 	runner: AgentRunner;
 	handle: SpawnHandle;
 	cfg: Config;
-	keepPane: boolean;
 	json: boolean;
 	out: (line: string) => void;
 	profile: { agent: string; runner: string };
@@ -395,7 +388,7 @@ async function finishNoWait(opts: {
 	const pickedUp = await confirmPickUp(opts.runner, opts.handle);
 	if (pickedUp) {
 		try {
-			recordSweepPane(opts.cfg, opts.handle.paneId, opts.handle.name, Date.now(), opts.run, opts.keepPane);
+			recordSweepPane(opts.cfg, opts.handle.paneId, opts.handle.name, Date.now(), opts.run);
 		} catch {
 			// a failed record just leaves the pane hand-stoppable; never fail the spawn
 		}
@@ -418,7 +411,6 @@ async function finishNoWait(opts: {
 				...(opts.failoverFrom ? { failoverFrom: opts.failoverFrom } : {}),
 				runner: opts.profile.runner,
 				paneId: opts.handle.paneId,
-				keptPane: opts.keepPane,
 			}),
 		);
 	} else {
@@ -589,7 +581,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 		let handle: SpawnHandle | null = null;
 		let profile: SpawnProfile | null = null;
 		let runner: AgentRunner | null = null;
-		let keepPane = parsed.keepPane;
+		let keepPane = false;
 		let waitingOnHelper = false;
 		let run: number | undefined;
 		let outcome: { exit: number; final: boolean } = { exit: 1, final: false };
@@ -664,13 +656,11 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 				keepPane = true;
 				// The pane stays open (the finally above skips stop); finishNoWait carries the
 				// pick-up wait, the one Enter on the unsent-brief path, and the sweep record.
-				// `--keep-pane` is the only opt-out from the sweep.
 				sweepOwnsPane = true;
 				return finishNoWait({
 					runner: activeRunner,
 					handle,
 					cfg,
-					keepPane: parsed.keepPane,
 					json: parsed.json,
 					out: deps.out,
 					profile: { agent: resolvedProfile.agent, runner: resolvedProfile.runner },
@@ -736,10 +726,10 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 			const msg = err instanceof Error ? err.message : String(err);
 			// A wait that times out says nothing about the helper: it is usually still working.
 			// Closing its pane would kill the run, so keep it and hand it to the done-pane sweep.
-			if (waitingOnHelper && handle && !parsed.keepPane && /failed \[timeout\]/.test(msg)) {
+			if (waitingOnHelper && handle && /failed \[timeout\]/.test(msg)) {
 				keepPane = true;
 				try {
-					recordSweepPane(cfg, handle.paneId, handle.name, Date.now(), run, false);
+					recordSweepPane(cfg, handle.paneId, handle.name, Date.now(), run);
 				} catch {
 					// a failed record just leaves the pane hand-stoppable
 				}

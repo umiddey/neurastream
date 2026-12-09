@@ -185,20 +185,6 @@ function rowFor(cfg: Config, runAgent: string): Record<string, unknown> {
 		.find(r => r.agent === runAgent)!;
 }
 
-test("a kept pane past the grace is pruned without a stop and its run row ends exit 0 final true", async () => {
-	const { cfg } = sandbox();
-	plantRow(cfg, "helper", 42);
-	recordSweepPane(cfg, "w1:p1", "helper", 1, 42, true);
-	const stopped: string[] = [];
-	const list = [agent("w1:p1", "helper", "done")];
-	expect(await sweepDoneSpawns(cfg, seams(list, stopped), T0)).toEqual({ closed: [], kept: ["w1:p1"] });
-	expect(await sweepDoneSpawns(cfg, seams(list, stopped), LATER)).toEqual({ closed: [], kept: [] });
-	expect(stopped).toEqual([]);
-	expect(readSweepPanes(cfg)).toEqual({});
-	expect(rowFor(cfg, "helper")).toMatchObject({ agent: "helper", start: 42, exit: 0, final: true });
-	expect(typeof rowFor(cfg, "helper").end).toBe("number");
-});
-
 test("a plain recorded pane the sweep closes ends its run row exit 0 final true", async () => {
 	const { cfg } = sandbox();
 	plantRow(cfg, "helper", 7);
@@ -236,12 +222,12 @@ test("an entry without run ends nothing: oc-runs stays byte-identical", async ()
 	expect(readFileSync(file, "utf8")).toBe(before);
 });
 
-test("a pane that goes back to working keeps run and keep fields", async () => {
+test("a pane that goes back to working keeps its run field", async () => {
 	const { cfg } = sandbox();
-	recordSweepPane(cfg, "w1:p5", "helper", 1, 10, true);
+	recordSweepPane(cfg, "w1:p5", "helper", 1, 10);
 	const stopped: string[] = [];
 	await sweepDoneSpawns(cfg, seams([agent("w1:p5", "helper", "done")], stopped), T0);
 	await sweepDoneSpawns(cfg, seams([agent("w1:p5", "helper", "working")], stopped), T0 + 1);
 	expect(stopped).toEqual([]);
-	expect(readSweepPanes(cfg)).toEqual({ "w1:p5": { name: "helper", ts: 1, run: 10, keep: true } });
+	expect(readSweepPanes(cfg)).toEqual({ "w1:p5": { name: "helper", ts: 1, run: 10 } });
 });
