@@ -339,10 +339,12 @@ export function planTerms(lines: string[]): string[] {
 /**
  * The roots a `new:` citation may read under: the plan's repo, its registered worktrees, and every
  * mapped repo, all realpath'd. The plan's own `Worktree:` line is never a root: the plan text is not trusted.
+ * Worktrees are listed from the plan's directory, not from `--show-toplevel`: a repo flagged
+ * `core.bare` has no top level, yet `worktree list` still names it and every linked worktree.
  */
 export function citeRoots(planDir: string, mapped: string[]): string[] {
 	const top = gitOut(planDir, ["rev-parse", "--show-toplevel"])?.trim() ?? "";
-	const trees = [...(top ? (gitOut(top, ["worktree", "list", "--porcelain"]) ?? "") : "").matchAll(/^worktree (.+)$/gm)].map((m) => m[1] ?? "");
+	const trees = [...(gitOut(planDir, ["worktree", "list", "--porcelain"]) ?? "").matchAll(/^worktree (.+)$/gm)].map((m) => m[1] ?? "");
 	const found = [top, ...trees, ...mapped].filter(Boolean).flatMap((p) => {
 		try {
 			return [realpathSync(p)];
