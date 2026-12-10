@@ -91,6 +91,9 @@ function setupSandbox(extraYaml = ""): Config {
 		chmodSync(join(AGENT_DIR, "blockers", b), 0o755);
 	}
 	const cfgPath = join(AGENT_DIR, "config.yml");
+	const defaultSpawn = /^\s*spawn:/m.test(extraYaml)
+		? ""
+		: `spawn:\n  profiles:\n    omp-coder:\n      harness: omp\n`;
 	writeFileSync(
 		cfgPath,
 		`paths:
@@ -114,7 +117,7 @@ guards:
 review:
   agents: []
   plan: false
-${extraYaml}
+${defaultSpawn}${extraYaml}
 `,
 	);
 	spawnSync("git", ["init", "-q"], { cwd: TOY });
@@ -368,6 +371,41 @@ test("neurastream spawn: refuses unallowed agent or missing plan with exit 2 bef
 	expect(calls).toHaveLength(0);
 });
 
+test("neurastream spawn: refuses an allowed agent with no spawn profile (exit 2, no runner call)", async () => {
+	const cfg = setupSandbox();
+	writeFileSync(SUBAGENTS, "## Allowed\n\n- `omp-coder`\n- `unprofiled`\n");
+	const { runner, calls } = fakeRunner();
+	const out: string[] = [];
+	const err: string[] = [];
+
+	const code = await runSpawn(["--agent", "unprofiled", "--plan", PLAN, "--brief", "Do P1"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: (l) => out.push(l),
+		err: (l) => err.push(l),
+	});
+	expect(code).toBe(2);
+	expect(err.join("\n")).toContain("unprofiled");
+	expect(err.join("\n")).toContain("spawn.profiles");
+	expect(calls).toHaveLength(0);
+
+	const cfgJson = setupSandbox();
+	writeFileSync(SUBAGENTS, "## Allowed\n\n- `omp-coder`\n- `unprofiled`\n");
+	const jsonCode = await runSpawn(["--agent", "unprofiled", "--plan", PLAN, "--brief", "Do P1", "--json"], {
+		loadConfig: () => cfgJson,
+		getRunner: () => runner,
+		out: (l) => out.push(l),
+		err: (l) => err.push(l),
+	});
+	expect(jsonCode).toBe(2);
+	const refusedJson = JSON.parse(out.at(-1)!) as { ok: boolean; allow: boolean; reason: string };
+	expect(refusedJson.ok).toBe(false);
+	expect(refusedJson.allow).toBe(false);
+	expect(refusedJson.reason).toContain("unprofiled");
+	expect(refusedJson.reason).toContain("spawn.profiles");
+	expect(calls).toHaveLength(0);
+});
+
 test("neurastream spawn: happy path runs start -> send(wait) -> read -> stop with subagent env", async () => {
 	const cfg = setupSandbox(`spawn:
   profiles:
@@ -475,6 +513,26 @@ test("neurastream spawn: a send wait timeout keeps the still-working helper's pa
 	expect(readSweepPanes(cfg2)).toEqual({});
 });
 
+test("neurastream spawn: waited agy helper ending its turn with tasks running hands off to sweep instead of closing", async () => {
+	const cfg = setupSandbox(`spawn:\n  profiles:\n    agy-coder:\n      harness: agy\n`);
+	writeFileSync(SUBAGENTS, "## Allowed\n\n- `omp-coder`\n- `agy-coder`\n");
+	const bgPane = readFileSync(join(REPO, "tests/fixtures/panes/agy-bg-task.txt"), "utf8");
+	const { runner, calls } = fakeRunner({ sendState: "done", readOutput: bgPane });
+	const out: string[] = [];
+	const err: string[] = [];
+	const code = await runSpawn(["--agent", "agy-coder", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1", "--json"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: (l) => out.push(l),
+		err: (l) => err.push(l),
+	});
+	expect(code).toBe(0);
+	expect(calls.some((c) => c.op === "stop")).toBe(false);
+	expect(readSweepPanes(cfg)).toEqual({ "w1:p42": { name: "agy-coder", ts: expect.any(Number), run: expect.any(Number) } });
+	expect(JSON.parse(out.at(-1)!)).toMatchObject({ ok: true, status: "working", keptPane: true, paneId: "w1:p42" });
+	expect(err.some((l) => l.includes("still running a background task in pane w1:p42"))).toBe(true);
+});
+
 test("neurastream spawn: --no-wait leaves pane open; blocked state exits 1", async () => {
 	// --no-wait keeps pane open and skips read/stop
 	const cfgAsync = setupSandbox();
@@ -572,6 +630,27 @@ test("neurastream spawn: a recorded pane still blocked is kept by the sweep", as
 	expect(JSON.parse(out.at(-1)!)).toEqual({ ok: true, closed: [], kept: ["w1:p42"] });
 	expect(calls.map((c) => c.op)).toEqual(["start", "send", "wait", "list"]);
 	expect(readSweepPanes(cfg)).toEqual({ "w1:p42": { name: "omp-coder", ts: expect.any(Number), run: expect.any(Number) } });
+});
+
+test("neurastream spawn: sweep keeps an agy helper whose pane shows running tasks and clears ended", async () => {
+	const cfg = setupSandbox();
+	const bgPane = readFileSync(join(REPO, "tests/fixtures/panes/agy-bg-task.txt"), "utf8");
+	writeFileSync(join(STATE, "spawn-sweep-panes.json"), JSON.stringify({ "w1:p42": { name: "agy-coder", ts: 1, ended: 0 } }));
+	const { runner, calls } = fakeRunner({
+		agents: [{ name: "agy-coder", kind: "agy", paneId: "w1:p42", state: "done", cwd: TOY }],
+		readOutput: bgPane,
+	});
+	const out: string[] = [];
+	const sweepCode = await runSpawn(["sweep", "--json"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: (l) => out.push(l),
+		err: () => {},
+	});
+	expect(sweepCode).toBe(0);
+	expect(JSON.parse(out.at(-1)!)).toEqual({ ok: true, closed: [], kept: ["w1:p42"] });
+	expect(calls.some((c) => c.op === "stop")).toBe(false);
+	expect(readSweepPanes(cfg)).toEqual({ "w1:p42": { name: "agy-coder", ts: 1 } });
 });
 
 test("neurastream spawn: an unsent --no-wait brief gets exactly one Enter and then records", async () => {

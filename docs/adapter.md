@@ -214,6 +214,7 @@ The user picks it with `harness: <name>` in the config (default `omp`; an unknow
 | topic index model call | `complete(req)` on the adapter facade (`ompComplete` in `src/adapters/omp/launch.ts` for omp): one call, no tools, no session, the harness's own login; `req` is `{ model, system, prompt, maxTokens }`, the result `{ text, usage: { prompt_tokens, completion_tokens } }` | return a rejected promise: `recall topics` prints `topics: fail` and the log stays unindexed |
 | runner subagent launch spec | `subagentLaunchSpec?(profile)` returns `{ kind, args, env? }` for `neurastream spawn` | falls back to `{ kind: profile.harness, args: profile.args, env: profile.env }` |
 | native hook translator | `handleHook?(event, stdinText, cfg, env)` translates harness hook stdin/stdout (`neurastream adapter hook <name> <event>`) | CLI exits 2 naming the unsupported harness |
+| background work after the turn ends | `paneBusy?(paneText)` tests the footer only for the harness's own running background work (agy `· N task(s)`, claude `N shell`); the wake, the done-pane sweep and a waited spawn then read the helper as `working` | omit it: an ended turn reads as done |
 
 Nothing else. Queue files, blockers, score events, and config are core.
 

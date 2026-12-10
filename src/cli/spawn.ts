@@ -3,7 +3,7 @@
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { allAdapters, getAdapter, type HarnessAdapter } from "../adapters/index.ts";
+import { allAdapters, getAdapter, helperBusy, type HarnessAdapter } from "../adapters/index.ts";
 import { MultiRunSource } from "../core/adapter.ts";
 import { nowSec } from "../core/clock.ts";
 import { ConfigError, loadConfig, type Config } from "../core/config.ts";
@@ -321,7 +321,11 @@ async function runSweep(args: string[], cfg: Config, deps: Required<SpawnDeps>):
 	}
 	try {
 		const runner = deps.getRunner(base.runnerName);
-		const { closed, kept } = await sweepDoneSpawns(cfg, { list: () => runner.list(), stop: (paneId) => runner.stop(paneId) });
+		const { closed, kept } = await sweepDoneSpawns(cfg, {
+			list: () => runner.list(),
+			stop: (paneId) => runner.stop(paneId),
+			busy: helperBusy(runner),
+		});
 		if (base.json) deps.out(JSON.stringify({ ok: true, closed, kept }));
 		else {
 			deps.out(closed.length > 0 ? `closed ${closed.length}: ${closed.join(", ")}` : "no done panes");
@@ -577,6 +581,12 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 	let failoverFrom: string | undefined;
 
 	for (let attempt = 0; attempt < 2; attempt++) {
+		if (!Object.hasOwn(cfg.spawn.profiles, currentAgent)) {
+			const reason = `spawn: no spawn profile "${currentAgent}" in spawn.profiles (config.yml): add one with its model, or pick a profiled agent`;
+			if (parsed.json) deps.out(JSON.stringify({ ok: false, allow: false, reason }));
+			else deps.err(reason);
+			return 2;
+		}
 		const agentId = sanitizeAgentName(parsed.name ?? currentAgent);
 		let handle: SpawnHandle | null = null;
 		let profile: SpawnProfile | null = null;
@@ -586,6 +596,17 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 		let run: number | undefined;
 		let outcome: { exit: number; final: boolean } = { exit: 1, final: false };
 		let sweepOwnsPane = false;
+		const handoffPaneToSweep = (detail: string): void => {
+			if (!handle) return;
+			keepPane = true;
+			try {
+				recordSweepPane(cfg, handle.paneId, handle.name, Date.now(), run);
+			} catch {
+				// a failed record just leaves the pane hand-stoppable
+			}
+			sweepOwnsPane = true;
+			deps.err(`spawn: ${handle.name} ${detail}`);
+		};
 
 		try {
 			profile = resolveSpawnProfile(currentAgent, cfg, {
@@ -689,12 +710,17 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 			}
 
 			const blocked = sent.state === "blocked";
+			const rawStatus = sent.state ?? "done";
+			const stillBusy = !rateLimitHit && (rawStatus === "idle" || rawStatus === "done") && (await helperBusy(activeRunner)(handle));
+			const status = stillBusy ? "working" : rawStatus;
 			const failed = blocked || rateLimitHit;
 			outcome = { exit: failed ? 1 : 0, final: !failed && output.trim() !== "" };
-			if (blocked && !rateLimitHit) {
+			if (stillBusy) {
+				handoffPaneToSweep(`still running a background task in pane ${handle.paneId}; pane kept, Main is woken when it is done`);
+			} else if (blocked && !rateLimitHit) {
 				keepPane = true;
 			}
-			const reviewNote = !failed ? reviewSpawnEnd(agentId, cfg) : null;
+			const reviewNote = !failed && !stillBusy ? reviewSpawnEnd(agentId, cfg) : null;
 			if (parsed.json) {
 				deps.out(
 					JSON.stringify({
@@ -709,14 +735,14 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 						...(failoverFrom ? { failoverFrom } : {}),
 						runner: resolvedProfile.runner,
 						paneId: handle.paneId,
-						status: sent.state ?? "done",
+						status,
 						keptPane: keepPane,
 						output,
 					}),
 				);
 			} else {
 				if (output.trim() !== "") deps.out(output.replace(/\n$/, ""));
-				else deps.out(`${handle.name} finished (${sent.state ?? "done"})`);
+				else deps.out(`${handle.name} finished (${status})`);
 				if (reviewNote) deps.err(reviewNote);
 				if (rateLimitHit) deps.err(`spawn: ${handle.name} hit rate limit`);
 				else if (blocked) deps.err(`spawn: ${handle.name} is blocked and requires input`);
@@ -727,14 +753,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 			// A wait that times out says nothing about the helper: it is usually still working.
 			// Closing its pane would kill the run, so keep it and hand it to the done-pane sweep.
 			if (waitingOnHelper && handle && /failed \[timeout\]/.test(msg)) {
-				keepPane = true;
-				try {
-					recordSweepPane(cfg, handle.paneId, handle.name, Date.now(), run);
-				} catch {
-					// a failed record just leaves the pane hand-stoppable
-				}
-				sweepOwnsPane = true;
-				deps.err(`spawn: ${handle.name} still running in pane ${handle.paneId} after the wait timeout; pane kept, the sweep closes it when done`);
+				handoffPaneToSweep(`still running in pane ${handle.paneId} after the wait timeout; pane kept, the sweep closes it when done`);
 			}
 			const eventNow = nowSec();
 			const rateLimitHit = profile ? maybeRecordSpawnRateLimit(cfg, profile.agent, msg, eventNow) : false;

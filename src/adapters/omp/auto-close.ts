@@ -12,10 +12,11 @@ import { appendFileSync, closeSync, mkdirSync, openSync } from "node:fs";
 import { join } from "node:path";
 import type { Config } from "../../core/config.ts";
 import * as q from "../../core/queue/lib.ts";
-import { readSweepPanes, stuckHelperWakes, type PaneWakeState } from "../../core/spawn-panes.ts";
+import { readSweepPanes, stuckHelperWakes, type HelperBusyCheck, type PaneWakeState } from "../../core/spawn-panes.ts";
 import type { RunnerAgentInfo } from "../../core/runner.ts";
 import { getRunner } from "../../runners/index.ts";
 import { defaultListLivePanes, type LivePaneInfo } from "../hook-bridge.ts";
+import { helperBusy } from "../index.ts";
 import { adapterLog } from "./launch.ts";
 import type { ExtensionHost } from "./types.ts";
 import { PACKAGE_ROOT } from "./package-root.ts";
@@ -138,10 +139,11 @@ export async function wakeStuckHelpers(
 	cfg: Config,
 	list: () => Promise<RunnerAgentInfo[]> = () => getRunner(cfg.spawn.default_runner).list(),
 	states: Map<string, PaneWakeState> = wakeStates,
+	busy: HelperBusyCheck = (row) => helperBusy(getRunner(cfg.spawn.default_runner))(row),
 ): Promise<void> {
 	try {
 		const panes = readSweepPanes(cfg);
-		const { wakes, next } = await stuckHelperWakes(panes, Object.fromEntries(states), list);
+		const { wakes, next } = await stuckHelperWakes(panes, Object.fromEntries(states), list, busy);
 		states.clear();
 		for (const [paneId, state] of Object.entries(next)) states.set(paneId, state);
 		for (const w of wakes) pi.sendUserMessage(w.text);

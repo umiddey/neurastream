@@ -542,4 +542,9 @@ export const claudeAdapter: HarnessAdapter = {
 		subagentLaunchSpecFrom("claude", profile, true, skipPermissionsArgs(profile.args)),
 	prepareSubagentCwd: ensureClaudeTrustedDir,
 	handleHook: handleClaudeHook,
+	paneBusy(paneText: string): boolean {
+		const lines = paneText.split(/\r?\n/).filter((l) => l.trim() !== "");
+		const footer = lines.at(-1) ?? "";
+		return /(?:^|·)\s*[1-9]\d*\s+shells?\s*(?:·|$)/.test(footer);
+	},
 };

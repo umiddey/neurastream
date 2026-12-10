@@ -320,6 +320,7 @@ test("E2E flow 1: omp Main spawns agy helper via herdr, blocks invalid spawns, a
 			"600000",
 		],
 		["agent", "read", "coder-gemini", "--source", "recent-unwrapped", "--format", "text"],
+		["agent", "read", "w1:p101", "--source", "visible", "--format", "text"],
 		["pane", "close", "w1:p101"],
 	]);
 

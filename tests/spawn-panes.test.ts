@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Config } from "../src/core/config.ts";
 import type { RunnerAgentInfo } from "../src/core/runner.ts";
+import { readPlanReviews, recordReviewSpawn } from "../src/core/guards/review.ts";
 import { readSweepPanes, recordSweepPane, SWEEP_ENDED_GRACE_MS, sweepDoneSpawns, sweepPanesFile, type SweepSeams } from "../src/core/spawn-panes.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "ns-spawn-panes-"));
@@ -230,4 +231,25 @@ test("a pane that goes back to working keeps its run field", async () => {
 	await sweepDoneSpawns(cfg, seams([agent("w1:p5", "helper", "working")], stopped), T0 + 1);
 	expect(stopped).toEqual([]);
 	expect(readSweepPanes(cfg)).toEqual({ "w1:p5": { name: "helper", ts: 1, run: 10 } });
+});
+
+test("a review spawn whose turn ends during the sweep records its PLAN REVIEW verdict", async () => {
+	const { cfg, state } = sandbox();
+	const plan = join(state, "plan.md");
+	const before = "# Plan\n\n## Progress\nStatus: open\n";
+	writeFileSync(plan, before);
+	recordReviewSpawn("rev1", plan, cfg.paths);
+	const passEntry = "\n- PLAN REVIEW: PASS — redundant: none — inefficient: none — insecure: none — MRs: none\n  Findings: none\n";
+	writeFileSync(plan, before + passEntry);
+	recordSweepPane(cfg, "w1:p5", "rev1", T0);
+	const stopped: string[] = [];
+	const list = [agent("w1:p5", "rev1", "done")];
+	await sweepDoneSpawns(cfg, seams(list, stopped), T0);
+	expect(stopped).toEqual([]);
+	expect(readPlanReviews(cfg.paths)[plan]).toMatchObject({ verdict: "PASS", by: "rev1" });
+	const reviewsFile = join(state, "plan-reviews.json");
+	const reviewsBeforeSecondSweep = readFileSync(reviewsFile, "utf8");
+	await sweepDoneSpawns(cfg, seams(list, stopped), LATER);
+	expect(stopped).toEqual(["w1:p5"]);
+	expect(readFileSync(reviewsFile, "utf8")).toBe(reviewsBeforeSecondSweep);
 });

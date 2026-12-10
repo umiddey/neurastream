@@ -6,6 +6,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Config } from "./config.ts";
+import { reviewSpawnEnd } from "./guards/review.ts";
 import type { AgentLifecycleState, RunnerAgentInfo } from "./runner.ts";
 import { endRunRow } from "./oc-run.ts";
 import { withFileLock, writeAtomicSync } from "./file-lock.ts";
@@ -66,10 +67,30 @@ export function recordSweepPane(cfg: Config, paneId: string, name: string, now: 
 	});
 }
 
+/** Predicate returning true when a pane whose turn ended is still running its own background work. */
+export type HelperBusyCheck = (row: Pick<RunnerAgentInfo, "kind" | "paneId">) => Promise<boolean>;
+
+/**
+ * Resolves a listed pane's effective lifecycle state, treating an ended turn (`idle`/`done`)
+ * with running background work (`busy(row) === true`) as `"working"`.
+ *
+ * Args:
+ *     row (RunnerAgentInfo): Listed runner row for the pane
+ *     busy (HelperBusyCheck): Optional background-work predicate
+ *
+ * Returns:
+ *     Promise<AgentLifecycleState>: Effective lifecycle state
+ */
+async function endedTurn(row: RunnerAgentInfo, busy?: HelperBusyCheck): Promise<AgentLifecycleState> {
+	if ((row.state === "idle" || row.state === "done") && (await busy?.(row))) return "working";
+	return row.state;
+}
+
 /** Runner seams for `sweepDoneSpawns`, so tests never touch a live daemon. */
 export interface SweepSeams {
 	list: () => Promise<RunnerAgentInfo[]>;
 	stop: (paneId: string) => Promise<void>;
+	busy?: HelperBusyCheck;
 }
 
 /** Per-entry sweep verdict, decided in parallel (panes are independent) then folded below; `entry` is a changed entry to write back. */
@@ -80,11 +101,13 @@ type SweepVerdict = { paneId: string; verdict: "prune" | "keep" | "closed"; entr
  * `idle` is an ended turn because recording happens only after a confirmed pick-up) for at least
  * SWEEP_ENDED_GRACE_MS, and whose listed name still equals the stored name (a reused paneId drops
  * the stale entry and keeps the pane). The first ended reading only stamps `ended`; any other state
- * clears it. `working`/`blocked`/`unknown` and unlisted panes are never touched. An empty list does
+ * clears it. An ended turn whose optional `busy` check returns true counts as `working` (so its
+ * `ended` stamp clears and it is kept). `working`/`blocked`/`unknown` and unlisted panes are never touched. An empty list does
  * nothing — no stops, no write, entries kept — because a runner's `list()` also returns `[]` when
  * `.result.agents` is missing, and pruning then would wipe the allow-list. A failed stop keeps that
  * pane and its entry; the rest continue. One locked write, only when something changed. Every
- * dropped entry that carries a `run` ends its spawn's oc-runs row.
+ * dropped entry that carries a `run` ends its spawn's oc-runs row. When a turn reads ended, it
+ * also calls `reviewSpawnEnd` so a review spawn with no edit hook records its verdict.
  */
 export async function sweepDoneSpawns(cfg: Config, seams: SweepSeams, now = Date.now()): Promise<{ closed: string[]; kept: string[] }> {
 	const closed: string[] = [];
@@ -96,10 +119,16 @@ export async function sweepDoneSpawns(cfg: Config, seams: SweepSeams, now = Date
 		Object.entries(panes).map(async ([paneId, entry]): Promise<SweepVerdict> => {
 			const listed = agents.find((a) => a.paneId === paneId);
 			if (!listed || listed.name !== entry.name) return { paneId, verdict: "prune" }; // hand-closed, or a reused paneId
-			if (listed.state !== "done" && listed.state !== "idle") {
+			const effectiveState = await endedTurn(listed, seams.busy);
+			if (effectiveState !== "done" && effectiveState !== "idle") {
 				const working: SweepPaneEntry = { name: entry.name, ts: entry.ts };
 				if (entry.run !== undefined) working.run = entry.run;
 				return entry.ended === undefined ? { paneId, verdict: "keep" } : { paneId, verdict: "keep", entry: working };
+			}
+			try {
+				reviewSpawnEnd(entry.name, cfg);
+			} catch {
+				// no ledger write may fail a sweep
 			}
 			if (entry.ended === undefined) return { paneId, verdict: "keep", entry: { ...entry, ended: now } };
 			if (now - entry.ended < SWEEP_ENDED_GRACE_MS) return { paneId, verdict: "keep" };
@@ -167,7 +196,8 @@ export interface HelperWake {
  * wiring and the per-session in-memory dedupe map. Rules: `list()` is called once and a throw
  * propagates (the caller catches); an EMPTY list is a no-op returning `prev` untouched (the
  * no-prune rule — a runner's `list()` also returns `[]` when `.result.agents` is missing); a row
- * missing or carrying a different name reads "gone" (the paneId-reuse rule); a wake fires when the
+ * missing or carrying a different name reads "gone" (the paneId-reuse rule); an ended turn whose
+ * optional `busy` check returns true reads `"working"` (no wake); a wake fires when the
  * current state is wake-worthy AND differs from `prev[paneId]`, so the first observation wakes and
  * an unchanged state never re-nags, while blocked -> working -> blocked re-fires. `next` records
  * every observed pane's state and drops keys no longer recorded.
@@ -176,14 +206,20 @@ export async function stuckHelperWakes(
 	panes: Record<string, SweepPaneEntry>,
 	prev: Record<string, PaneWakeState>,
 	list: () => Promise<RunnerAgentInfo[]>,
+	busy?: HelperBusyCheck,
 ): Promise<{ wakes: HelperWake[]; next: Record<string, PaneWakeState> }> {
 	const agents = await list();
 	if (agents.length === 0) return { wakes: [], next: prev };
+	const resolved = await Promise.all(
+		Object.entries(panes).map(async ([paneId, entry]) => {
+			const row = agents.find((a) => a.paneId === paneId);
+			const current: PaneWakeState = !row || row.name !== entry.name ? "gone" : await endedTurn(row, busy);
+			return { paneId, entry, current };
+		}),
+	);
 	const next: Record<string, PaneWakeState> = {};
 	const wakes: HelperWake[] = [];
-	for (const [paneId, entry] of Object.entries(panes)) {
-		const row = agents.find((a) => a.paneId === paneId);
-		const current: PaneWakeState = !row || row.name !== entry.name ? "gone" : row.state;
+	for (const { paneId, entry, current } of resolved) {
 		next[paneId] = current;
 		if (
 			(current === "blocked" || current === "idle" || current === "done" || current === "gone") &&
