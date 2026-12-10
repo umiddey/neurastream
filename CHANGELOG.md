@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.52
+
+### Fixed
+
+- `queue-check` now finds a `## Reuse` citation under the plan's `Worktree:` path as well as under its repo. Before, a plan kept in a bare repo (no files on disk) always got "reuse citation does not exist" for files that exist in its worktree. Example: a GateForge plan citing `packages/witness/src/witness/api-settlement.ts`.
+
 ## 0.3.51
 
 ### Fixed
