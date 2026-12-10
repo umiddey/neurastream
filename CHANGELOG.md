@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.54
+
+### Fixed
+
+- The team server's 413 "body too large" reply now says `connection: close`. It refuses an oversized body without reading it, so a client that reused the same connection sent its next request after those unread bytes and got 431. Example: the macOS CI run of tests/team-server.test.ts got 431 instead of 200 for the 256 KB plan right after the 1 MB refusal.
+
 ## 0.3.53
 
 ### Fixed
