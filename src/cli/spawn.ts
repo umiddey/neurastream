@@ -3,7 +3,7 @@
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { allAdapters, getAdapter, type HarnessAdapter } from "../adapters/index.ts";
+import { allAdapters, getAdapter, helperBusy, type HarnessAdapter } from "../adapters/index.ts";
 import { MultiRunSource } from "../core/adapter.ts";
 import { nowSec } from "../core/clock.ts";
 import { ConfigError, loadConfig, type Config } from "../core/config.ts";
@@ -321,7 +321,11 @@ async function runSweep(args: string[], cfg: Config, deps: Required<SpawnDeps>):
 	}
 	try {
 		const runner = deps.getRunner(base.runnerName);
-		const { closed, kept } = await sweepDoneSpawns(cfg, { list: () => runner.list(), stop: (paneId) => runner.stop(paneId) });
+		const { closed, kept } = await sweepDoneSpawns(cfg, {
+			list: () => runner.list(),
+			stop: (paneId) => runner.stop(paneId),
+			busy: helperBusy(runner),
+		});
 		if (base.json) deps.out(JSON.stringify({ ok: true, closed, kept }));
 		else {
 			deps.out(closed.length > 0 ? `closed ${closed.length}: ${closed.join(", ")}` : "no done panes");
