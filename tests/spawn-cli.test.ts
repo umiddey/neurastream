@@ -368,6 +368,39 @@ test("neurastream spawn: refuses unallowed agent or missing plan with exit 2 bef
 	expect(calls).toHaveLength(0);
 });
 
+test("neurastream spawn: refuses an allowed agent with no spawn profile (exit 2, no runner call)", async () => {
+	const cfg = setupSandbox();
+	writeFileSync(SUBAGENTS, "## Allowed\n\n- `omp-coder`\n- `unprofiled`\n");
+	const { runner, calls } = fakeRunner();
+	const out: string[] = [];
+	const err: string[] = [];
+
+	const code = await runSpawn(["--agent", "unprofiled", "--plan", PLAN, "--brief", "Do P1"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: (l) => out.push(l),
+		err: (l) => err.push(l),
+	});
+	expect(code).toBe(2);
+	expect(err.join("\n")).toContain("unprofiled");
+	expect(err.join("\n")).toContain("spawn.profiles");
+	expect(calls).toHaveLength(0);
+
+	const jsonCode = await runSpawn(["--agent", "unprofiled", "--plan", PLAN, "--brief", "Do P1", "--json"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: (l) => out.push(l),
+		err: (l) => err.push(l),
+	});
+	expect(jsonCode).toBe(2);
+	const refusedJson = JSON.parse(out.at(-1)!) as { ok: boolean; allow: boolean; reason: string };
+	expect(refusedJson.ok).toBe(false);
+	expect(refusedJson.allow).toBe(false);
+	expect(refusedJson.reason).toContain("unprofiled");
+	expect(refusedJson.reason).toContain("spawn.profiles");
+	expect(calls).toHaveLength(0);
+});
+
 test("neurastream spawn: happy path runs start -> send(wait) -> read -> stop with subagent env", async () => {
 	const cfg = setupSandbox(`spawn:
   profiles:
