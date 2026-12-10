@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.48
+
+### Added
+
+- `score.hidden_models` (default `[]`): `agent-score board` leaves off every row whose model contains one of these words, case-insensitive. Example: `hidden_models: ["fable"]` drops `anthropic/claude-fable-5-2` from both tables; the history and the spawn gate stay as they were.
+
 ## 0.3.47
 
 ### Fixed

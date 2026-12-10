@@ -73,6 +73,15 @@ test("an empty ledger leaves accept points unchanged", () => {
 	expect(netOf(text, "MAIN")).toBeNull();
 });
 
+test("score.hidden_models leaves a banned model off the board, case-insensitively, and keeps the rest", () => {
+	const cfg = cfgOf("score:\n  hidden_models: [\"WORKER-MOD\"]\n");
+	accept(cfg, "WorkerA");
+	expect(netOf(board(cfg), "worker-model")).toBeNull();
+	const open = cfgOf();
+	accept(open, "WorkerA");
+	expect(netOf(board(open), "worker-model")).toBe(4);
+});
+
 test("a good label that never flipped does not lose accept points", () => {
 	const cfg = cfgOf();
 	accept(cfg, "WorkerA");
