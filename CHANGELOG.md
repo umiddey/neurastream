@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.49
+
+### Fixed
+
+- A helper that ended its turn while its own background work still runs (agy `· N task(s)`, claude `N shell` in the footer) no longer wakes Main as done, is no longer closed by the done-pane sweep, and is handed to the sweep instead of closed after a waited spawn. Example: `gfrel0271` running `npm test` as a task stays `working` until the task ends.
+- `neurastream spawn --agent <name>` refuses (exit 2) when `spawn.profiles` has no `<name>` instead of running the harness default model. Example: `--agent haiku-planner` with no profile ran Opus 5.5 (I-20261210-7).
+- A plan review spawned `--no-wait` on a harness with no plan-edit hook (agy) now records its verdict: the done-pane sweep records it when the reviewer's turn ends. Example: nswakerev's 09:45 PASS was lost and the review had to rerun waited (I-20261210-8).
+
 ## 0.3.48
 
 ### Added
