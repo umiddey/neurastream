@@ -189,7 +189,8 @@ export interface HelperWake {
  * wiring and the per-session in-memory dedupe map. Rules: `list()` is called once and a throw
  * propagates (the caller catches); an EMPTY list is a no-op returning `prev` untouched (the
  * no-prune rule — a runner's `list()` also returns `[]` when `.result.agents` is missing); a row
- * missing or carrying a different name reads "gone" (the paneId-reuse rule); a wake fires when the
+ * missing or carrying a different name reads "gone" (the paneId-reuse rule); an ended turn whose
+ * optional `busy` check returns true reads `"working"` (no wake); a wake fires when the
  * current state is wake-worthy AND differs from `prev[paneId]`, so the first observation wakes and
  * an unchanged state never re-nags, while blocked -> working -> blocked re-fires. `next` records
  * every observed pane's state and drops keys no longer recorded.
@@ -198,14 +199,20 @@ export async function stuckHelperWakes(
 	panes: Record<string, SweepPaneEntry>,
 	prev: Record<string, PaneWakeState>,
 	list: () => Promise<RunnerAgentInfo[]>,
+	busy?: HelperBusyCheck,
 ): Promise<{ wakes: HelperWake[]; next: Record<string, PaneWakeState> }> {
 	const agents = await list();
 	if (agents.length === 0) return { wakes: [], next: prev };
+	const resolved = await Promise.all(
+		Object.entries(panes).map(async ([paneId, entry]) => {
+			const row = agents.find((a) => a.paneId === paneId);
+			const current: PaneWakeState = !row || row.name !== entry.name ? "gone" : await endedTurn(row, busy);
+			return { paneId, entry, current };
+		}),
+	);
 	const next: Record<string, PaneWakeState> = {};
 	const wakes: HelperWake[] = [];
-	for (const [paneId, entry] of Object.entries(panes)) {
-		const row = agents.find((a) => a.paneId === paneId);
-		const current: PaneWakeState = !row || row.name !== entry.name ? "gone" : row.state;
+	for (const { paneId, entry, current } of resolved) {
 		next[paneId] = current;
 		if (
 			(current === "blocked" || current === "idle" || current === "done" || current === "gone") &&
