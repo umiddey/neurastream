@@ -66,10 +66,30 @@ export function recordSweepPane(cfg: Config, paneId: string, name: string, now: 
 	});
 }
 
+/** Predicate returning true when a pane whose turn ended is still running its own background work. */
+export type HelperBusyCheck = (row: Pick<RunnerAgentInfo, "kind" | "paneId">) => Promise<boolean>;
+
+/**
+ * Resolves a listed pane's effective lifecycle state, treating an ended turn (`idle`/`done`)
+ * with running background work (`busy(row) === true`) as `"working"`.
+ *
+ * Args:
+ *     row (RunnerAgentInfo): Listed runner row for the pane
+ *     busy (HelperBusyCheck): Optional background-work predicate
+ *
+ * Returns:
+ *     Promise<AgentLifecycleState>: Effective lifecycle state
+ */
+async function endedTurn(row: RunnerAgentInfo, busy?: HelperBusyCheck): Promise<AgentLifecycleState> {
+	if ((row.state === "idle" || row.state === "done") && (await busy?.(row))) return "working";
+	return row.state;
+}
+
 /** Runner seams for `sweepDoneSpawns`, so tests never touch a live daemon. */
 export interface SweepSeams {
 	list: () => Promise<RunnerAgentInfo[]>;
 	stop: (paneId: string) => Promise<void>;
+	busy?: HelperBusyCheck;
 }
 
 /** Per-entry sweep verdict, decided in parallel (panes are independent) then folded below; `entry` is a changed entry to write back. */
@@ -80,7 +100,8 @@ type SweepVerdict = { paneId: string; verdict: "prune" | "keep" | "closed"; entr
  * `idle` is an ended turn because recording happens only after a confirmed pick-up) for at least
  * SWEEP_ENDED_GRACE_MS, and whose listed name still equals the stored name (a reused paneId drops
  * the stale entry and keeps the pane). The first ended reading only stamps `ended`; any other state
- * clears it. `working`/`blocked`/`unknown` and unlisted panes are never touched. An empty list does
+ * clears it. An ended turn whose optional `busy` check returns true counts as `working` (so its
+ * `ended` stamp clears and it is kept). `working`/`blocked`/`unknown` and unlisted panes are never touched. An empty list does
  * nothing — no stops, no write, entries kept — because a runner's `list()` also returns `[]` when
  * `.result.agents` is missing, and pruning then would wipe the allow-list. A failed stop keeps that
  * pane and its entry; the rest continue. One locked write, only when something changed. Every
@@ -96,7 +117,8 @@ export async function sweepDoneSpawns(cfg: Config, seams: SweepSeams, now = Date
 		Object.entries(panes).map(async ([paneId, entry]): Promise<SweepVerdict> => {
 			const listed = agents.find((a) => a.paneId === paneId);
 			if (!listed || listed.name !== entry.name) return { paneId, verdict: "prune" }; // hand-closed, or a reused paneId
-			if (listed.state !== "done" && listed.state !== "idle") {
+			const effectiveState = await endedTurn(listed, seams.busy);
+			if (effectiveState !== "done" && effectiveState !== "idle") {
 				const working: SweepPaneEntry = { name: entry.name, ts: entry.ts };
 				if (entry.run !== undefined) working.run = entry.run;
 				return entry.ended === undefined ? { paneId, verdict: "keep" } : { paneId, verdict: "keep", entry: working };
