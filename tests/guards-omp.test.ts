@@ -417,6 +417,24 @@ console.log(JSON.stringify(out));
 	expect(out[5]).toBeUndefined(); // third idle stop in a row passes
 });
 
+test("a working herdr helper staffed on a plan keeps Main's stop allowed (I-20261211-1)", () => {
+	fresh();
+	const herdr = join(HOME, "fake-herdr");
+	writeFileSync(herdr, `#!/bin/sh\necho '{"result":{"agents":[{"pane_id":"w5:pK","name":"main"},{"pane_id":"w5:pC","name":"fep5","agent_status":"working"}]}}'\n`);
+	chmodSync(herdr, 0o755);
+	mkdirSync(STATE, { recursive: true });
+	writeFileSync(join(STATE, "staffing.json"), JSON.stringify({ [PLAN]: { names: ["fep5"], at: 1 } }));
+	const run = (env: NodeJS.ProcessEnv) =>
+		adapterRun(`${REGISTER}
+const ctx = ${MAIN_CTX};
+await h["tool_call"]({ toolName: "read", input: { path: ${JSON.stringify(join(TOY, "src/a.ts"))} }, toolCallId: "m1" }, ctx);
+console.log(JSON.stringify([await h["session_stop"]({}, ctx)]));
+`, env);
+	const herdrEnv = { ...envFor(), HERDR_ENV: "1", HERDR_PANE_ID: "w5:pK", HERDR_BIN_PATH: herdr };
+	expect(run(herdrEnv)[0]).toBeUndefined();
+	expect(reasonOf(run(envFor())[0])).toContain("keep working while the queue has items");
+});
+
 test("stop continuation turns keep the spin guard: the third idle stop passes despite the guard's own nudges", () => {
 	fresh();
 	const out = adapterRun(`${REGISTER}
