@@ -412,7 +412,7 @@ export function headerField(text: string, name: string): string | null {
  * in plan-edit's reuseMapWriteProblems — this function stays on the hot path, so it never reads
  * a graph or runs graphify.
  */
-function reuseProblems(repo: string, file: string, secs: Map<string, string>, reviewAgents: string[]): string[] {
+function reuseProblems(roots: string[], file: string, secs: Map<string, string>, reviewAgents: string[]): string[] {
 	if (!reviewAgents.length) return [];
 	const lines = items(secs.get("reuse") ?? "");
 	if (!lines.length)
@@ -424,15 +424,15 @@ function reuseProblems(repo: string, file: string, secs: Map<string, string>, re
 		for (const line of lines) {
 			const m = /checked:\s*`?([^`\s—]+):(\d+)(?:-\d+)?`?/.exec(line);
 			if (!m) probs.push(`reuse line without "checked: <path>:<line>": ${line.slice(0, 80)}`);
-			else if (!existsSync(path.resolve(repo, m[1]!))) probs.push(`reuse citation does not exist: ${m[1]}`);
+			else if (!roots.some((root) => existsSync(path.resolve(root, m[1]!)))) probs.push(`reuse citation does not exist: ${m[1]}`);
 		}
 		return probs;
 	}
-	return mapGateProblems(repo, lines, map, none);
+	return mapGateProblems(roots, lines, map, none);
 }
 
 /** Text half of the map gate (plan 20261122_1828_reuse_map P2a): shapes only, never a graphify run. */
-function mapGateProblems(repo: string, lines: string[], map: ParsedMapLine | null, none: ParsedNoneLine | null): string[] {
+function mapGateProblems(roots: string[], lines: string[], map: ParsedMapLine | null, none: ParsedNoneLine | null): string[] {
 	const probs: string[] = [];
 	if (map && none) probs.push("either a - map: line or a none-to-reuse line under ## Reuse, not both");
 	for (const line of lines) {
@@ -456,7 +456,7 @@ function mapGateProblems(repo: string, lines: string[], map: ParsedMapLine | nul
 			continue;
 		}
 		for (const c of citedQuotes(line)) {
-			if (!existsSync(path.resolve(repo, c.file))) probs.push(`reuse citation does not exist: ${c.file}`);
+			if (!roots.some((root) => existsSync(path.resolve(root, c.file)))) probs.push(`reuse citation does not exist: ${c.file}`);
 			if (matched) cited.add(normRel(c.file));
 		}
 	}
@@ -483,7 +483,10 @@ export function parsePlan(repo: string, file: string, text: string | null, block
 	const stamp = /^(\d{8}_\d{4})/.exec(path.basename(file))?.[1] ?? "";
 	if (stamp >= READ_CUTOVER && !items(secs.get("code read by main") ?? "").length)
 		errors.push(`missing or empty "## Code read by Main" section (plans stamped ${READ_CUTOVER} or later list each file they cite)`);
-	for (const problem of localPaths ? reuseProblems(repo, file, secs, reviewAgents) : []) errors.push(problem);
+	// Citations resolve under the repo or the plan's `Worktree:` (a bare repo has no files on disk).
+	const worktree = headerField(text, "Worktree");
+	const roots = worktree && path.isAbsolute(worktree) ? [repo, worktree] : [repo];
+	for (const problem of localPaths ? reuseProblems(roots, file, secs, reviewAgents) : []) errors.push(problem);
 	const known = new Set([...REQUIRED, "applies to", "background", "code read by main", "reuse"]);
 	for (const s of secs.keys()) if (!known.has(s)) errors.push(`unknown section "## ${s}" (allowed: ${[...known].join(", ")})`);
 	const status = statusOf(text);

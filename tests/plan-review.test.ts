@@ -56,6 +56,18 @@ test("a reuse line citing a nonexistent path is a problem", () => {
 	expect(p.errors.join("\n")).toMatch(/does not exist/);
 });
 
+test("a reuse citation that exists only under the plan's Worktree: is clean (bare repo has no files)", () => {
+	const wt = join(TMP, "wt");
+	mkdirSync(join(wt, "src"), { recursive: true });
+	writeFileSync(join(wt, "src/only-in-wt.ts"), "export const w = 1;\n");
+	const reuse = "## Reuse\n- new: gate — checked: src/only-in-wt.ts:1 — reuse: the worktree helper\n\n";
+	const file = join(REPO, "docs/plans", "20261029_0105_toy.md");
+	writeFileSync(file, fixturePlan({ reuse }).replace("Worktree: -", `Worktree: ${wt}`));
+	expect(parsed(file).errors.join("\n")).not.toMatch(/does not exist/);
+	writeFileSync(file, fixturePlan({ reuse }));
+	expect(parsed(file).errors.join("\n")).toMatch(/does not exist/);
+});
+
 test("a valid reuse line (including new: none) is clean", () => {
 	expect(parsed(planFile("20261029_0104")).errors).toEqual([]);
 });
