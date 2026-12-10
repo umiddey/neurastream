@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.50
+
+### Fixed
+
+- A helper whose working directory is reached through a symlink now gets its plan's blockers. Before, its resolved cwd (macOS: `/private/tmp/...`) did not match the plan's repo path as written (`/tmp/...`), so no plan covered the path and a `no-push` plan let `git push` through. Example: macOS CI's herdr-spawn-e2e flow 2 was red on main for this reason.
+
 ## 0.3.49
 
 ### Fixed

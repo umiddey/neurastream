@@ -595,8 +595,20 @@ export function repoRoot(p: string): string | null {
 	return gitTop(p)?.repo ?? null;
 }
 
+// Symlinks resolved on the longest existing prefix (macOS: /tmp → /private/tmp); a path not yet
+// written keeps its tail. A helper's cwd comes back resolved, the plan's paths as written.
+function realish(p: string): string {
+	const abs = path.resolve(p);
+	try {
+		return realpathSync(abs);
+	} catch {}
+	const up = path.dirname(abs);
+	return up === abs ? abs : path.join(realish(up), path.basename(abs));
+}
+
 function under(p: string, root: string): boolean {
-	return p === root || p.startsWith(`${root}/`);
+	const lex = (a: string, r: string): boolean => a === r || a.startsWith(`${r}/`);
+	return lex(p, root) || lex(realish(p), realish(root));
 }
 
 export function planCovers(plan: Plan, p: string, plans: Plan[] = []): boolean {
@@ -606,9 +618,10 @@ export function planCovers(plan: Plan, p: string, plans: Plan[] = []): boolean {
 	// worktree of the shared repo. Paths in the main checkout and in worktrees no open plan
 	// names stay covered as before (safe default).
 	const g = gitTop(p);
-	if (g && plans.some(o => o !== plan && o.status === "open" && o.worktree && o.worktree === g.top))
+	if (g && plans.some(o => o !== plan && o.status === "open" && o.worktree && realish(o.worktree) === realish(g.top)))
 		return plan.appliesTo.some(a => under(p, a)) || (!!plan.worktree && under(p, plan.worktree));
-	return under(p, plan.repo) || plan.appliesTo.some(a => under(p, a)) || (!!plan.worktree && under(p, plan.worktree)) || repoRoot(p) === plan.repo;
+	const repo = repoRoot(p);
+	return under(p, plan.repo) || plan.appliesTo.some(a => under(p, a)) || (!!plan.worktree && under(p, plan.worktree)) || (repo !== null && realish(repo) === realish(plan.repo));
 }
 
 export function planAt(p: string, plans: Plan[]): Plan | null {

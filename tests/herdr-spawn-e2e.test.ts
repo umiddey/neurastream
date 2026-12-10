@@ -4,7 +4,7 @@
 
 import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { allAdapters, getAdapter } from "../src/adapters/index.ts";
 import { MultiRunSource } from "../src/core/adapter.ts";
@@ -12,7 +12,11 @@ import { loadConfig, type Config } from "../src/core/config.ts";
 
 const REPO = join(import.meta.dir, "..");
 const CLI = join(REPO, "src/cli/main.ts");
-const TMP = mkdtempSync("/tmp/neurastream-home-herdr-e2e-");
+// The sandbox is reached through a symlink, as macOS reaches /tmp through /private/tmp: a helper's
+// cwd then comes back resolved while the plan's paths keep the link, and its blockers must still fire.
+const TMP_REAL = mkdtempSync("/tmp/neurastream-home-herdr-e2e-");
+const TMP = `${TMP_REAL}-link`;
+symlinkSync(TMP_REAL, TMP);
 
 const savedQueueEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith("QUEUE_")));
 for (const k of Object.keys(savedQueueEnv)) delete process.env[k];
@@ -20,7 +24,8 @@ for (const k of Object.keys(savedQueueEnv)) delete process.env[k];
 afterAll(() => {
 	for (const k of Object.keys(process.env)) if (k.startsWith("QUEUE_")) delete process.env[k];
 	Object.assign(process.env, savedQueueEnv);
-	rmSync(TMP, { recursive: true, force: true });
+	rmSync(TMP, { force: true });
+	rmSync(TMP_REAL, { recursive: true, force: true });
 });
 
 const PLAN_BODY = `# E2E Cross-Harness Plan
