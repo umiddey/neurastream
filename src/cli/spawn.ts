@@ -581,6 +581,12 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 	let failoverFrom: string | undefined;
 
 	for (let attempt = 0; attempt < 2; attempt++) {
+		if (!Object.hasOwn(cfg.spawn.profiles, currentAgent)) {
+			const reason = `spawn: no spawn profile "${currentAgent}" in spawn.profiles (config.yml): add one with its model, or pick a profiled agent`;
+			if (parsed.json) deps.out(JSON.stringify({ ok: false, allow: false, reason }));
+			else deps.err(reason);
+			return 2;
+		}
 		const agentId = sanitizeAgentName(parsed.name ?? currentAgent);
 		let handle: SpawnHandle | null = null;
 		let profile: SpawnProfile | null = null;
