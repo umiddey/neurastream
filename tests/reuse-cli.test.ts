@@ -113,11 +113,18 @@ exit 0
 	return bin;
 }
 
+/** The host PATH minus any dir holding a real `graphify`: a host install at the pinned version
+ * would otherwise answer --version once the sandbox's fake is removed, and no install would run. */
+const HOST_PATH = (process.env.PATH ?? "")
+	.split(":")
+	.filter((d) => d !== "" && !existsSync(join(d, "graphify")))
+	.join(":");
+
 function childEnv(h: string, bin: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
 	return {
 		...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("QUEUE_"))),
 		HOME: h,
-		PATH: `${bin}:${process.env.PATH ?? ""}`,
+		PATH: `${bin}:${HOST_PATH}`,
 		...extra,
 	};
 }
