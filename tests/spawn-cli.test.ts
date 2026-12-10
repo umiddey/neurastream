@@ -475,6 +475,26 @@ test("neurastream spawn: a send wait timeout keeps the still-working helper's pa
 	expect(readSweepPanes(cfg2)).toEqual({});
 });
 
+test("neurastream spawn: waited agy helper ending its turn with tasks running hands off to sweep instead of closing", async () => {
+	const cfg = setupSandbox(`spawn:\n  profiles:\n    agy-coder:\n      harness: agy\n`);
+	writeFileSync(SUBAGENTS, "## Allowed\n\n- `omp-coder`\n- `agy-coder`\n");
+	const bgPane = readFileSync(join(REPO, "tests/fixtures/panes/agy-bg-task.txt"), "utf8");
+	const { runner, calls } = fakeRunner({ sendState: "done", readOutput: bgPane });
+	const out: string[] = [];
+	const err: string[] = [];
+	const code = await runSpawn(["--agent", "agy-coder", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1", "--json"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: (l) => out.push(l),
+		err: (l) => err.push(l),
+	});
+	expect(code).toBe(0);
+	expect(calls.some((c) => c.op === "stop")).toBe(false);
+	expect(readSweepPanes(cfg)).toEqual({ "w1:p42": { name: "agy-coder", ts: expect.any(Number), run: expect.any(Number) } });
+	expect(JSON.parse(out.at(-1)!)).toMatchObject({ ok: true, status: "working", keptPane: true, paneId: "w1:p42" });
+	expect(err.some((l) => l.includes("still running a background task in pane w1:p42"))).toBe(true);
+});
+
 test("neurastream spawn: --no-wait leaves pane open; blocked state exits 1", async () => {
 	// --no-wait keeps pane open and skips read/stop
 	const cfgAsync = setupSandbox();
