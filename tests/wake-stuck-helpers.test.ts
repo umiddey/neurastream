@@ -5,9 +5,10 @@
 // prose. Every path is a sandbox under a tmp dir; no real home or queue is read.
 
 import { afterAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { helperBusy } from "../src/adapters/index.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
 import { checkInject, readWindow, writeWindow } from "../src/core/guards.ts";
 import { isOwnerProse, recordOwnerMessage } from "../src/core/guards/state.ts";
@@ -16,7 +17,7 @@ import { ownerLogFile } from "../src/core/owner-log.ts";
 import { cancelPendingPath } from "../src/core/queue/lib.ts";
 import { stuckHelperWakes, type PaneWakeState, type SweepPaneEntry } from "../src/core/spawn-panes.ts";
 import { ownerText } from "../src/core/rollover.ts";
-import type { AgentLifecycleState, RunnerAgentInfo } from "../src/core/runner.ts";
+import type { AgentLifecycleState, AgentRunner, RunnerAgentInfo } from "../src/core/runner.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "wake-stuck-helpers-"));
 const HOME = join(TMP, "home");
@@ -179,4 +180,21 @@ test("checkInject keeps the call window and counters and runs no flagCancel on a
 
 test("ownerText is undefined for a wake, so the D4 owner-correction path sees no prompt", async () => {
 	expect(ownerText(await cancelBait())).toBeUndefined();
+});
+
+test("agy helper with running tasks reads working (no wake), then wakes done once idle", async () => {
+	const bgPane = readFileSync(join(import.meta.dir, "fixtures/panes/agy-bg-task.txt"), "utf8");
+	const idlePane = readFileSync(join(import.meta.dir, "fixtures/panes/agy-idle.txt"), "utf8");
+	let paneText = bgPane;
+	const fakeRunner = {
+		read: async () => paneText,
+	} as unknown as AgentRunner;
+	const agyRow: RunnerAgentInfo = { name: "agy-coder", kind: "agy", paneId: "p1", state: "done" };
+	const first = await stuckHelperWakes({ p1: pane("agy-coder") }, {}, list([agyRow]), helperBusy(fakeRunner));
+	expect(first.wakes).toEqual([]);
+	expect(first.next).toEqual({ p1: "working" });
+	paneText = idlePane;
+	const second = await stuckHelperWakes({ p1: pane("agy-coder") }, first.next, list([agyRow]), helperBusy(fakeRunner));
+	expect(second.wakes.map((w) => w.state)).toEqual(["done"]);
+	expect(second.next).toEqual({ p1: "done" });
 });

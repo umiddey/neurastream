@@ -574,6 +574,27 @@ test("neurastream spawn: a recorded pane still blocked is kept by the sweep", as
 	expect(readSweepPanes(cfg)).toEqual({ "w1:p42": { name: "omp-coder", ts: expect.any(Number), run: expect.any(Number) } });
 });
 
+test("neurastream spawn: sweep keeps an agy helper whose pane shows running tasks and clears ended", async () => {
+	const cfg = setupSandbox();
+	const bgPane = readFileSync(join(REPO, "tests/fixtures/panes/agy-bg-task.txt"), "utf8");
+	writeFileSync(join(STATE, "spawn-sweep-panes.json"), JSON.stringify({ "w1:p42": { name: "agy-coder", ts: 1, ended: 0 } }));
+	const { runner, calls } = fakeRunner({
+		agents: [{ name: "agy-coder", kind: "agy", paneId: "w1:p42", state: "done", cwd: TOY }],
+		readOutput: bgPane,
+	});
+	const out: string[] = [];
+	const sweepCode = await runSpawn(["sweep", "--json"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: (l) => out.push(l),
+		err: () => {},
+	});
+	expect(sweepCode).toBe(0);
+	expect(JSON.parse(out.at(-1)!)).toEqual({ ok: true, closed: [], kept: ["w1:p42"] });
+	expect(calls.some((c) => c.op === "stop")).toBe(false);
+	expect(readSweepPanes(cfg)).toEqual({ "w1:p42": { name: "agy-coder", ts: 1 } });
+});
+
 test("neurastream spawn: an unsent --no-wait brief gets exactly one Enter and then records", async () => {
 	const cfg = setupSandbox();
 	const { runner, calls } = fakeRunner({ waitStates: ["idle", "working"], withKeys: true });
