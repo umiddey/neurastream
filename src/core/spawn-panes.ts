@@ -6,6 +6,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Config } from "./config.ts";
+import { reviewSpawnEnd } from "./guards/review.ts";
 import type { AgentLifecycleState, RunnerAgentInfo } from "./runner.ts";
 import { endRunRow } from "./oc-run.ts";
 import { withFileLock, writeAtomicSync } from "./file-lock.ts";
@@ -105,7 +106,8 @@ type SweepVerdict = { paneId: string; verdict: "prune" | "keep" | "closed"; entr
  * nothing — no stops, no write, entries kept — because a runner's `list()` also returns `[]` when
  * `.result.agents` is missing, and pruning then would wipe the allow-list. A failed stop keeps that
  * pane and its entry; the rest continue. One locked write, only when something changed. Every
- * dropped entry that carries a `run` ends its spawn's oc-runs row.
+ * dropped entry that carries a `run` ends its spawn's oc-runs row. When a turn reads ended, it
+ * also calls `reviewSpawnEnd` so a review spawn with no edit hook records its verdict.
  */
 export async function sweepDoneSpawns(cfg: Config, seams: SweepSeams, now = Date.now()): Promise<{ closed: string[]; kept: string[] }> {
 	const closed: string[] = [];
@@ -122,6 +124,11 @@ export async function sweepDoneSpawns(cfg: Config, seams: SweepSeams, now = Date
 				const working: SweepPaneEntry = { name: entry.name, ts: entry.ts };
 				if (entry.run !== undefined) working.run = entry.run;
 				return entry.ended === undefined ? { paneId, verdict: "keep" } : { paneId, verdict: "keep", entry: working };
+			}
+			try {
+				reviewSpawnEnd(entry.name, cfg);
+			} catch {
+				// no ledger write may fail a sweep
 			}
 			if (entry.ended === undefined) return { paneId, verdict: "keep", entry: { ...entry, ended: now } };
 			if (now - entry.ended < SWEEP_ENDED_GRACE_MS) return { paneId, verdict: "keep" };
