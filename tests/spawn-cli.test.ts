@@ -91,6 +91,9 @@ function setupSandbox(extraYaml = ""): Config {
 		chmodSync(join(AGENT_DIR, "blockers", b), 0o755);
 	}
 	const cfgPath = join(AGENT_DIR, "config.yml");
+	const defaultSpawn = /^\s*spawn:/m.test(extraYaml)
+		? ""
+		: `spawn:\n  profiles:\n    omp-coder:\n      harness: omp\n`;
 	writeFileSync(
 		cfgPath,
 		`paths:
@@ -114,7 +117,7 @@ guards:
 review:
   agents: []
   plan: false
-${extraYaml}
+${defaultSpawn}${extraYaml}
 `,
 	);
 	spawnSync("git", ["init", "-q"], { cwd: TOY });
@@ -386,8 +389,10 @@ test("neurastream spawn: refuses an allowed agent with no spawn profile (exit 2,
 	expect(err.join("\n")).toContain("spawn.profiles");
 	expect(calls).toHaveLength(0);
 
+	const cfgJson = setupSandbox();
+	writeFileSync(SUBAGENTS, "## Allowed\n\n- `omp-coder`\n- `unprofiled`\n");
 	const jsonCode = await runSpawn(["--agent", "unprofiled", "--plan", PLAN, "--brief", "Do P1", "--json"], {
-		loadConfig: () => cfg,
+		loadConfig: () => cfgJson,
 		getRunner: () => runner,
 		out: (l) => out.push(l),
 		err: (l) => err.push(l),
