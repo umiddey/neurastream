@@ -66,6 +66,11 @@ function json(body: unknown, status: number): Response {
 	return Response.json(body, { status });
 }
 
+/** 413 for a body left unread: `connection: close` stops the client reusing a socket that still holds that body. */
+function bodyTooLarge(): Response {
+	return Response.json({ error: "body too large" }, { status: 413, headers: { connection: "close" } });
+}
+
 function relPathOk(relPath: string): boolean {
 	if (!relPath || relPath.startsWith("/") || relPath.includes("\\") || relPath.includes("\0")) return false;
 	return relPath.split("/").every(seg => seg !== "" && seg !== "..");
@@ -627,7 +632,7 @@ export function startTeamServer(opts: TeamServerOptions): TeamServer {
 	/** Head of every POST and DELETE in P2c, in the claim routes' order: body size, write slot, role check (a refusal is audited, body not parsed). The caller parses the body when its route takes one. */
 	async function writeGate(req: Request, login: string, need: "admin" | "leader" | "member", refused: string): Promise<{ body: Uint8Array; now: number } | { res: Response }> {
 		const body = await readBody(req);
-		if (body === "too-big") return { res: json({ error: "body too large" }, 413) };
+		if (body === "too-big") return { res: bodyTooLarge() };
 		const now = clock();
 		if (!takeWriteSlot(login, now)) return { res: json({ error: "too many writes" }, 429) };
 		const allowed = need === "admin" ? login === config.admin : need === "leader" ? login === config.leader : true;
@@ -820,7 +825,7 @@ export function startTeamServer(opts: TeamServerOptions): TeamServer {
 		else if (req.method === "DELETE" && !beat) op = "release";
 		else return json({ error: "not found" }, 404);
 		const body = await readBody(req);
-		if (body === "too-big") return json({ error: "body too large" }, 413);
+		if (body === "too-big") return bodyTooLarge();
 		const now = clock();
 		if (!takeWriteSlot(login, now)) return json({ error: "too many writes" }, 429);
 		const fields = jsonObject(body);
@@ -900,7 +905,7 @@ export function startTeamServer(opts: TeamServerOptions): TeamServer {
 					if (pageResponse) return pageResponse;
 					if (!WRITE_METHOD[req.method] || planId === null || req.method !== "PUT") return json({ error: "not found" }, 404);
 					const body = await readBody(req);
-					if (body === "too-big") return json({ error: "body too large" }, 413);
+					if (body === "too-big") return bodyTooLarge();
 					const now = clock();
 					if (!takeWriteSlot(login, now)) return json({ error: "too many writes" }, 429);
 					let parsed: unknown;
