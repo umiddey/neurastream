@@ -79,6 +79,8 @@ export interface Config {
 		waste_weight: number;
 		/** queue-close refuses a complete plan with no agent-score event naming it. Default false. */
 		require_on_close: boolean;
+		/** The board leaves off rows whose model contains one of these, case-insensitive. Default []. */
+		hidden_models: string[];
 	};
 	ledger: {
 		default_hours: number;

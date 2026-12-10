@@ -58,6 +58,7 @@ score:
   waste_weight: 0           # rank multiplier for wasted-call rate (0 disables)
   min_hours: 0.05   # hours below this are not ranked
   require_on_close: false   # true = queue-close refuses a complete plan until agent-score has a record for it
+  hidden_models: []   # board leaves off rows whose model contains one of these (case-insensitive), e.g. a model the owner banned
 
 ledger:
   default_hours: 24   # the ledger's default window in hours
