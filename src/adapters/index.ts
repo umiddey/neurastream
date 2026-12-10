@@ -5,7 +5,7 @@
 
 import type { CompleteRequest, CompleteResult, DumpRef, LaunchOptions, OwnerTurn, RelatedTrace, RunSource, TaskResult, TraceRun, TraceSource } from "../core/adapter.ts";
 import type { Config } from "../core/config.ts";
-import type { SpawnProfile } from "../core/runner.ts";
+import type { AgentRunner, RunnerAgentInfo, SpawnProfile } from "../core/runner.ts";
 import type { ProviderStatus } from "../core/provider-state.ts";
 import type { Episode } from "../core/episodes.ts";
 import type { DumpParts, DumpTokens } from "../core/trace-bloat.ts";
@@ -61,6 +61,8 @@ export interface HarnessAdapter {
 	prepareSubagentCwd?(cwd: string, cfg: Config): void;
 	/** Optional native harness hook translator (`neurastream adapter hook <name> <event>`). */
 	handleHook?(event: string, stdinText: string, cfg: Config | undefined, env?: NodeJS.ProcessEnv): { code: number; stdout: string };
+	/** Returns true when visible pane text shows this harness's own background work still running. */
+	paneBusy?(paneText: string): boolean;
 }
 
 let adaptersCache: Record<string, HarnessAdapter> | null = null;
@@ -107,4 +109,26 @@ export function harnessBins(): Pick<HarnessAdapter, "name" | "bin">[] {
  */
 export function allAdapters(): HarnessAdapter[] {
 	return Object.values(adaptersMap());
+}
+
+/**
+ * Checks whether a listed runner pane is still running its harness's own background work.
+ *
+ * Args:
+ *     runner (AgentRunner): Runner used to read visible pane text when the adapter supports it
+ *
+ * Returns:
+ *     (row: Pick<RunnerAgentInfo, "kind" | "paneId">) => Promise<boolean>: Predicate returning true when busy or unreadable
+ */
+export function helperBusy(runner: AgentRunner): (row: Pick<RunnerAgentInfo, "kind" | "paneId">) => Promise<boolean> {
+	return async (row) => {
+		const adapter = allAdapters().find((a) => a.name === row.kind);
+		if (!adapter?.paneBusy) return false;
+		try {
+			return adapter.paneBusy(await runner.read(row.paneId, { source: "visible" }));
+		} catch {
+			// Unsure is never "done": keep the pane and suppress wake on read failure.
+			return true;
+		}
+	};
 }
