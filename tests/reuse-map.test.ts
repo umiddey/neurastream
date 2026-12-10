@@ -268,6 +268,18 @@ describe("P2b: readConfined", () => {
 		expect(found).toContain(realpathSync(wt));
 		expect(readConfined(join(wt, "src/a.ts"), found)).toBe("export const a = 1;\n");
 	});
+
+	test("a registered worktree is a root even when the plan's repo is flagged bare (no work tree to resolve)", () => {
+		const repo = sandboxRepo();
+		mkdirSync(join(repo, "docs/plans"), { recursive: true });
+		const wt = join(mkdtempSync(join(tmpdir(), "neurastream-reuse-wt-")), "wt");
+		roots.push(dirname(wt));
+		git(["worktree", "add", "-q", "-b", "wt-branch", wt], repo);
+		git(["config", "core.bare", "true"], repo);
+		const found = citeRoots(join(repo, "docs/plans"), []);
+		expect(found).toContain(realpathSync(wt));
+		expect(readConfined(join(wt, "src/a.ts"), found)).toBe("export const a = 1;\n");
+	});
 });
 
 describe("P2b: the query budget and the build-free freshness check", () => {

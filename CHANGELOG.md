@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.51
+
+### Fixed
+
+- A plan in a repo flagged `core.bare` (its files checked out next to a bare-style `.git`) can now cite files from the repo's worktrees in `## Reuse`. Before, `git rev-parse --show-toplevel` failed there, so no worktree counted as a citation root and the plan guard refused every `checked:` line with "outside … or not committed". Example: a planner in a worktree of such a repo could not cite the file it had just read.
+
 ## 0.3.50
 
 ### Fixed
