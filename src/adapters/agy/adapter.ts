@@ -658,4 +658,9 @@ export const agyAdapter: HarnessAdapter = {
 		subagentLaunchSpecFrom("agy", profile, true, skipPermissionsArgs(profile.args)),
 	prepareSubagentCwd: ensureAgyTrustedWorkspace,
 	handleHook: handleAgyHook,
+	paneBusy(paneText: string): boolean {
+		const lines = paneText.split(/\r?\n/).filter((l) => l.trim() !== "");
+		const footer = lines.at(-1) ?? "";
+		return /·\s*[1-9]\d*\s+task\(s\)/.test(footer);
+	},
 };
