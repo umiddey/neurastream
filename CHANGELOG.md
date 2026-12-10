@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.53
+
+### Fixed
+
+- The omp stop guard now counts working herdr helpers (spawned with `neurastream spawn`, named in staffing.json) as live subagents. Before, Main got "no subagent is running to wake you" while a helper worked, and was woken again and again (I-20261211-1). Example: `fep5` working in pane w5:pFC no longer triggers the nudge.
+
 ## 0.3.52
 
 ### Fixed
