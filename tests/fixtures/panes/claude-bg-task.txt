@@ -1,0 +1,59 @@
+❯ Start sleep 240 as a background job/task in your harness's own way, then end your turn without waiting. When it finishes, reply DONE.
+
+  Ran 1 shell command
+
+● Läuft im Hintergrund (sleep 240, Task blatuhu9h). Ich melde mich mit DONE, sobald er fertig ist.
+
+✻ Brewed for 7s · done 10:32 AM · 1 shell still running
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on · 1 shell · ↓ to manage

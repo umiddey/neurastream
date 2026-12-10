@@ -198,3 +198,25 @@ test("agy helper with running tasks reads working (no wake), then wakes done onc
 	expect(second.wakes.map((w) => w.state)).toEqual(["done"]);
 	expect(second.next).toEqual({ p1: "done" });
 });
+
+test("claude helper with running shell reads working (no wake), then wakes done once idle", async () => {
+	const bgPane = readFileSync(join(import.meta.dir, "fixtures/panes/claude-bg-task.txt"), "utf8");
+	const idlePane = readFileSync(join(import.meta.dir, "fixtures/panes/claude-idle.txt"), "utf8");
+	let paneText = bgPane;
+	const fakeRunner = {
+		read: async () => paneText,
+	} as unknown as AgentRunner;
+	const claudeRow: RunnerAgentInfo = { name: "claude-coder", kind: "claude", paneId: "p1", state: "done" };
+	const first = await stuckHelperWakes({ p1: pane("claude-coder") }, {}, list([claudeRow]), helperBusy(fakeRunner));
+	expect(first.wakes).toEqual([]);
+	expect(first.next).toEqual({ p1: "working" });
+	paneText = idlePane;
+	const second = await stuckHelperWakes(
+		{ p1: pane("claude-coder") },
+		first.next,
+		list([claudeRow]),
+		helperBusy(fakeRunner),
+	);
+	expect(second.wakes.map((w) => w.state)).toEqual(["done"]);
+	expect(second.next).toEqual({ p1: "done" });
+});
