@@ -33,11 +33,12 @@ import {
 	type QueryBudget,
 	type ReuseGraph,
 } from "../reuse-map.ts";
-import { plannerBody, plannerSpawnPlan, spawnNames } from "./planner.ts";
-import { codeReviewProblem, matchReviewSpawn, readReviewSpawns, recordReviews, REVIEW_LINE, REVIEW_LOOKALIKE } from "./review.ts";
+import { plannerBody, spawnNames } from "./planner.ts";
+import { codeReviewProblem, recordReviews, REVIEW_LINE, REVIEW_LOOKALIKE } from "./review.ts";
 import {
 	ALLOW,
 	findingsValue,
+	helperPlan,
 	heldProblem,
 	log,
 	MAIN_PLAN_FILE,
@@ -45,6 +46,7 @@ import {
 	newlyTicked,
 	newProgressEntries,
 	readMainReads,
+	readStaffingEntries,
 	type PlanEditDecision,
 } from "./state.ts";
 
@@ -93,11 +95,13 @@ function mainOnlyLines(text: string): string {
  */
 export function checkPlanEdit(e: PlanEditEvent, cfg: Config, graph: ReuseGraph = realGraphify): PlanEditDecision {
 	if (e.agent === "main") return checkMainPlan(e, cfg, graph);
+	// P1: one staffing.json read binds this sub (helperPlan); the planner and review rules below read its role.
+	const bound = helperPlan(e.agentId ?? "", readStaffingEntries(cfg.paths));
 	// planner mode P2 (b): the plan bound to this sub by its approved spawn (the `Planner role for`
 	// line) is the planner agent's to write — body freedom, but never the Main-only lines, and the
 	// header names its agent. Only while delegated: in main mode the spawn gate refused the
 	// Planner-role brief, and the plain Progress-only rule holds.
-	if (currentPlanner(cfg) === "delegated" && e.agentId !== undefined && plannerSpawnPlan(e.agentId, cfg.paths) === e.path) {
+	if (currentPlanner(cfg) === "delegated" && bound?.role === "planner" && bound.plans[0] === e.path) {
 		if (mainOnlyLines(e.after) !== mainOnlyLines(e.before)) {
 			log(cfg.paths.plan_guard_log, `RESTORE ${e.path} (planner wrote a Main-only line)`);
 			return {
@@ -156,11 +160,11 @@ export function checkPlanEdit(e: PlanEditEvent, cfg: Config, graph: ReuseGraph =
 			restore: { path: e.path, text: e.before },
 		};
 	}
-	if (e.agent === "sub" && newProgressEntries(e.before, e.after).some(b => REVIEW_LINE.test(b)) && matchReviewSpawn(readReviewSpawns(cfg.paths), e.agentId ?? "")?.spawn.plan !== e.path) {
+	if (e.agent === "sub" && newProgressEntries(e.before, e.after).some(b => REVIEW_LINE.test(b)) && !(bound?.role === "review" && bound.plans[0] === e.path)) {
 		log(cfg.paths.plan_guard_log, `RESTORE ${e.path} review line from a spawn that is not its named review spawn`);
 		return { allow: false, reason: `plan-guard: a PLAN REVIEW or CODE REVIEW line counts only from the named review spawn of ${e.path}; the file was restored.`, restore: { path: e.path, text: e.before } };
 	}
-	recordReviews(e, cfg);
+	recordReviews(e, cfg, bound);
 	return ALLOW;
 }
 

@@ -8,6 +8,9 @@ import { join } from "node:path";
 import type { ToolEvent } from "../src/core/adapter.ts";
 import { loadConfig, reloadingConfig } from "../src/core/config.ts";
 import { checkPlanEdit, checkSpawn, checkTool, reviewHash, reviewSpawnEnd } from "../src/core/guards.ts";
+import { nowSec } from "../src/core/clock.ts";
+import { recordReviewSpawn } from "../src/core/guards/review.ts";
+import { recordSpawns } from "../src/core/guards/state.ts";
 import type { CommandRunner } from "../src/core/mr-sweep.ts";
 import { queueCheck } from "../src/core/queue-check.ts";
 import { parsePlan, queueProblems, queueSummary, reviewAgentsProblem, type Plan } from "../src/core/queue/lib.ts";
@@ -152,7 +155,8 @@ function freshProgress(): void {
 function registerReviewer(): void {
 	mkdirSync(GSTATE, { recursive: true });
 	const text = readFileSync(LOCKED, "utf8");
-	writeFileSync(REVIEW_SPAWNS, JSON.stringify({ rev1: { plan: LOCKED, text, hash: reviewHash(text), verdicts: 0 } }));
+	writeFileSync(REVIEW_SPAWNS, JSON.stringify({ rev1: { plan: LOCKED, text, hash: reviewHash(text), verdicts: 0, at: nowSec() } }));
+	writeFileSync(join(GSTATE, "staffing.json"), JSON.stringify({ [LOCKED]: { names: ["rev1"], at: 1, roles: { rev1: "review" } } }));
 }
 
 /** A subagent edit adding `entry` as spawn `agentId`'s plan edit (the guard's record path); returns the decision. */
@@ -692,11 +696,10 @@ test("a review spawn may not read credentials or env files", () => {
 	}
 });
 
-test("a review spawn's suffixed sub agent id (rev1-2) keeps the review lock", () => {
+test("a suffixed sub agent id (rev1-2) is not the review spawn: the review lock does not apply", () => {
 	registerReviewer();
 	const d = checkTool(spawnedAs("task", { tasks: [] }, "rev1-2"), gcfg);
-	expect(d).toMatchObject({ allow: false });
-	expect(d.reason).toMatch(/review spawn/);
+	expect(String(d.reason ?? "")).not.toMatch(/review spawn/);
 });
 
 test("a review spawn may not read a configured notify secret outside the credential dirs", () => {
@@ -769,7 +772,7 @@ test("a review spawn that ends with no verdict tells Main and records nothing", 
 	rmSync(REVIEWS, { force: true });
 	registerReviewer();
 	expect(reviewSpawnEnd("rev1", gcfg)).toBe(`rev1 wrote no verdict on ${LOCKED}.`);
-	expect(reviewSpawnEnd("rev1-2", gcfg)).toBe(`rev1 wrote no verdict on ${LOCKED}.`);
+	expect(reviewSpawnEnd("rev1-2", gcfg)).toBeNull();
 	expect(reviewsNow()[LOCKED]).toBeUndefined();
 	expect(reviewSpawnEnd("worker-1", gcfg)).toBeNull();
 });
@@ -919,4 +922,100 @@ test("a review.shell_allow override is honoured (P7)", () => {
 	const d = revShell("git status --short", cfg);
 	expect(d).toMatchObject({ allow: false });
 	expect(d.reason).toMatch(/shell_allow/);
+});
+
+// --- P1 (plan 20261211_0144): one binding from staffing.json; review-spawns.json judges verdicts only ---
+const STAFF = join(GSTATE, "staffing.json");
+const OTHER = join(REPO, "docs/plans/20261030_0200_other.md");
+
+test("(e) a name staffed as review on one plan and as an implementer on another is ambiguous: its bash is review-locked, naming both plans", () => {
+	try {
+		writeFileSync(STAFF, JSON.stringify({ [LOCKED]: { names: ["gfr"], at: 1, roles: { gfr: "review" } }, [OTHER]: { names: ["gfr"], at: 1 } }));
+		writeFileSync(REVIEW_SPAWNS, JSON.stringify({ gfr: { plan: LOCKED, text: "", hash: "h", verdicts: 0, at: nowSec() } }));
+		const d = checkTool(spawnedAs("bash", { command: `rg -n x ${LOCKED}` }, "gfr"), gcfg);
+		expect(d).toMatchObject({ allow: false });
+		expect(String(d.reason)).toMatch(/review lock:/);
+		expect(String(d.reason)).toContain(LOCKED);
+		expect(String(d.reason)).toContain(OTHER);
+	} finally {
+		rmSync(STAFF, { force: true });
+		rmSync(REVIEW_SPAWNS, { force: true });
+	}
+});
+
+test("(f) a stale review snapshot does not lock a name staffed as planner or implementer", () => {
+	try {
+		writeFileSync(REVIEW_SPAWNS, JSON.stringify({ gfr: { plan: LOCKED, text: "", hash: "h", verdicts: 0, at: nowSec() } }));
+		for (const entry of [{ names: ["gfr"], at: 1, roles: { gfr: "planner" } }, { names: ["gfr"], at: 1 }]) {
+			writeFileSync(STAFF, JSON.stringify({ [LOCKED]: entry }));
+			const d = checkTool(spawnedAs("bash", { command: "bun test" }, "gfr"), gcfg);
+			expect(String(d.reason)).not.toMatch(/review lock:|may run only review\.shell_allow/);
+		}
+	} finally {
+		rmSync(STAFF, { force: true });
+		rmSync(REVIEW_SPAWNS, { force: true });
+	}
+});
+
+test("(h) an unreadable staffing.json refuses a sub's tool call and names the file", () => {
+	try {
+		writeFileSync(STAFF, "{");
+		const d = checkTool(spawnedAs("bash", { command: "rg -n x src" }, "sub-id"), gcfg);
+		expect(d).toMatchObject({ allow: false });
+		expect(String(d.reason)).toMatch(/staffing\.json/);
+	} finally {
+		rmSync(STAFF, { force: true });
+	}
+});
+
+test("(h) a review spawn whose staffing.json cannot be written is refused, and records no review snapshot", () => {
+	rmSync(REVIEW_SPAWNS, { force: true });
+	rmSync(STAFF, { force: true });
+	mkdirSync(STAFF);
+	try {
+		freshProgress();
+		const d = gspawn(`Plan review: ${LOCKED}\nScope: whole plan\nReview P1.`, "reviewer", gcfg, "rev2");
+		expect(d).toMatchObject({ allow: false });
+		expect(String(d.reason)).toMatch(/staffing\.json/);
+		expect(existsSync(REVIEW_SPAWNS) ? readFileSync(REVIEW_SPAWNS, "utf8") : "").not.toContain("rev2");
+	} finally {
+		rmSync(STAFF, { recursive: true, force: true });
+	}
+});
+
+test("recordSpawns returns the staffing.json write failure instead of swallowing it", () => {
+	rmSync(STAFF, { recursive: true, force: true });
+	mkdirSync(STAFF);
+	try {
+		const failure = recordSpawns([], gcfg.paths, { [LOCKED]: { rev2: "review" } });
+		expect(failure).not.toBeNull();
+		expect(String(failure)).toMatch(/EISDIR/);
+	} finally {
+		rmSync(STAFF, { recursive: true, force: true });
+	}
+});
+
+test("review-spawns.json drops entries older than 7 days or with no at; a kept entry keeps only Progress text, and \"\" after a verdict", () => {
+	const DAY = 86400;
+	const now = nowSec();
+	const savedNow = process.env.NEURASTREAM_NOW;
+	process.env.NEURASTREAM_NOW = String(now);
+	try {
+		writeFileSync(REVIEW_SPAWNS, JSON.stringify({
+			old: { plan: LOCKED, text: "", hash: "h", verdicts: 0, at: now - 8 * DAY },
+			noAt: { plan: LOCKED, text: "", hash: "h", verdicts: 0 },
+			young: { plan: LOCKED, text: "## Progress\nyoung\n", hash: "h", verdicts: 0, at: now - 6 * DAY },
+			done: { plan: LOCKED, text: "## Progress\nold verdict\n", hash: "h", verdicts: 2, at: now },
+		}));
+		recordReviewSpawn("fresh", LOCKED, gcfg.paths);
+		const kept = JSON.parse(readFileSync(REVIEW_SPAWNS, "utf8")) as Record<string, { text: string }>;
+		expect(Object.keys(kept).toSorted()).toEqual(["done", "fresh", "young"]);
+		expect(kept.done?.text).toBe("");
+		expect(kept.fresh?.text).toMatch(/^## Progress\n/);
+		expect(kept.fresh?.text).not.toContain("## Phases");
+	} finally {
+		if (savedNow === undefined) delete process.env.NEURASTREAM_NOW;
+		else process.env.NEURASTREAM_NOW = savedNow;
+		rmSync(REVIEW_SPAWNS, { force: true });
+	}
 });

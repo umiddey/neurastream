@@ -239,6 +239,7 @@ test("a review spawn whose turn ends during the sweep records its PLAN REVIEW ve
 	const before = "# Plan\n\n## Progress\nStatus: open\n";
 	writeFileSync(plan, before);
 	recordReviewSpawn("rev1", plan, cfg.paths);
+	writeFileSync(join(state, "staffing.json"), JSON.stringify({ [plan]: { names: ["rev1"], at: 1, roles: { rev1: "review" } } }));
 	const passEntry = "\n- PLAN REVIEW: PASS — redundant: none — inefficient: none — insecure: none — MRs: none\n  Findings: none\n";
 	writeFileSync(plan, before + passEntry);
 	recordSweepPane(cfg, "w1:p5", "rev1", T0);

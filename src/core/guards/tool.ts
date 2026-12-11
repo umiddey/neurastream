@@ -12,8 +12,7 @@ import { providerOfModel } from "../provider-state.ts";
 import * as q from "../queue/lib.ts";
 import type { Plan } from "../queue/lib.ts";
 import { readSweepPanes, recordSweepPane } from "../spawn-panes.ts";
-import { plannerSpawnPlan } from "./planner.ts";
-import { matchReviewSpawn, readReviewSpawns, reviewLockProblem } from "./review.ts";
+import { reviewLockProblem } from "./review.ts";
 import { bypassLaunch, taskLaunch } from "./spawn.ts";
 import {
 	ALLOW,
@@ -21,6 +20,8 @@ import {
 	changedProjectFiles,
 	deny,
 	editWindowEndMs,
+	helperPlan,
+	type HelperPlan,
 	log,
 	MAIN_CALLS_RESET_SEC,
 	MAIN_PLAN_FILE,
@@ -28,7 +29,7 @@ import {
 	mainCallsExpired,
 	mainEditLimit,
 	mainStateDir,
-	readStaffing,
+	readStaffingEntries,
 	readWindow,
 	recordMainReads,
 	subCallCap,
@@ -58,12 +59,11 @@ function protectedHit(paths: string[], cfg: Config): string | null {
 	return null;
 }
 
-function runBlockers(plan: Plan, hit: string[], e: ToolEvent, cfg: Config): string | null {
+function runBlockers(plan: Plan, hit: string[], e: ToolEvent, cfg: Config, bound: HelperPlan | null): string | null {
 	// A caller staffed on a different plan (staffing.json holds the task names, keyed by agentId)
 	// only grazes this plan (I-20261028-111): its path blockers must judge the covered paths,
 	// not every path the command names.
-	const staffing = readStaffing(cfg.paths);
-	const foreign = !(staffing[plan.file] ?? []).includes(e.agentId) && Object.entries(staffing).some(([f, names]) => f !== plan.file && names.includes(e.agentId));
+	const foreign = bound !== null && bound.role !== "ambiguous" && !bound.plans.includes(plan.file);
 	for (const b of plan.blockers) {
 		try {
 			execFileSync(b.script, b.args, {
@@ -256,11 +256,12 @@ function pathArgs(input: Record<string, unknown>): Record<string, unknown> {
  *     writes (string[]): Resolved paths mutated by the call
  *     cfg (Config): Loaded configuration
  *     cap (number): Effective hard call cap for this subagent
+ *     bound (HelperPlan | null): the sub's staffing binding, read once by checkToolRules
  *
  * Returns:
  *     string | null: Refusal reason when blocked, or null when allowed
  */
-function subRules(e: ToolEvent, input: Record<string, unknown>, paths: string[], writes: string[], cfg: Config, cap: number): string | null {
+function subRules(e: ToolEvent, input: Record<string, unknown>, paths: string[], writes: string[], cfg: Config, cap: number, bound: HelperPlan | null): string | null {
 	// P6 (plan 20261024_1915): a sub's `git commit` is scanned first — its staged diff must not add
 	// the removal comments diff-check flags. Detected through GIT_ADD_OR_COMMIT (the predicate
 	// writesShellText carries); the refusal goes back through checkTool's deny(). Git that cannot
@@ -296,21 +297,20 @@ function subRules(e: ToolEvent, input: Record<string, unknown>, paths: string[],
 	}
 	// planner mode P2 (b): while delegated, every sub write to a plan path is refused except the
 	// plan its brief named in the approved spawn's `Planner role for <plan path>` line (the
-	// planner-spawns binding). A NEW plan file is invisible to the indexed-plan gate below
+	// staffing binding). A NEW plan file is invisible to the indexed-plan gate below
 	// (isOrchestrationPath + planAt both false), so the refusal fires here — never by accident of
 	// indexing — and covers shell redirects through writeTargets too.
-	const delegatedPlanner = currentPlanner(cfg) === "delegated" ? plannerSpawnPlan(e.agentId, cfg.paths) : null;
+	const delegatedPlanner = currentPlanner(cfg) === "delegated" && bound?.role === "planner" ? (bound.plans[0] ?? null) : null;
 	// I-20261102-27: the seam above also refused the REVIEW spawn, and a review spawn's only write
 	// is its own PLAN REVIEW / CODE REVIEW line — so in delegated mode no plan could ever record a
 	// PASS and no implementer could spawn. The named review spawn of a plan may still write that
 	// plan; the REVIEW_LINE rule below then decides whether the line is its verdict.
-	const delegatedReview = currentPlanner(cfg) === "delegated" ? (matchReviewSpawn(readReviewSpawns(cfg.paths), e.agentId ?? "")?.spawn.plan ?? null) : null;
+	const delegatedReview = currentPlanner(cfg) === "delegated" && bound?.role === "review" ? (bound.plans[0] ?? null) : null;
 	if (currentPlanner(cfg) === "delegated") {
 		for (const p of writes) {
 			if (!MAIN_PLAN_FILE.test(p) || p === delegatedPlanner) continue;
 			if (delegatedReview && path.resolve(e.cwd, p) === path.resolve(delegatedReview)) continue;
-			if (delegatedPlanner) return `planner is delegated — your Planner role names ${delegatedPlanner} only; ${p} is not yours to write.`;
-			return `planner is delegated — plan files are the planner agent's; your brief carries no "Planner role for <plan path>" line, so ${p} is refused.`;
+			return `planner is delegated — ${p} is not your plan (yours: ${delegatedPlanner ?? "none"}); report what you need in your own plan's ## Progress.`;
 		}
 	}
 	const plans = q.activePlans(cfg.paths);
@@ -349,7 +349,7 @@ function subRules(e: ToolEvent, input: Record<string, unknown>, paths: string[],
 		// failing blocker used to deny every read of a covered path and send the worker back blind.
 		// The shell filter is the review lock's (writesShellText), so landing text keeps its blocker.
 		if (!readOnly && !planRepair) {
-			const why = runBlockers(plan, hit, e, cfg);
+			const why = runBlockers(plan, hit, e, cfg, bound);
 			if (why) return why;
 		}
 	}
@@ -582,9 +582,19 @@ export function checkTool(e: ToolEvent, cfg: Config, runs?: RunSource): Decision
  *     Decision: Guard allow/deny decision with optional context injection
  */
 function checkToolRules(e: ToolEvent, cfg: Config, runs?: RunSource): Decision {
-	const lock = e.agent === "sub" ? reviewLockProblem(e, cfg) : null;
+	let bound: HelperPlan | null = null;
+	if (e.agent === "sub") {
+		try {
+			bound = helperPlan(e.agentId ?? "", readStaffingEntries(cfg.paths, true));
+		} catch (err) {
+			const reason = `staffing.json is unreadable (${err instanceof Error ? err.message : String(err)}); a sub's tool calls are refused until it parses.`;
+			log(cfg.paths.plan_guard_log, `BLOCK sub:${e.agentId} tool=${e.tool} ${reason} rule=sub.rule`);
+			return deny(`plan-guard: ${reason}`, "sub.rule");
+		}
+	}
+	const lock = e.agent === "sub" ? reviewLockProblem(e, cfg, bound) : null;
 	if (lock) {
-		log(cfg.paths.plan_guard_log, `BLOCK ${e.agent}:${e.agentId} tool=${e.tool} review lock: ${lock} rule=tool.review-lock`);
+		log(cfg.paths.plan_guard_log, `BLOCK ${e.agent}:${e.agentId} tool=${e.tool} ${lock} rule=tool.review-lock`);
 		return deny(`plan-guard: ${lock}`, "tool.review-lock");
 	}
 	if (cfg.guards.skip_tools.includes(e.tool)) return ALLOW;
@@ -673,7 +683,7 @@ function checkToolRules(e: ToolEvent, cfg: Config, runs?: RunSource): Decision {
 		return warn ? { ...d, inject: d.inject ? `${d.inject}\n${warn}` : warn } : d;
 	}
 	const cap = subCallCap(e.agentId, cfg);
-	const why = subRules(e, input, paths, writes, cfg, cap);
+	const why = subRules(e, input, paths, writes, cfg, cap, bound);
 	if (why) {
 		log(cfg.paths.plan_guard_log, `BLOCK sub:${e.agentId} tool=${e.tool} ${why} rule=sub.rule`);
 		return deny(`plan-guard: ${why}`, "sub.rule");

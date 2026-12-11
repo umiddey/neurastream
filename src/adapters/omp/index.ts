@@ -714,7 +714,7 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 					after = readFileSync(file, "utf8");
 				} catch {}
 				// agentId must be the agent identity (ctx.agent.id = spawn name for subs), not the
-				// tool-call id: matchReviewSpawn compares it with the registered review spawn name,
+				// tool-call id: the staffing binding (helperPlan) matches it exactly with the registered spawn name,
 				// and a toolCallId there made every named reviewer's verdict restore (2026-10-29).
 				const d = checkPlanEdit({ path: file, before, after, agent: c.kind === "sub" ? "sub" : "main", agentId: c.id ?? "main" }, cfg);
 				if (!d.allow && d.restore) {

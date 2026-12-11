@@ -217,7 +217,7 @@ function spawnsFile(paths: Pick<q.QueuePaths, "queue_state">): string {
 	return path.join(paths.queue_state, "spawns.json");
 }
 
-function staffingFile(paths: Pick<q.QueuePaths, "queue_state">): string {
+export function staffingFile(paths: Pick<q.QueuePaths, "queue_state">): string {
 	return path.join(paths.queue_state, "staffing.json");
 }
 
@@ -290,8 +290,8 @@ export function readSpawns(paths: Pick<q.QueuePaths, "queue_state">): Record<str
 /** Plan → (name → role) of one call's spawns; null marks an unnamed agent-kind label. */
 export type StaffingRoles = Record<string, "planner" | "review" | "implementer" | null>;
 
-/** Remember the "## Progress" hash of the plans an agent was just spawned on. With `staffing` (plan → its named spawns), also record the names in staffing.json: a named role moves the name off every other plan (a name is bound to one plan); null (unnamed label) only merges. Planner and review roles are kept per name, an implementer role clears them. */
-export function recordSpawns(files: string[], paths: Pick<q.QueuePaths, "queue_state">, staffing: Record<string, StaffingRoles> = {}): void {
+/** Remember the "## Progress" hash of the plans an agent was just spawned on. With `staffing` (plan → its named spawns), also record the names in staffing.json: a named role moves the name off every other plan (a name is bound to one plan); null (unnamed label) only merges. Planner and review roles are kept per name, an implementer role clears them. Returns the staffing.json write failure, null when written or nothing to write: the caller refuses the spawn on it, so it never runs unbound. */
+export function recordSpawns(files: string[], paths: Pick<q.QueuePaths, "queue_state">, staffing: Record<string, StaffingRoles> = {}): string | null {
 	const spFile = spawnsFile(paths);
 	try {
 		withFileLock(`${spFile}.lock`, () => {
@@ -306,8 +306,9 @@ export function recordSpawns(files: string[], paths: Pick<q.QueuePaths, "queue_s
 	} catch (err) {
 		log(`${paths.queue_state}/../main-guard.log`, `cannot write ${spFile}: ${err}`);
 	}
-	if (!Object.keys(staffing).length) return;
+	if (!Object.keys(staffing).length) return null;
 	const stFile = staffingFile(paths);
+	let failure: string | null = null;
 	try {
 		withFileLock(`${stFile}.lock`, () => {
 			const st = readStaffingEntries(paths, true);
@@ -333,8 +334,10 @@ export function recordSpawns(files: string[], paths: Pick<q.QueuePaths, "queue_s
 			writeAtomicSync(stFile, JSON.stringify(st, null, 1));
 		});
 	} catch (err) {
+		failure = String(err);
 		log(`${paths.queue_state}/../main-guard.log`, `cannot write ${stFile}: ${err}`);
 	}
+	return failure;
 }
 
 /**

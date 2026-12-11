@@ -473,6 +473,11 @@ function oneRoleProblem(name: string): string {
 	return `spawn: one role per spawn — "${name}" carries both a Planner role and a Plan review line; spawn the review without "Planner role for"`;
 }
 
+/** The refusal for a named spawn whose binding cannot reach staffing.json: it would run unbound. */
+function staffingProblem(cause: string): string {
+	return `spawn: staffing.json could not be written (${cause}); the spawn would run unbound, so it is refused. Fix staffing.json and spawn again.`;
+}
+
 /** Live-name refusal: the name is bound to a planner or review role in staffing.json (exact name) and a running job holds it. No job info refuses too; unreadable staffing refuses (fail closed). Null when the name is free. */
 function liveNameProblem(name: string | undefined, runningJobs: string[] | undefined, cfg: Config): string | null {
 	if (!name) return null;
@@ -666,7 +671,12 @@ export function taskLaunch(input: Record<string, unknown>, cfg: Config, runningJ
 		log(cfg.paths.guard_log, `BLOCK spawn: ${held}`);
 		return held;
 	}
-	recordSpawns(files, cfg.paths, staffing);
+	const staffFail = recordSpawns(files, cfg.paths, staffing);
+	if (staffFail) {
+		const staffRefusal = staffingProblem(staffFail);
+		log(cfg.paths.guard_log, `BLOCK spawn: ${staffRefusal}`);
+		return staffRefusal;
+	}
 	recordBudgets(budgets, cfg.paths);
 	return null;
 }
@@ -781,7 +791,12 @@ function checkSpawnRules(e: SpawnEvent, cfg: Config, runner: CommandRunner = def
 	const staffing: Record<string, StaffingRoles> = {};
 	if (delegatedPlanner && e.name && plannerFor) staffing[plannerFor] = { [e.name]: "planner" };
 	else for (const f of named) staffing[f] = { [e.name || e.agent]: e.name ? (role.plan === f ? "review" : "implementer") : null };
-	recordSpawns(named, cfg.paths, staffing);
+	const staffFail = recordSpawns(named, cfg.paths, staffing);
+	if (staffFail) {
+		const staffRefusal = staffingProblem(staffFail);
+		log(cfg.paths.guard_log, `BLOCK spawn ${e.agent}: ${staffRefusal} rule=spawn.staffing`);
+		return deny(`main-guard: ${staffRefusal}`, "spawn.staffing");
+	}
 	if (e.name) recordReviewSpawn(e.name, role.plan, cfg.paths);
 	// planner mode P2 (b): the approved planner spawn binds its name to the plan its brief named.
 	if (delegatedPlanner && e.name && plannerFor) recordPlannerSpawn(e.name, plannerFor, cfg.paths);
