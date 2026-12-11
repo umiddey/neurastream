@@ -14,7 +14,7 @@ import { agentScore } from "../src/core/agent-score.ts";
 import { nowSec } from "../src/core/clock.ts";
 import type { Config } from "../src/core/config.ts";
 import { loadConfig } from "../src/core/config.ts";
-import { checkSpawn, preferProblem, providerClaimProblem, spawnProblem } from "../src/core/guards.ts";
+import { checkSpawn, preferProblem, providerClaimProblem, spawnProblem, type StaffingRoles } from "../src/core/guards.ts";
 import { recordOut } from "../src/core/provider-state.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "pstate-enforce-"));
@@ -129,7 +129,7 @@ test("providerClaimProblem refuses a brief that claims a provider shown free is 
 test("the live task-tool path refuses a haiku batch while glm is free, and allows it with a Pick note", () => {
 	const files: string[] = [];
 	const budgets: Record<string, number | null> = {};
-	const staffing: Record<string, string[]> = {};
+	const staffing: Record<string, StaffingRoles> = {};
 	const denied = spawnProblem(
 		{ tasks: [{ name: "w", agent: "haiku", task: `Work ${PLAN} on P1.`, context: "" }], context: "" },
 		cfg,

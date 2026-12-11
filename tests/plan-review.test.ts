@@ -140,7 +140,7 @@ const gRunner: CommandRunner = args =>
 	args[0] === "git" ? { code: 1, stdout: "", stderr: "no origin", missing: false } : { code: 127, stdout: "", stderr: "", missing: true };
 
 function gspawn(brief: string, agent = "worker", cfg = gcfg, name?: string) {
-	return checkSpawn({ agent, invocationKind: "task", brief, ...(name === undefined ? {} : { name }) }, cfg, gRunner);
+	return checkSpawn({ agent, invocationKind: "task", brief, runningJobs: [], ...(name === undefined ? {} : { name }) }, cfg, gRunner);
 }
 
 /** A fresh Progress entry so the plan's progress hash is spendable again. */

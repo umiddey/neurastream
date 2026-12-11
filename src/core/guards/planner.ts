@@ -3,6 +3,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { withFileLock, writeAtomicSync } from "../file-lock.ts";
+import { helperPlan, readStaffingEntries } from "./state.ts";
 import { MAIN_ONLY_LINE } from "../plan-approval.ts";
 import * as q from "../queue/lib.ts";
 
@@ -44,14 +45,15 @@ export function recordPlannerSpawn(name: string, plan: string, paths: Pick<q.Que
 	});
 }
 
-/** The plan path the agent's brief named in its `Planner role for` line: its spawn name, or the name without a -<digits> suffix (the P4f id rule); null when no planner role is bound. */
+/** The plan a planner agent is bound to: its exact spawn name holds a `planner` role in staffing.json (the one binding record); null when unbound or ambiguous. planner-spawns.json is attribution history and never binds. */
 export function plannerSpawnPlan(agentId: string, paths: Pick<q.QueuePaths, "queue_state">): string | null {
-	const spawns = readPlannerSpawns(paths);
-	for (const name of [agentId, agentId.replace(/-\d+$/, "")]) {
-		const plan = Object.hasOwn(spawns, name) ? spawns[name] : undefined;
-		if (typeof plan === "string" && plan) return plan;
-	}
-	return null;
+	const bound = helperPlan(agentId, readStaffingEntries(paths));
+	return bound?.role === "planner" ? (bound.plans[0] ?? null) : null;
+}
+
+/** The names an agent id may display or score under: the id, then the id without a -<digits> suffix. Display and score only; write authority binds the exact name. */
+export function spawnNames(id: string): [string, string] {
+	return [id, id.replace(/-\d+$/, "")];
 }
 
 /** The plan text a planner agent owns: everything outside "## Progress" and the Main-only lines (planner mode P2a, plan 20261102_1515) — minus the two zones Main may still correct (punch list, plan 20261102_2315): a "## Done check" section's body, and the backticked `verify:` span on a "## Phases" checkbox line. */

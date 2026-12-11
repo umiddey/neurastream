@@ -13,7 +13,7 @@ import { join } from "node:path";
 import type { InjectEvent, SpawnEvent, ToolEvent } from "../src/core/adapter.ts";
 import type { Config } from "../src/core/config.ts";
 import { loadConfig } from "../src/core/config.ts";
-import { checkInject, checkPlanEdit, checkSpawn, checkTool, priorityProblem, readStaffing, recordSpawns, staffedPlans } from "../src/core/guards.ts";
+import { checkInject, checkPlanEdit, checkSpawn, checkTool, helperPlan, priorityProblem, readStaffing, readStaffingEntries, recordSpawns, staffedPlans, taskLaunch } from "../src/core/guards.ts";
 import { ownerSaid } from "../src/core/incidents.ts";
 import { activePlans, closeLog, type Plan } from "../src/core/queue/lib.ts";
 
@@ -146,7 +146,7 @@ test("staffedPlans: exact name and its uniqueness suffix match; other names and 
 	expect(staffedPlans(staffing, undefined)).toEqual([]);
 });
 
-test("an allowed task spawn records the task names per plan in staffing.json; the newest spawn wins", () => {
+test("an allowed task spawn records its task name per plan in staffing.json; a second spawn on the plan adds its name", () => {
 	expect(checkTool(taskSpawn("w1", `Work ${LOW} on P1`), cfg)).toMatchObject({ allow: true });
 	expect(readStaffing(cfg.paths)).toEqual({ [LOW]: ["w1"] });
 	// spawns.json keeps its old job (progress hash per plan)
@@ -154,7 +154,7 @@ test("an allowed task spawn records the task names per plan in staffing.json; th
 	expect(typeof spawns[LOW]).toBe("string");
 	refresh(LOW);
 	expect(checkTool(taskSpawn("w2", `Work ${LOW} on P1`), cfg)).toMatchObject({ allow: true });
-	expect(readStaffing(cfg.paths)[LOW]).toEqual(["w2"]);
+	expect(readStaffing(cfg.paths)[LOW]).toEqual(["w1", "w2"]);
 });
 
 test("a spawn event records the agent name per plan; a nameless recordSpawns leaves staffing alone", () => {
@@ -477,5 +477,69 @@ test("P8: a Plan review: line from an agent outside review.agents keeps the prio
 test("a named spawn event records its task name in staffing.json", () => {
 	resetHigh();
 	expect(checkSpawn({ agent: "toy-worker", name: "named-worker-1", invocationKind: "task", brief: `Work ${HIGH} on P1` }, cfg)).toMatchObject({ allow: true });
-	expect(readStaffing(cfg.paths)[HIGH]).toEqual(["named-worker-1"]);
+	expect(readStaffing(cfg.paths)[HIGH]).toContain("named-worker-1");
+});
+
+// --- P1a: staffing binds helpers by exact name; one role per spawn ---
+
+const REVIEW_BRIEF = (plan: string): string => `Plan review: ${plan}\nScope: whole plan\n\nReview P1 of the plan.`;
+
+/** The config a review spawn needs: toy-worker is a review agent and the reuse-map gate is off. */
+const reviewCfg: Config = { ...cfg, review: { ...cfg.review, agents: ["toy-worker"] }, reuse_map: { ...cfg.reuse_map, enabled: false } };
+
+test("two named spawns on one plan both stay in staffing.json, on checkSpawn and taskLaunch", () => {
+	writeFileSync(STAFFING, "{}");
+	refresh(LOW);
+	expect(checkSpawn({ ...spawnEv(`Work ${LOW} on P1`), name: "fa" }, cfg)).toMatchObject({ allow: true });
+	refresh(LOW);
+	expect(checkSpawn({ ...spawnEv(`Work ${LOW} on P1`), name: "fb" }, cfg)).toMatchObject({ allow: true });
+	refresh(LOW);
+	expect(taskLaunch({ tasks: [{ name: "fc", agent: "toy-worker", task: `Work ${LOW} on P1`, context: "" }], context: "" }, cfg, undefined, "main")).toBeNull();
+	expect(readStaffing(cfg.paths)[LOW]).toEqual(expect.arrayContaining(["fa", "fb", "fc"]));
+});
+
+test("a name bound as planner moves to the review it is spawned for, on checkSpawn and taskLaunch", () => {
+	const bindPlannerGfr = (): void => writeFileSync(STAFFING, JSON.stringify({ [LOW]: { names: ["gfr"], at: NOW, roles: { gfr: "planner" } } }));
+	bindPlannerGfr();
+	writeFileSync(HIGH, planText().replace("## Progress", "## Reuse\n- new: none — checked: src/a.ts:1 — reuse: the existing helper\n\n## Progress"));
+	refresh(HIGH);
+	expect(checkSpawn({ agent: "toy-worker", invocationKind: "task", brief: REVIEW_BRIEF(HIGH), name: "gfr", runningJobs: [] }, reviewCfg)).toMatchObject({ allow: true });
+	expect(helperPlan("gfr", readStaffingEntries(cfg.paths))).toEqual({ plans: [HIGH], role: "review" });
+	expect(readStaffingEntries(cfg.paths)[LOW]?.names ?? []).not.toContain("gfr");
+	bindPlannerGfr();
+	refresh(HIGH);
+	expect(taskLaunch({ tasks: [{ name: "gfr", agent: "toy-worker", task: REVIEW_BRIEF(HIGH), context: "" }], context: "" }, reviewCfg, [], "main")).toBeNull();
+	expect(helperPlan("gfr", readStaffingEntries(cfg.paths))).toEqual({ plans: [HIGH], role: "review" });
+	expect(readStaffingEntries(cfg.paths)[LOW]?.names ?? []).not.toContain("gfr");
+});
+
+test("one role per spawn: a brief with both a Planner role and a Plan review line is refused on both paths", () => {
+	const brief = `Planner role for ${LOW}\n${REVIEW_BRIEF(LOW)}`;
+	const d = checkSpawn({ agent: "toy-worker", invocationKind: "task", brief, name: "gfccreview" }, reviewCfg);
+	expect(d.allow).toBe(false);
+	expect(d.reason).toContain("one role per spawn");
+	expect(taskLaunch({ tasks: [{ name: "gfccreview", agent: "toy-worker", task: brief, context: "" }], context: "" }, reviewCfg, [], "main")).toContain("one role per spawn");
+});
+
+test("unnamed agent-kind spawns on two plans keep the agent label on both entries", () => {
+	writeFileSync(STAFFING, "{}");
+	refresh(HIGH);
+	expect(checkSpawn(spawnEv(`Work ${HIGH} on P1`), cfg)).toMatchObject({ allow: true });
+	refresh(MID);
+	expect(checkSpawn(spawnEv(`Work ${MID} on P1`), cfg)).toMatchObject({ allow: true });
+	const entries = readStaffingEntries(cfg.paths);
+	expect(entries[HIGH]?.names).toContain("toy-worker");
+	expect(entries[MID]?.names).toContain("toy-worker");
+});
+
+test("live name: a name holding a review role is refused while a job runs it, and free once no job runs it", () => {
+	writeFileSync(STAFFING, JSON.stringify({ [HIGH]: { names: ["gfr", "keeper"], at: NOW, roles: { gfr: "review" } } }));
+	const implementer = { agent: "toy-worker", invocationKind: "task", brief: `Work ${MID} on P1`, name: "gfr" };
+	refresh(MID);
+	expect(checkSpawn({ ...implementer, runningJobs: ["gfr", "keeper"] }, cfg).reason).toContain(`"gfr" is a live review of ${HIGH}`);
+	expect(checkSpawn(implementer, cfg).reason).toContain(`"gfr" is a live review of ${HIGH}`);
+	expect(checkTool(taskSpawn("gfr", `Work ${MID} on P1`, ["gfr", "keeper"]), cfg).reason).toContain(`"gfr" is a live review of ${HIGH}`);
+	expect(checkSpawn({ ...implementer, runningJobs: ["keeper"] }, cfg)).toMatchObject({ allow: true });
+	expect(readStaffingEntries(cfg.paths)[MID]?.names).toContain("gfr");
+	expect(readStaffingEntries(cfg.paths)[HIGH]?.names).not.toContain("gfr");
 });

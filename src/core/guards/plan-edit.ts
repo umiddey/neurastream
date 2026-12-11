@@ -33,7 +33,7 @@ import {
 	type QueryBudget,
 	type ReuseGraph,
 } from "../reuse-map.ts";
-import { plannerBody, plannerSpawnPlan } from "./planner.ts";
+import { plannerBody, plannerSpawnPlan, spawnNames } from "./planner.ts";
 import { codeReviewProblem, matchReviewSpawn, readReviewSpawns, recordReviews, REVIEW_LINE, REVIEW_LOOKALIKE } from "./review.ts";
 import {
 	ALLOW,
@@ -109,7 +109,7 @@ export function checkPlanEdit(e: PlanEditEvent, cfg: Config, graph: ReuseGraph =
 		const name = e.agentId ?? "";
 		// The header records the agent the owner picked, not the spawn instance: a `glm-3` spawn
 		// satisfies `Planner: glm`, and the spawn form still works for plans written before this.
-		const names = new Set([name, name.replace(/-\d+$/, "")]);
+		const names = new Set(spawnNames(name));
 		const head = e.after.split(/^## /m)[0] ?? "";
 		if (!head.split("\n").some((l) => l.trim().startsWith("Planner: ") && names.has(l.trim().slice("Planner: ".length).trim()))) {
 			log(cfg.paths.plan_guard_log, `RESTORE ${e.path} (no Planner header)`);

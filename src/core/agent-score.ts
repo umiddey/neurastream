@@ -9,7 +9,7 @@ import { PyFloat, pyDumps } from "./pyjson.ts";
 import { gitRaw } from "./proc.ts";
 import { flippedEpisodes } from "./labels.ts";
 import { parsePlan, planRepo } from "./queue/lib.ts";
-import { plannerRolePlan, readPlannerSpawns } from "./guards/planner.ts";
+import { plannerRolePlan, readPlannerSpawns, spawnNames } from "./guards/planner.ts";
 import { REVIEW_LINE } from "./guards/review.ts";
 import { archivedPlans } from "./queue-finished.ts";
 import { closeTime } from "./results.ts";
@@ -358,7 +358,7 @@ function ocModelMap(cfg: Config): Map<string, string> {
 /** Planner name → model with zero guesses: sub runs, oc runs, spawn profile, pin (exact then -<digits>-stripped), else unknown. */
 export function resolvePlannerModel(agent: string, cfg: Config, runById: Map<string, string>, ocById: Map<string, string>): string {
 	const profile = cfg.spawn.profiles[agent]?.model;
-	return runById.get(agent) || ocById.get(agent) || (profile || undefined) || pinModel(cfg, agent) || pinModel(cfg, agent.replace(/-\d+$/, "")) || "unknown";
+	return runById.get(agent) || ocById.get(agent) || (profile || undefined) || pinModel(cfg, agent) || pinModel(cfg, spawnNames(agent)[1]) || "unknown";
 }
 
 const NO_RUN_SOURCE: RunSource = { listRuns: () => [], mainSession: () => null };
@@ -458,8 +458,7 @@ function table(days: number, cfg: Config, source: RunSource): {
 	const runById = new Map(subs.map(r => [r.id, r]));
 	const isPlanner = (name: string): boolean =>
 		planEventAgents.has(name)
-		|| Object.hasOwn(plannerSpawns, name)
-		|| Object.hasOwn(plannerSpawns, name.replace(/-\d+$/, ""))
+		|| spawnNames(name).some(n => Object.hasOwn(plannerSpawns, n))
 		|| cfg.spawn.profiles[name]?.role === "planner"
 		|| plannerRolePlan(runById.get(name)?.messages[0]?.text ?? "") !== null;
 	const steer = steering(listed, [...byAgent.keys()]);

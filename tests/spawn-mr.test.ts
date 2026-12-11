@@ -11,7 +11,7 @@ import { join } from "node:path";
 import type { SpawnEvent } from "../src/core/adapter.ts";
 import type { Config } from "../src/core/config.ts";
 import { loadConfig } from "../src/core/config.ts";
-import { checkPlanEdit, checkSpawn, pendingWorkProblem, reviewHash, spawnProblem } from "../src/core/guards.ts";
+import { checkPlanEdit, checkSpawn, pendingWorkProblem, reviewHash, spawnProblem, type StaffingRoles } from "../src/core/guards.ts";
 import { listOpenMrs, type CommandResult, type CommandRunner } from "../src/core/mr-sweep.ts";
 import { unlandedRows } from "../src/core/wip-check.ts";
 import { fixturePlan } from "./fixtures/plan.ts";
@@ -219,7 +219,7 @@ test("the task tool path runs the same gate", () => {
 	refresh();
 	const files: string[] = [];
 	const budgets: Record<string, number | null> = {};
-	const staffing: Record<string, string[]> = {};
+	const staffing: Record<string, StaffingRoles> = {};
 	const why = spawnProblem(
 		{ tasks: [{ name: "w", agent: "worker", task: `Work ${PLAN} on P1`, context: "" }] },
 		cfg,

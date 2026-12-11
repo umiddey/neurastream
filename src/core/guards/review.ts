@@ -12,6 +12,7 @@ import { reviewHash } from "../plan-approval.ts";
 import * as q from "../queue/lib.ts";
 import { unlandedRows } from "../wip-check.ts";
 import { findingsValue, log, newProgressEntries, progressEntries, type Spawner } from "./state.ts";
+import { spawnNames } from "./planner.ts";
 
 // --- plan review gate state (plan 20261028_1600): the open-MR cache beside the edit window ---
 
@@ -236,7 +237,7 @@ export function recordReviewSpawn(name: string, plan: string | null, paths: Pick
 
 /** The review role an agent id belongs to: its spawn name, or the name without a -<digits> suffix (a sub agent's id, plan P4f gap). */
 export function matchReviewSpawn(spawns: Record<string, ReviewSpawn>, agentId: string): { name: string; spawn: ReviewSpawn } | null {
-	for (const name of [agentId, agentId.replace(/-\d+$/, "")]) {
+	for (const name of spawnNames(agentId)) {
 		const spawn = Object.hasOwn(spawns, name) ? spawns[name] : undefined;
 		if (spawn && typeof spawn.plan === "string") return { name, spawn };
 	}

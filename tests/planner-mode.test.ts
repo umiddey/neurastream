@@ -10,7 +10,7 @@ import { dirname, join } from "node:path";
 import { runConfigKeys } from "../src/cli/config-set.ts";
 import { chatPlanner, currentPlanner, plannerBaselineFile, plannerFile, plannerPin, verifyPlannerMode } from "../src/core/autonomy.ts";
 import { configFile, loadConfig, type Config } from "../src/core/config.ts";
-import { checkPlanEdit, checkTool, plannerBody, plannerSpawnPlan, spawnProblem } from "../src/core/guards.ts";
+import { checkPlanEdit, checkTool, plannerBody, plannerSpawnPlan, spawnProblem, taskLaunch } from "../src/core/guards.ts";
 import { protectedHit, protectedPaths } from "../src/core/queue/lib.ts";
 
 const roots: string[] = [];
@@ -183,7 +183,7 @@ function bindPlanner(name: string, plan: string): string | null {
 	mkdirSync(join(root, "docs/plans"), { recursive: true });
 	mkdirSync(dirname(cfg.paths.subagents), { recursive: true });
 	writeFileSync(cfg.paths.subagents, "## Allowed\n\n- `task`\n");
-	return spawnProblem({ context: "# Goal\nRoute the planning.\n", tasks: [{ name, agent: "task", task: `Planner role for ${plan}\n\nDraft the plan for the thing.` }] }, cfg);
+	return taskLaunch({ context: "# Goal\nRoute the planning.\n", tasks: [{ name, agent: "task", task: `Planner role for ${plan}\n\nDraft the plan for the thing.` }] }, cfg, [], "main");
 }
 
 test("delegated: Main writing a NEW plan file is refused", () => {
@@ -452,4 +452,19 @@ test("(d10) a TTY config set of a mode key stamps and survives the next seam; an
 	rmSync(plannerBaselineFile(plannerPin(cfg)), { force: true });
 	expect((await capture(() => runConfigKeys(["set", "workspace.port", "7788"], root, true))).code).toBe(0);
 	expect(existsSync(plannerBaselineFile(plannerPin(cfg)))).toBe(false);
+});
+
+test("delegated: a bound planner name passes its plan edit; its suffixed spawn name, bound to nothing, is refused", () => {
+	writePlannerFile("delegated");
+	const plan = planPath("20261211_0144_suffix.md");
+	const before = "# Suffix plan\n\nPlanner: gfr\n\n## Phases\n- [ ] P1 research\n\n## Progress\nStatus: open\n";
+	const after = before.replace("P1 research", "P1 research and more");
+	expect(bindPlanner("gfr", plan)).toBeNull();
+	mkdirSync(cfg.paths.queue_state, { recursive: true });
+	writeFileSync(join(cfg.paths.queue_state, "staffing.json"), JSON.stringify({ [plan]: { names: ["gfr"], at: 1, roles: { gfr: "planner" } } }));
+	expect(checkPlanEdit({ path: plan, before, after, agent: "sub", agentId: "gfr" }, cfg).allow).toBe(true);
+	const d = checkPlanEdit({ path: plan, before, after, agent: "sub", agentId: "gfr-7" }, cfg);
+	expect(d.allow).toBe(false);
+	expect(d.reason).toContain("outside your progress entries");
+	expect(d.restore?.text).toBe(before);
 });

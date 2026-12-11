@@ -10,7 +10,7 @@ import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { plannerFile } from "../src/core/autonomy.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
-import { checkPlanEdit, spawnProblem } from "../src/core/guards.ts";
+import { checkPlanEdit, taskLaunch } from "../src/core/guards.ts";
 import { recordMainReads } from "../src/core/guards/state.ts";
 import { parsePlan } from "../src/core/queue/lib.ts";
 import { reuseMapWriteProblems } from "../src/core/guards/plan-edit.ts";
@@ -127,7 +127,7 @@ function bindPlanner(): void {
 	mkdirSync(dirname(cfg.paths.subagents), { recursive: true });
 	writeFileSync(cfg.paths.subagents, "## Allowed\n\n- `task`\n");
 	expect(
-		spawnProblem({ context: "# Goal\nRoute the planning.\n", tasks: [{ name: "GatePlanner", agent: "task", task: `Planner role for ${PLAN}\n\nDraft the plan.` }] }, cfgOff),
+		taskLaunch({ context: "# Goal\nRoute the planning.\n", tasks: [{ name: "GatePlanner", agent: "task", task: `Planner role for ${PLAN}\n\nDraft the plan.` }] }, cfgOff, [], "main"),
 	).toBeNull();
 }
 
