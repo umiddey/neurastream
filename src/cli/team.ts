@@ -18,7 +18,7 @@ import { ConfigError, configFile, loadConfig, type Config } from "../core/config
 import { setConfigKeys } from "../core/config-edit.ts";
 import { mainId } from "../core/guards.ts";
 import { defaultRunner, type CommandRunner } from "../core/mr-sweep.ts";
-import { headerField, planRepo } from "../core/queue/lib.ts";
+import { headerField, planRepo, withProgress } from "../core/queue/lib.ts";
 import { deleteRecordEntries, claimStoreFor, postTeamPause, pushTeamPlan, recordPath, releaseTeamClaim, sameGoalCheck, syncTeam, teamViews, type TeamEntry } from "../core/team-client.ts";
 import { TEAM_NAME_HINT, TEAM_NAME_RE, repoTeam, teamConfigError } from "../core/team-labels.ts";
 
@@ -149,19 +149,6 @@ export function runTeam(args: string[], opts: { cfg?: Config; run?: CommandRunne
 	deleteRecordEntries(cfg, file, run);
 	console.log(`team unshare: ${file} is personal again (local copy kept)`);
 	return 0;
-}
-
-/** The text with `line` as the last line of its `## Progress` section, or in a new section at the end when the plan has none. */
-function withProgress(text: string, line: string): string {
-	const lines = text.replace(/\s*$/, "").split("\n");
-	const head = lines.findIndex(l => /^## Progress\s*$/.test(l));
-	if (head < 0) return `${lines.join("\n")}\n\n## Progress\n${line}\n`;
-	let end = lines.findIndex((l, i) => i > head && l.startsWith("## "));
-	if (end < 0) end = lines.length;
-	let last = end - 1;
-	while (last > head && lines[last]?.trim() === "") last--;
-	lines.splice(last + 1, 0, line);
-	return `${lines.join("\n")}\n`;
 }
 
 /** `team pause <name>` stops this login's claims on the team; it then gives up this Main's own claims there: each plan with a local copy the sync record names gets a Progress line, is pushed, and its claim is released by id. `team resume` only lifts the stop. */

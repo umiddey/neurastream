@@ -26,17 +26,22 @@ import {
 	CANCEL_TODO,
 	deny,
 	heldProblem,
+	helperPlan,
+	jobHoldsName,
 	log,
 	mainId,
 	openIncidentList,
 	readSpawns,
 	readStaffing,
+	readStaffingEntries,
 	recordBudgets,
 	recordSpawns,
 	staffedPlans,
 	tuned,
 	unticked,
 	type Spawner,
+	type StaffingEntry,
+	type StaffingRoles,
 } from "./state.ts";
 
 const RESEARCH_ASK = /\b(research|investigate|find where|map the code|read the code for)\b/i;
@@ -461,13 +466,40 @@ function claimGate(files: string[], cfg: Config, spawn: SpawnIdent): string | nu
 	return null;
 }
 
+const REVIEW_LINE = /^Plan review:/m;
+
+/** The refusal for a brief that is both a Planner role and a plan review: one role per spawn. */
+function oneRoleProblem(name: string): string {
+	return `spawn: one role per spawn — "${name}" carries both a Planner role and a Plan review line; spawn the review without "Planner role for"`;
+}
+
+/** The refusal for a named spawn whose binding cannot reach staffing.json: it would run unbound. */
+function staffingProblem(cause: string): string {
+	return `spawn: staffing.json could not be written (${cause}); the spawn would run unbound, so it is refused. Fix staffing.json and spawn again.`;
+}
+
+/** Live-name refusal: the name is bound to a planner or review role in staffing.json (exact name) and a running job holds it. No job info refuses too; unreadable staffing refuses (fail closed). Null when the name is free. */
+function liveNameProblem(name: string | undefined, runningJobs: string[] | undefined, cfg: Config): string | null {
+	if (!name) return null;
+	let entries: Record<string, StaffingEntry>;
+	try {
+		entries = readStaffingEntries(cfg.paths, true);
+	} catch (err) {
+		return `spawn: "${name}" — staffing.json is unreadable (${String(err)}); fix it before spawning`;
+	}
+	const hit = helperPlan(name, entries);
+	if (!hit || hit.role === "implementer") return null;
+	if (runningJobs !== undefined && !jobHoldsName(name, runningJobs)) return null;
+	return `spawn: "${name}" is a live ${hit.role === "ambiguous" ? "helper" : hit.role} of ${hit.plans[0]}; pick another name`;
+}
+
 /** Reason to refuse a `task` brief, or null; `files` receives the plans to record, `budgets` every named task's call budget (null = none), `staffing` each plan's named tasks of this call, `runningJobs` the caller's running job labels (undefined = no job info). Every refusal lands in one numbered verdict (plan 20261031_1207 P4). */
 export function spawnProblem(
 	input: Record<string, unknown>,
 	cfg: Config,
 	files: string[] = [],
 	budgets: Record<string, number | null> = {},
-	staffing: Record<string, string[]> = {},
+	staffing: Record<string, StaffingRoles> = {},
 	runningJobs?: string[],
 	runner: CommandRunner = defaultRunner,
 	spawner: Spawner = "main",
@@ -488,6 +520,10 @@ export function spawnProblem(
 		// The role line belongs to the task's own brief (the adapter keys the spawn's brief by it);
 		// a mention in the shared context names no one's role.
 		const plannerFor = plannerRolePlan(String(t?.task ?? ""));
+		if (plannerFor && REVIEW_LINE.test(String(t?.task ?? ""))) {
+			problems.push(oneRoleProblem(label));
+			continue;
+		}
 		// planner mode P2 (c): a Planner-role brief is refused while the mode is main — the switch
 		// is the owner's (`planner delegated`). While delegated the planner spawn skips the open-plan
 		// gates below (the plan it names does not exist yet — writing it is the spawn's job), but the
@@ -505,6 +541,11 @@ export function spawnProblem(
 			problems.push(`${label}: a planner spawn needs a name (the task name keys its planner role).`);
 			continue;
 		}
+		const live = liveNameProblem(t?.name ? String(t.name) : undefined, runningJobs, cfg);
+		if (live) {
+			problems.push(live);
+			continue;
+		}
 		if (plannerFor) {
 			if (!allowed.has(agent)) {
 				problems.push(`${label}: agent "${agent}" is not in "## Allowed" of ${cfg.paths.subagents} (no expensive or unpinned models).`);
@@ -513,6 +554,9 @@ export function spawnProblem(
 			// Reuse map (plan 20261122_1828_reuse_map P4b): the brief carries its plan's map or none
 			// line — the write gate's re-run/compare judges it before the planner ever runs.
 			for (const p of reuseMapBriefProblems(text, plannerFor, cfg, graph)) problems.push(`${label}: ${p}`);
+			staffing[plannerFor] = { ...staffing[plannerFor], [label]: "planner" };
+			// A planner role drops any review snapshot this name held (recordReviewSpawn with null).
+			roles[label] = null;
 			plannerRoles[label] = plannerFor;
 			continue;
 		}
@@ -548,7 +592,7 @@ export function spawnProblem(
 		if (t?.name) {
 			roles[label] = role.plan;
 			named[label] = budget;
-			for (const f of plans) staffing[f] = [...(staffing[f] ?? []), label];
+			for (const f of plans) staffing[f] = { ...staffing[f], [label]: role.plan === f ? "review" : "implementer" };
 		}
 		files.push(...plans);
 	}
@@ -608,7 +652,7 @@ export function taskLaunch(input: Record<string, unknown>, cfg: Config, runningJ
 	// deny lists every problem.
 	const files: string[] = [];
 	const budgets: Record<string, number | null> = {};
-	const staffing: Record<string, string[]> = {};
+	const staffing: Record<string, StaffingRoles> = {};
 	const why = spawnProblem(input, cfg, files, budgets, staffing, runningJobs, defaultRunner, spawner);
 	if (why) {
 		log(cfg.paths.guard_log, `BLOCK spawn: ${why}`);
@@ -627,7 +671,12 @@ export function taskLaunch(input: Record<string, unknown>, cfg: Config, runningJ
 		log(cfg.paths.guard_log, `BLOCK spawn: ${held}`);
 		return held;
 	}
-	recordSpawns(files, cfg.paths, staffing);
+	const staffFail = recordSpawns(files, cfg.paths, staffing);
+	if (staffFail) {
+		const staffRefusal = staffingProblem(staffFail);
+		log(cfg.paths.guard_log, `BLOCK spawn: ${staffRefusal}`);
+		return staffRefusal;
+	}
 	recordBudgets(budgets, cfg.paths);
 	return null;
 }
@@ -696,6 +745,9 @@ function checkSpawnRules(e: SpawnEvent, cfg: Config, runner: CommandRunner = def
 	// binds to the spawn name at the tail; a planner spawn needs that name.
 	const plannerFor = plannerRolePlan(e.brief);
 	const delegatedPlanner = plannerFor !== null && currentPlanner(cfg) === "delegated";
+	if (plannerFor && REVIEW_LINE.test(e.brief)) problems.push(oneRoleProblem(e.name || e.agent));
+	const live = liveNameProblem(e.name, e.runningJobs, cfg);
+	if (live) problems.push(live);
 	if (plannerFor && !delegatedPlanner)
 		problems.push(`${e.agent}: planner mode is main — a Planner-role spawn needs the owner's \`planner delegated\` switch.`);
 	else if (delegatedPlanner && plannerPlanProblem(plannerFor)) problems.push(`${e.agent}: ${plannerPlanProblem(plannerFor)}`);
@@ -736,9 +788,15 @@ function checkSpawnRules(e: SpawnEvent, cfg: Config, runner: CommandRunner = def
 		return deny(`main-guard: ${held}`, "spawn.claim-held");
 	}
 	// The owner's pick order and live provider state (plan 20261025_1700 P3), before the spawn records.
-	const staffing: Record<string, string[]> = {};
-	for (const f of named) staffing[f] = [e.name || e.agent];
-	recordSpawns(named, cfg.paths, staffing);
+	const staffing: Record<string, StaffingRoles> = {};
+	if (delegatedPlanner && e.name && plannerFor) staffing[plannerFor] = { [e.name]: "planner" };
+	else for (const f of named) staffing[f] = { [e.name || e.agent]: e.name ? (role.plan === f ? "review" : "implementer") : null };
+	const staffFail = recordSpawns(named, cfg.paths, staffing);
+	if (staffFail) {
+		const staffRefusal = staffingProblem(staffFail);
+		log(cfg.paths.guard_log, `BLOCK spawn ${e.agent}: ${staffRefusal} rule=spawn.staffing`);
+		return deny(`main-guard: ${staffRefusal}`, "spawn.staffing");
+	}
 	if (e.name) recordReviewSpawn(e.name, role.plan, cfg.paths);
 	// planner mode P2 (b): the approved planner spawn binds its name to the plan its brief named.
 	if (delegatedPlanner && e.name && plannerFor) recordPlannerSpawn(e.name, plannerFor, cfg.paths);

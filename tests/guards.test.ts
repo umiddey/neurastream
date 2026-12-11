@@ -1028,3 +1028,62 @@ test("stale helper end to end: a real session file's mtime anchors the agent:// 
 		unpin();
 	}
 });
+
+// --- p4: no plan write by shell. A shell call that names a plan passes only the read tools and
+// plan CLIs listed in shellPlanProblem; a sub's shell writes go only to literal paths.
+
+const shellCheck = (command: string, agent: "main" | "sub") => checkTool(toolEvent("bash", { command }, agent), loadConfig({ home: HOME, env: {} }));
+const ruleOf = (d: { allow: boolean; reason: string }) => (d.allow ? "" : (/\[rule ([\w.-]+)\]/.exec(d.reason)?.[1] ?? ""));
+
+describe("p4: no plan write by shell", () => {
+	const MAIN_REFUSED = [
+		`sd -s 'a' 'b' ${PLAN}`,
+		`neurastream queue-close $(sd -s a b ${PLAN})`,
+		`echo \`sd a b ${PLAN}\``,
+		`eval "sd a b ${PLAN}"`,
+		`bash -c 'perl -pi -e s/a/b/ ${PLAN}'`,
+		`P=${PLAN}; sd a b "$P"`,
+		`P=${PLAN}; echo x > "$P"`,
+		`cat ${PLAN} | tee "$P"`,
+		`GIT_EXTERNAL_DIFF=./x.sh git diff ${PLAN}`,
+		`RIPGREP_CONFIG_PATH=./rc rg a ${PLAN}`,
+		`git checkout -- ${PLAN}`,
+		`git restore ${PLAN}`,
+		`bun ./x/src/cli/main.ts queue-check ${PLAN}`,
+		`rg --pre ./x.sh a ${PLAN}`,
+		`date -s '2026-12-11 01:00' && cat ${PLAN}`,
+	];
+	const MAIN_ALLOWED = [`neurastream queue-close ${PLAN}`, `cd x && neurastream team share ${PLAN}`, `neurastream reuse map ${PLAN} x`, `git add ${PLAN}`, `p=$(ls x); echo y >> "$p"`];
+	const SUB_PLAN_REFUSED = [`sd -s 'a' 'b' ${PLAN}`, `neurastream queue-trim ${PLAN}`, `neurastream team share ${PLAN}`, `neurastream reuse map ${PLAN} x`, `git log ${PLAN}`];
+	const SUB_DYNAMIC_REFUSED = [
+		`p=${PLAN}; echo 'PLAN REVIEW: PASS' >> "$p"`,
+		'eval "echo x >> $P"',
+		'p=$(ls docs/plans/*gaps*); echo x >> "$p"',
+		"echo x >> docs/plans/*gaps*.md",
+		'sd a b "$P"',
+		'bash -c "sd a b $P"',
+		"ls docs/plans/*.md | xargs sd a b",
+	];
+	const SUB_ALLOWED = ["echo x > /tmp/out.txt", "bash -c 'bun test'", "eval 'echo hi'", "ls src | xargs wc -l", `rg -n x ${PLAN}`, `brief-lint ${PLAN}`];
+
+	test.each(MAIN_REFUSED)("Main: %s is refused as a shell plan write", command => {
+		fresh();
+		expect(ruleOf(shellCheck(command, "main"))).toBe("tool.shell-plan");
+	});
+	test.each(MAIN_ALLOWED)("Main: %s is not refused as a shell plan write", command => {
+		fresh();
+		expect(ruleOf(shellCheck(command, "main"))).not.toBe("tool.shell-plan");
+	});
+	test.each(SUB_PLAN_REFUSED)("sub: %s is refused as a shell plan write", command => {
+		fresh();
+		expect(shellCheck(command, "sub").allow).toBe(false);
+	});
+	test.each(SUB_DYNAMIC_REFUSED)("sub: %s is refused: its write target or script is not literal", command => {
+		fresh();
+		expect(shellCheck(command, "sub").allow).toBe(false);
+	});
+	test.each(SUB_ALLOWED)("sub: %s is allowed", command => {
+		fresh();
+		expect(ruleOf(shellCheck(command, "sub"))).not.toMatch(/^(tool\.shell-plan|sub\.rule)$/);
+	});
+});

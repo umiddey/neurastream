@@ -10,7 +10,7 @@ import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { plannerFile } from "../src/core/autonomy.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
-import { checkPlanEdit, spawnProblem } from "../src/core/guards.ts";
+import { checkPlanEdit, taskLaunch } from "../src/core/guards.ts";
 import { recordMainReads } from "../src/core/guards/state.ts";
 import { parsePlan } from "../src/core/queue/lib.ts";
 import { reuseMapWriteProblems } from "../src/core/guards/plan-edit.ts";
@@ -127,7 +127,7 @@ function bindPlanner(): void {
 	mkdirSync(dirname(cfg.paths.subagents), { recursive: true });
 	writeFileSync(cfg.paths.subagents, "## Allowed\n\n- `task`\n");
 	expect(
-		spawnProblem({ context: "# Goal\nRoute the planning.\n", tasks: [{ name: "GatePlanner", agent: "task", task: `Planner role for ${PLAN}\n\nDraft the plan.` }] }, cfgOff),
+		taskLaunch({ context: "# Goal\nRoute the planning.\n", tasks: [{ name: "GatePlanner", agent: "task", task: `Planner role for ${PLAN}\n\nDraft the plan.` }] }, cfgOff, [], "main"),
 	).toBeNull();
 }
 
@@ -191,6 +191,33 @@ test("a plan whose repo is not in reuse_map.repos is refused with the reuse on f
 	expect(d.reason).toContain(`reuse on ${REPO}`);
 });
 
+test("a dir whose gitdir back-pointers disagree with a mapped repo's worktree is refused as itself", () => {
+	const dir = join(TMP, "fake-wt");
+	const gdir = join(REPO, ".git/worktrees/fake");
+	mkdirSync(join(dir, "docs/plans"), { recursive: true });
+	mkdirSync(gdir, { recursive: true });
+	writeFileSync(join(dir, ".git"), `gitdir: ${gdir}\n`);
+	writeFileSync(join(gdir, "commondir"), "../..\n");
+	writeFileSync(join(gdir, "gitdir"), "/elsewhere/fake/.git\n");
+	try {
+		const d = checkPlanEdit({ path: join(dir, "docs/plans/20261126_0900_toy.md"), before: "", after: body(GOOD_MAP), agent: "main", agentId: "main" }, cfg, fakeGraphify().graph);
+		expect(d.allow).toBe(false);
+		expect(d.reason).toContain(`${dir} is not mapped`);
+	} finally {
+		rmSync(join(REPO, ".git/worktrees"), { recursive: true, force: true });
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a .git pointer at a missing worktree of a mapped repo is refused as itself", () => {
+	const dir = join(TMP, "ghost-wt");
+	mkdirSync(join(dir, "docs/plans"), { recursive: true });
+	writeFileSync(join(dir, ".git"), `gitdir: ${REPO}/.git/worktrees/ghost\n`);
+	const d = checkPlanEdit({ path: join(dir, "docs/plans/20261126_0900_toy.md"), before: "", after: body(GOOD_MAP), agent: "main", agentId: "main" }, cfg, fakeGraphify().graph);
+	expect(d.allow).toBe(false);
+	expect(d.reason).toContain(`${dir} is not mapped`);
+});
+
 test("off means off: allowed and the seam is never called", () => {
 	const fake = fakeGraphify();
 	const d = checkPlanEdit({ path: PLAN, before: "", after: body(LEGACY_REUSE), agent: "main", agentId: "main" }, cfgOff, fake.graph);
@@ -218,6 +245,15 @@ test("delegated planner: a plan without a map line is refused and restored; with
 	expect(refused.restore?.text).toBeNull();
 	const ok = checkPlanEdit({ path: PLAN, before: "", after: body(GOOD_MAP, true), agent: "sub", agentId: "GatePlanner" }, cfg, fakeGraphify().graph);
 	expect(ok.allow).toBe(true);
+});
+
+// P2: the planner-branch reuse gate judges a Reuse section only when this edit changed it.
+test("P2 (e): a delegated planner editing only Phases is not judged on an untouched stale Reuse section", () => {
+	bindPlanner();
+	const stale = GOOD_MAP.replace('"export const a = 1;"', '"export const gone = 9;"');
+	const before = body(stale, true);
+	const after = before.replace("P1 do it", "P1 do it again");
+	expect(checkPlanEdit({ path: PLAN, before, after, agent: "sub", agentId: "GatePlanner" }, cfg, fakeGraphify().graph).allow).toBe(true);
 });
 
 // --- the text half never touches the seam ---

@@ -6,20 +6,20 @@
 // them behind the owner's unlock like every other guard file.
 
 import { homedir } from "node:os";
-import { registerPackageOpTarget, type PackageOpMatcher } from "../../core/queue/lib.ts";
+import { registerPackageOpTarget, SHELL_SEGMENT, shellWords, type PackageOpMatcher } from "../../core/queue/lib.ts";
 
 const PLUGIN_ACTIONS = ["install", "uninstall", "link", "unlink", "update"];
 
 /** Target for `<harness> plugin <action>` segments; null when none matches. */
 export const pluginCommandTarget: PackageOpMatcher = (code: string): string | null => {
-	for (const seg of code.split(/&&|\|\||;|\n|\|/)) {
-		const toks = seg.trim().split(/\s+/).filter(Boolean);
+	for (const seg of code.split(SHELL_SEGMENT)) {
+		const toks = shellWords(seg);
 		let i = 0;
 		while (i < toks.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(toks[i] ?? "")) i++;
-		const cmd = (toks[i] ?? "").replace(/^["']|["']$/g, "").replace(/^.*\//, "");
+		const cmd = (toks[i] ?? "").replace(/^.*\//, "");
 		if (cmd !== "omp") continue;
-		const sub = (toks[i + 1] ?? "").replace(/^["']+|["']+$/g, "");
-		if (sub === "plugin" && PLUGIN_ACTIONS.includes((toks[i + 2] ?? "").replace(/^["']+|["']+$/g, "")))
+		const sub = toks[i + 1] ?? "";
+		if (sub === "plugin" && PLUGIN_ACTIONS.includes(toks[i + 2] ?? ""))
 			return `${homedir()}/.omp/plugins/`;
 	}
 	return null;

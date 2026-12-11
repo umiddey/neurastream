@@ -11,7 +11,7 @@ import { join } from "node:path";
 import type { SpawnEvent } from "../src/core/adapter.ts";
 import type { Config } from "../src/core/config.ts";
 import { loadConfig } from "../src/core/config.ts";
-import { checkPlanEdit, checkSpawn, pendingWorkProblem, reviewHash, spawnProblem } from "../src/core/guards.ts";
+import { checkPlanEdit, checkSpawn, pendingWorkProblem, reviewHash, spawnProblem, type StaffingRoles } from "../src/core/guards.ts";
 import { listOpenMrs, type CommandResult, type CommandRunner } from "../src/core/mr-sweep.ts";
 import { unlandedRows } from "../src/core/wip-check.ts";
 import { fixturePlan } from "./fixtures/plan.ts";
@@ -87,6 +87,7 @@ const cfg: Config = (() => {
 {
 	const before = readFileSync(PLAN, "utf8");
 	writeFileSync(join(STATE, "review-spawns.json"), JSON.stringify({ rev1: { plan: PLAN, text: before, hash: reviewHash(before), verdicts: 0 } }));
+	writeFileSync(join(STATE, "staffing.json"), JSON.stringify({ [PLAN]: { names: ["rev1"], at: 1, roles: { rev1: "review" } } }));
 	checkPlanEdit(
 		{ path: PLAN, before, after: `${before}\n- PLAN REVIEW: PASS — redundant: none — inefficient: none — insecure: none — MRs: !211\n  Findings: none\n`, agent: "sub", agentId: "rev1" },
 		cfg,
@@ -219,7 +220,7 @@ test("the task tool path runs the same gate", () => {
 	refresh();
 	const files: string[] = [];
 	const budgets: Record<string, number | null> = {};
-	const staffing: Record<string, string[]> = {};
+	const staffing: Record<string, StaffingRoles> = {};
 	const why = spawnProblem(
 		{ tasks: [{ name: "w", agent: "worker", task: `Work ${PLAN} on P1`, context: "" }] },
 		cfg,

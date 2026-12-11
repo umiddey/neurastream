@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { loadConfig } from "../core/config.ts";
 import { MAX_TERMS, NONE_TERMS_MIN, SLOW_RETRY, freshGraph, mapLine, noneLine, optionTermProblems, realGraphify, reuseOff, reuseOn, reuseStatus, searchTerms, versionProblem, type ReuseDeps, type ReuseOutcome } from "../core/reuse-map.ts";
-import { planRoots } from "../core/guards/plan-edit.ts";
+import { mappedPlanRepo } from "../core/guards/plan-edit.ts";
 import { expandHome } from "../core/queue/lib.ts";
 import { askLine } from "./init.ts";
 
@@ -33,21 +33,22 @@ function emit(r: ReuseOutcome): number {
  * `reuse map <plan.md> <term>...`: freshens the plan repo's map, then prints the ## Reuse line —
  * the - map: line when any term hits, else the none line (which needs >= NONE_TERMS_MIN terms) —
  * plus up to 5 `path:line "text"` candidates per matched file for the `new:` citations. The
- * plan's repo is resolved exactly like the write gate resolves it (planRoots' last root). The
+ * plan's repo is resolved exactly like the write gate resolves it (mappedPlanRepo). The
  * command writes nothing but the map's own graph and stamp.
  */
 function runMap(plan: string, terms: string[], deps: ReuseDeps): ReuseOutcome {
 	const out: string[] = [];
 	const err: string[] = [];
-	if (!plan || !terms.length) return { code: 2, out, err: ['usage: neurastream reuse map <plan.md> "<term>"...'] };
+	const planPath = path.resolve(plan);
+	if (!plan || !terms.length || !planPath.endsWith(".md") || !existsSync(planPath)) return { code: 2, out, err: ['usage: neurastream reuse map <plan.md> "<term>"...'] };
 	if (terms.length > MAX_TERMS) return { code: 1, out, err: [`reuse map: ${terms.length} terms (at most ${MAX_TERMS} — each term is one graphify query)`] };
 	const options = optionTermProblems(terms);
 	if (options.length) return { code: 1, out, err: options };
-	const planPath = path.resolve(plan);
-	const repo = planRoots(planPath, existsSync(planPath) ? readFileSync(planPath, "utf8") : "").at(-1)!;
 	const cfg = loadConfig({ home: deps.home, env: deps.env }).reuse_map;
+	const mapped = cfg.repos.map((r) => path.resolve(expandHome(r)));
+	const repo = mappedPlanRepo(planPath, readFileSync(planPath, "utf8"), mapped);
 	if (!cfg.enabled) return { code: 1, out, err: [`reuse map: the reuse map is off — run \`neurastream reuse on ${repo}\` first`] };
-	if (!cfg.repos.map((r) => path.resolve(expandHome(r))).includes(repo))
+	if (!mapped.includes(repo))
 		return { code: 1, out, err: [`reuse map: ${repo} is not mapped — run \`neurastream reuse on ${repo}\` first`] };
 	const vp = versionProblem();
 	if (vp) return { code: 1, out, err: [`reuse map: ${vp}`] };

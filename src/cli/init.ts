@@ -21,10 +21,18 @@ const BLOCKERS: { name: string; fn: string }[] = [
 	{ name: "deny-text", fn: "denyText" },
 	{ name: "no-push", fn: "noPush" },
 ];
+/** sha256 of the shipped Python blockers. `init` replaces a blocker only while its bytes match one of these. */
+const PYTHON_ORIGINALS: Record<string, string> = {
+	"deny-command": "ec3a3c40d05a6e466d1e9d33bc2177f2458d5915bb301fd4f9e78195ff22a84b",
+	"deny-path": "9a5e1f5e9cfa8cf0bebd43e149d7415907f4aa0867b66e85104173d3136a0cf1",
+	"deny-text": "1bcb1704474213078180527ea1e493a60f33a844070b9d7a617a38e0ee99fde2",
+	"no-push": "aeeb7a653200ca068f9e85d69b1cf04a8cbb695c69c558b84786183ff1223dd2",
+};
 
 export interface InitResult {
 	created: string[];
 	unchanged: string[];
+	differs: string[];
 	allowed: string[];
 }
 
@@ -99,6 +107,25 @@ function blockerWrapper(fn: string): string {
 	return `#!/usr/bin/env bun\nimport { ${fn}, runBlockerScript } from ${JSON.stringify(from)};\n\nrunBlockerScript(${fn});\n`;
 }
 
+/** A blocker is replaced only while it is the shipped Python original; any other edited body is reported and left alone. */
+function putBlocker(dest: string, name: string, fn: string, created: string[], unchanged: string[], differs: string[]): void {
+	const wrapper = blockerWrapper(fn);
+	if (!existsSync(dest)) return putFile(dest, wrapper, 0o755, created, unchanged);
+	const body = readFileSync(dest);
+	if (body.equals(Buffer.from(wrapper))) {
+		unchanged.push(dest);
+		return;
+	}
+	if (createHash("sha256").update(body).digest("hex") === PYTHON_ORIGINALS[name]) {
+		writeFileSync(dest, wrapper, { mode: 0o755 });
+		chmodSync(dest, 0o755);
+		created.push(dest);
+		return;
+	}
+	unchanged.push(dest);
+	differs.push(dest);
+}
+
 function note(name: string): string {
 	return readFileSync(join(PACKAGE_ROOT, "templates/notes", name), "utf8");
 }
@@ -112,6 +139,7 @@ Empty until \`agent-score board\` writes this file. Do not hand-edit after that.
 export function initHome(home: string, opts: { invoked?: string; env?: NodeJS.ProcessEnv; agentDir?: string; allow?: string[]; ask?: () => string } = {}): InitResult {
 	const created: string[] = [];
 	const unchanged: string[] = [];
+	const differs: string[] = [];
 	const invoked = opts.invoked ?? "";
 	// The allow-list is settled before anything is written, so a bad slug leaves no trace.
 	const slugs = opts.allow ?? (opts.ask ? opts.ask().split(",").map(s => s.trim()).filter(s => s !== "") : undefined);
@@ -146,11 +174,9 @@ export function initHome(home: string, opts: { invoked?: string; env?: NodeJS.Pr
 		if (!queueText.includes("{{HOME}}")) throw new Error("templates/queue/TEMPLATE.md has no {{HOME}} placeholder");
 		putFile(join(cfg.paths.agent_dir, "queue", "TEMPLATE.md"), queueText.replaceAll("{{HOME}}", home), 0o644, created, unchanged);
 	}
-	for (const b of BLOCKERS) {
-		putFile(join(cfg.paths.blockers, b.name), blockerWrapper(b.fn), 0o755, created, unchanged);
-	}
+	for (const b of BLOCKERS) putBlocker(join(cfg.paths.blockers, b.name), b.name, b.fn, created, unchanged, differs);
 	if (slugs?.length) allowAgents(cfg.paths.subagents, slugs);
-	return { created, unchanged, allowed: [...allowedAgents(cfg.paths.subagents)] };
+	return { created, unchanged, differs, allowed: [...allowedAgents(cfg.paths.subagents)] };
 }
 
 export function printInit(result: InitResult): void {
@@ -161,6 +187,7 @@ export function printInit(result: InitResult): void {
 		for (const p of result.created) console.log(`  ${p}`);
 		if (result.unchanged.length) console.log(`neurastream init: left ${result.unchanged.length} existing file(s) alone`);
 	}
+	for (const p of result.differs) console.log(`${p} differs from the shipped Python original; left alone — move it aside and rerun neurastream init`);
 	if (result.allowed.length === 0) console.log("no subagents allowed yet: neurastream agents allow <name>");
 }
 

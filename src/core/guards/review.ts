@@ -11,7 +11,7 @@ import { defaultRunner, listOpenMrs, mentioned, type CommandRunner, type OpenMr 
 import { reviewHash } from "../plan-approval.ts";
 import * as q from "../queue/lib.ts";
 import { unlandedRows } from "../wip-check.ts";
-import { findingsValue, log, newProgressEntries, progressEntries, type Spawner } from "./state.ts";
+import { findingsValue, helperPlan, type HelperPlan, log, newProgressEntries, progressEntries, readStaffingEntries, type Spawner } from "./state.ts";
 
 // --- plan review gate state (plan 20261028_1600): the open-MR cache beside the edit window ---
 
@@ -119,53 +119,60 @@ export function reviewPassProblem(named: string[], brief: string, agent: string,
 	return null;
 }
 
-/** A subagent's `PLAN REVIEW` or `CODE REVIEW` (P6) entry records the review of the plan it edited; Main's edit path never reaches this. */
-export function recordReviews(e: PlanEditEvent, cfg: Config): void {
-	const entries = newProgressEntries(e.before, e.after).filter(b => REVIEW_LINE.test(b));
-	if (!entries.length) return;
+/** A sub's PLAN REVIEW / CODE REVIEW lines (P6) count against the review snapshot of the plan its exact name is bound to as `review` (`bound`). Main's edit path never reaches this. */
+export function recordReviews(e: PlanEditEvent, cfg: Config, bound: HelperPlan | null): void {
+	if (!newProgressEntries(e.before, e.after).some(b => REVIEW_LINE.test(b))) return;
 	// Lock order: review-spawns.json.lock -> plan-reviews.json.lock (strictly acyclic).
-	withFileLock(`${reviewSpawnsFile(cfg.paths)}.lock`, () => {
-		const spawns = readReviewSpawns(cfg.paths);
-		const found = matchReviewSpawn(spawns, e.agentId ?? "");
-		if (!found) return;
-		const { name, spawn } = found;
-		withFileLock(`${planReviewsFile(cfg.paths)}.lock`, () => {
-			const reviews = readPlanReviews(cfg.paths);
-			const code = readCodeReviews(cfg.paths);
-			for (const block of entries) {
-				const kind = REVIEW_LINE.exec(block)![1];
-				const repeat = spawn.verdicts > 0;
-				spawn.verdicts++;
-				const at = nowSec();
-				// Judged against the plan as the spawn first saw it (P4k): a plan that moved during the review cannot pass.
-				const record: PlanReview = repeat
-					? { verdict: "FAIL", hash: spawn.hash, finding: "review spawn wrote 2 verdicts", at, by: name }
-					: reviewHash(e.after) !== spawn.hash
-						? { verdict: "FAIL", hash: spawn.hash, finding: "plan changed during review", at, by: name }
-						: { verdict: REVIEW_LINE.exec(block)![2] === "PASS" ? "PASS" : "FAIL", hash: spawn.hash, finding: findingsValue(block) ?? "", at, by: name };
-				// A CODE REVIEW record covers only the phases the verdict names before its Findings line: a phase in the Findings text ("see P2") is a reference, not coverage; an entry without a Findings line covers nothing.
-				if (kind === "CODE") {
-					const head = block.slice(0, Math.max(block.indexOf("Findings:"), 0));
-					code[e.path] = { ...record, phases: [...new Set([...head.matchAll(/\bP\d+[a-z]?\b/g)].map(m => m[0]))] };
-				} else reviews[e.path] = record;
-			}
-			writePlanReviewsUnlocked(reviews, code, cfg);
-		});
-		writeReviewSpawnsUnlocked(spawns, cfg.paths);
-	});
+	withFileLock(`${reviewSpawnsFile(cfg.paths)}.lock`, () => recordReviewsUnlocked(e, cfg, readReviewSpawns(cfg.paths), bound, false));
 }
 
-/** P4k backstop, at a sub agent's end: a named review spawn whose PLAN REVIEW line reached no edit (a path the write targets miss) is recorded here. Returns Main's note when the spawn wrote no verdict at all. */
+/** recordReviews' body under the review-spawns lock, on a snapshot the caller has read. Writes the snapshot back when a verdict is recorded. */
+function recordReviewsUnlocked(e: PlanEditEvent, cfg: Config, spawns: Record<string, ReviewSpawn>, bound: HelperPlan | null, backstop: boolean): void {
+	const entries = newProgressEntries(e.before, e.after).filter(b => REVIEW_LINE.test(b));
+	const name = e.agentId ?? "";
+	const spawn = Object.hasOwn(spawns, name) ? spawns[name] : undefined;
+	if (!entries.length || !spawn || bound?.role !== "review" || bound.plans[0] !== e.path) return;
+	withFileLock(`${planReviewsFile(cfg.paths)}.lock`, () => {
+		const reviews = readPlanReviews(cfg.paths);
+		const code = readCodeReviews(cfg.paths);
+		for (const block of entries) {
+			const kind = REVIEW_LINE.exec(block)![1];
+			const repeat = spawn.verdicts > 0;
+			spawn.verdicts++;
+			const at = nowSec();
+			// Judged against the plan as the spawn first saw it (P4k): a plan that moved during the review cannot pass.
+			const pass = REVIEW_LINE.exec(block)![2] === "PASS";
+			const record: PlanReview = repeat
+				? { verdict: "FAIL", hash: spawn.hash, finding: "review spawn wrote 2 verdicts", at, by: name }
+				: reviewHash(e.after) !== spawn.hash
+					? { verdict: "FAIL", hash: spawn.hash, finding: "plan changed during review", at, by: name }
+					: backstop && pass
+						? { verdict: "FAIL", hash: spawn.hash, finding: `PASS reached ${e.path} with no edit hook; re-review`, at, by: name }
+						: { verdict: pass ? "PASS" : "FAIL", hash: spawn.hash, finding: findingsValue(block) ?? "", at, by: name };
+			// A CODE REVIEW record covers only the phases the verdict names before its Findings line: a phase in the Findings text ("see P2") is a reference, not coverage; an entry without a Findings line covers nothing.
+			if (kind === "CODE") {
+				const head = block.slice(0, Math.max(block.indexOf("Findings:"), 0));
+				code[e.path] = { ...record, phases: [...new Set([...head.matchAll(/\bP\d+[a-z]?\b/g)].map(m => m[0]))] };
+			} else reviews[e.path] = record;
+		}
+		writePlanReviewsUnlocked(reviews, code, cfg);
+	});
+	writeReviewSpawnsUnlocked(spawns, cfg.paths);
+}
+
+/** P4k backstop, at a sub agent's end: a named review spawn whose PLAN REVIEW line reached no edit (a path the write targets miss) is recorded here. Returns Main's note when the spawn wrote no verdict at all. The binding is read once, outside the lock. */
 export function reviewSpawnEnd(agentId: string, cfg: Config): string | null {
-	const found = matchReviewSpawn(readReviewSpawns(cfg.paths), agentId);
-	if (!found || found.spawn.verdicts > 0) return null;
-	const { name, spawn } = found;
-	const after = readPlanText(spawn.plan);
-	if (newProgressEntries(spawn.text, after).some(b => REVIEW_LINE.test(b))) {
-		recordReviews({ path: spawn.plan, before: spawn.text, after, agent: "sub", agentId: name }, cfg);
-		return null;
-	}
-	return `${name} wrote no verdict on ${spawn.plan}.`;
+	const bound = helperPlan(agentId, readStaffingEntries(cfg.paths));
+	let note: string | null = null;
+	withFileLock(`${reviewSpawnsFile(cfg.paths)}.lock`, () => {
+		const spawns = readReviewSpawns(cfg.paths);
+		const spawn = Object.hasOwn(spawns, agentId) ? spawns[agentId] : undefined;
+		if (!spawn || spawn.verdicts > 0) return;
+		const after = readPlanText(spawn.plan);
+		if (newProgressEntries(spawn.text, after).some(b => REVIEW_LINE.test(b))) recordReviewsUnlocked({ path: spawn.plan, before: spawn.text, after, agent: "sub", agentId }, cfg, spawns, bound, true);
+		else note = `${agentId} wrote no verdict on ${spawn.plan}.`;
+	});
+	return note;
 }
 
 /** P4f: a `Plan review: <plan>` brief from Main, by a configured review agent (the exemption from the plan gate). */
@@ -189,13 +196,17 @@ export function reviewRole(name: string | undefined, named: string[], brief: str
 	return { plan, problem: null };
 }
 
-/** P4f/P4k: the named review spawns, spawn name → its review role: the plan, the plan text and hash as the spawn first saw them, and the verdicts it wrote (review-spawns.json in the state dir). */
+/** P4f/P4k: the named review spawns, spawn name → its review role: the plan, the plan text and hash as the spawn first saw them, the verdicts it wrote, and `at` (epoch sec; an entry without it reads as 0). review-spawns.json in the state dir. */
 export interface ReviewSpawn {
 	plan: string;
 	text: string;
 	hash: string;
 	verdicts: number;
+	at?: number;
 }
+
+/** A review snapshot serves its reviewer while the reviewer lives (verdict, repeat check, pane end); 7 days also keeps a plan absent on this branch. */
+export const REVIEW_SPAWN_KEEP_SEC = 7 * 86400;
 
 function reviewSpawnsFile(paths: Pick<q.QueuePaths, "queue_state">): string {
 	return path.join(paths.queue_state, "review-spawns.json");
@@ -211,7 +222,14 @@ export function readReviewSpawns(paths: Pick<q.QueuePaths, "queue_state">): Reco
 }
 
 function writeReviewSpawnsUnlocked(spawns: Record<string, ReviewSpawn>, paths: Pick<q.QueuePaths, "queue_state">): void {
-	writeAtomicSync(reviewSpawnsFile(paths), `${JSON.stringify(spawns, null, 2)}\n`);
+	// Bounded (plan 20261211 P1): an entry older than REVIEW_SPAWN_KEEP_SEC goes, and a kept entry keeps only its Progress section, none after a verdict.
+	const now = nowSec();
+	const kept: Record<string, ReviewSpawn> = {};
+	for (const [name, s] of Object.entries(spawns)) {
+		if (now - (s.at ?? 0) > REVIEW_SPAWN_KEEP_SEC) continue;
+		kept[name] = { ...s, text: s.verdicts > 0 ? "" : `## Progress\n${q.progressBody(s.text)}` };
+	}
+	writeAtomicSync(reviewSpawnsFile(paths), `${JSON.stringify(kept, null, 2)}\n`);
 }
 
 function readPlanText(file: string): string {
@@ -228,20 +246,12 @@ export function recordReviewSpawn(name: string, plan: string | null, paths: Pick
 		const spawns = readReviewSpawns(paths);
 		if (plan) {
 			const text = readPlanText(plan);
-			spawns[name] = { plan, text, hash: reviewHash(text), verdicts: 0 };
+			spawns[name] = { plan, text, hash: reviewHash(text), verdicts: 0, at: nowSec() };
 		} else delete spawns[name];
 		writeReviewSpawnsUnlocked(spawns, paths);
 	});
 }
 
-/** The review role an agent id belongs to: its spawn name, or the name without a -<digits> suffix (a sub agent's id, plan P4f gap). */
-export function matchReviewSpawn(spawns: Record<string, ReviewSpawn>, agentId: string): { name: string; spawn: ReviewSpawn } | null {
-	for (const name of [agentId, agentId.replace(/-\d+$/, "")]) {
-		const spawn = Object.hasOwn(spawns, name) ? spawns[name] : undefined;
-		if (spawn && typeof spawn.plan === "string") return { name, spawn };
-	}
-	return null;
-}
 
 /** P4f: the secret-read deny: credential dirs under a home, and env files. Shell text expands `~` to the process home (queue lib) while config points at the sandbox home in tests, so both roots are judged; they are the same directory in production. */
 function secretPath(p: string, cfg: Config, cwd: string): boolean {
@@ -266,9 +276,9 @@ function reviewShellProblem(command: string, cfg: Config): string | null {
 	if (/[\r\n]/.test(command)) return "a multi-line command";
 	if (command.includes("`") || command.includes("$(") || command.includes("<(") || command.includes(">(")) return "command substitution";
 	if (q.withoutQuotedRedirects(command).includes(">")) return "a shell redirect";
-	for (const raw of command.split(/&&|\|\||[|;&]/)) {
+	for (const raw of command.split(q.SHELL_SEGMENT)) {
 		const seg = raw.trim();
-		const toks = seg.split(/\s+/);
+		const toks = q.shellWords(seg);
 		const pre = cfg.review.shell_allow.find(p => seg.startsWith(p) && (seg.length === p.length || /\s/.test(seg.charAt(p.length))));
 		if (!pre) return `${toks[0] || "an empty segment"} is not a review.shell_allow command`;
 		const opt = toks.find(t => SHELL_DENY_OPTS.some(o => t === o || t.startsWith(`${o}=`)));
@@ -280,8 +290,10 @@ function reviewShellProblem(command: string, cfg: Config): string | null {
 }
 
 /** P4f: a named review spawn may read, use todo, and edit only its own plan. Shell, spawn, cancel and MCP tools are denied; so are secret reads. */
-export function reviewLockProblem(e: ToolEvent, cfg: Config): string | null {
-	const plan = matchReviewSpawn(readReviewSpawns(cfg.paths), e.agentId ?? "")?.spawn.plan ?? null;
+export function reviewLockProblem(e: ToolEvent, cfg: Config, bound: HelperPlan | null): string | null {
+	if (bound?.role === "ambiguous") return `review lock: ${e.agentId} is bound to ${bound.plans.join(", ")} with a planner or review role; one role per name — Main stops this pane.`;
+	if (bound?.role !== "review") return null;
+	const plan = bound.plans[0];
 	if (!plan) return null;
 	const input = e.input ?? {};
 	if (cfg.guards.write_tools.includes(e.tool)) {

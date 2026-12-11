@@ -5,6 +5,7 @@ import path from "node:path";
 import type { PlanEditEvent } from "../adapter.ts";
 import { currentPlanner } from "../autonomy.ts";
 import { heldByOther } from "../claims.ts";
+import { nowSec, strftime } from "../clock.ts";
 import type { Config } from "../config.ts";
 import { MAIN_ONLY_LINE } from "../plan-approval.ts";
 import * as q from "../queue/lib.ts";
@@ -33,11 +34,12 @@ import {
 	type QueryBudget,
 	type ReuseGraph,
 } from "../reuse-map.ts";
-import { plannerBody, plannerSpawnPlan } from "./planner.ts";
-import { codeReviewProblem, matchReviewSpawn, readReviewSpawns, recordReviews, REVIEW_LINE, REVIEW_LOOKALIKE } from "./review.ts";
+import { plannerBody, spawnNames } from "./planner.ts";
+import { codeReviewProblem, recordReviews, REVIEW_LINE, REVIEW_LOOKALIKE } from "./review.ts";
 import {
 	ALLOW,
 	findingsValue,
+	helperPlan,
 	heldProblem,
 	log,
 	MAIN_PLAN_FILE,
@@ -45,6 +47,7 @@ import {
 	newlyTicked,
 	newProgressEntries,
 	readMainReads,
+	readStaffingEntries,
 	type PlanEditDecision,
 } from "./state.ts";
 
@@ -84,6 +87,24 @@ function mainOnlyLines(text: string): string {
 	return text.split("\n").filter(l => MAIN_ONLY_LINE.test(l)).join("\n");
 }
 
+// P5: a new Progress entry stamped later than the local minute of the clock is a guessed stamp
+// (`date '+%F %H:%M'` is the only source); the `~` approximate marker does not exempt it.
+function aheadStampProblem(e: PlanEditEvent, cfg: Config): PlanEditDecision | null {
+	const now = strftime(nowSec(), "%Y-%m-%d %H:%M");
+	for (const b of newProgressEntries(e.before, e.after)) {
+		const m = /^- (\d{4}-\d{2}-\d{2}) ~?(\d{2}:\d{2})/.exec(b);
+		const stamp = m ? `${m[1]} ${m[2]}` : "";
+		if (!stamp || stamp <= now) continue;
+		log(cfg.paths.plan_guard_log, `RESTORE ${e.path} (ahead stamp)`);
+		return {
+			allow: false,
+			reason: `plan-guard: Progress stamp ${stamp} is ahead of the clock (${now}) — run \`date '+%F %H:%M'\` and use its output. The file was restored.`,
+			restore: { path: e.path, text: e.before || null },
+		};
+	}
+	return null;
+}
+
 /**
  * plan-edit: after a subagent changed a plan, everything outside "## Progress" and every
  * Main-only line must be unchanged, and every Progress entry the edit adds must carry a
@@ -92,12 +113,16 @@ function mainOnlyLines(text: string): string {
  * file itself before reporting).
  */
 export function checkPlanEdit(e: PlanEditEvent, cfg: Config, graph: ReuseGraph = realGraphify): PlanEditDecision {
+	const ahead = aheadStampProblem(e, cfg);
+	if (ahead) return ahead;
 	if (e.agent === "main") return checkMainPlan(e, cfg, graph);
+	// P1: one staffing.json read binds this sub (helperPlan); the planner and review rules below read its role.
+	const bound = helperPlan(e.agentId ?? "", readStaffingEntries(cfg.paths));
 	// planner mode P2 (b): the plan bound to this sub by its approved spawn (the `Planner role for`
 	// line) is the planner agent's to write — body freedom, but never the Main-only lines, and the
 	// header names its agent. Only while delegated: in main mode the spawn gate refused the
 	// Planner-role brief, and the plain Progress-only rule holds.
-	if (currentPlanner(cfg) === "delegated" && e.agentId !== undefined && plannerSpawnPlan(e.agentId, cfg.paths) === e.path) {
+	if (currentPlanner(cfg) === "delegated" && bound?.role === "planner" && bound.plans[0] === e.path) {
 		if (mainOnlyLines(e.after) !== mainOnlyLines(e.before)) {
 			log(cfg.paths.plan_guard_log, `RESTORE ${e.path} (planner wrote a Main-only line)`);
 			return {
@@ -109,7 +134,7 @@ export function checkPlanEdit(e: PlanEditEvent, cfg: Config, graph: ReuseGraph =
 		const name = e.agentId ?? "";
 		// The header records the agent the owner picked, not the spawn instance: a `glm-3` spawn
 		// satisfies `Planner: glm`, and the spawn form still works for plans written before this.
-		const names = new Set([name, name.replace(/-\d+$/, "")]);
+		const names = new Set(spawnNames(name));
 		const head = e.after.split(/^## /m)[0] ?? "";
 		if (!head.split("\n").some((l) => l.trim().startsWith("Planner: ") && names.has(l.trim().slice("Planner: ".length).trim()))) {
 			log(cfg.paths.plan_guard_log, `RESTORE ${e.path} (no Planner header)`);
@@ -120,8 +145,10 @@ export function checkPlanEdit(e: PlanEditEvent, cfg: Config, graph: ReuseGraph =
 			};
 		}
 		// Reuse map (plan 20261122_1828_reuse_map P2): the planner's plan body carries the map
-		// line or none line too — the same write-time check Main's plan text faces.
-		const reuse = reuseMapWriteProblems(e.after, e.path, cfg, graph);
+		// line or none line too — the same write-time check Main's plan text faces. Judged only when
+		// this edit changed the Reuse section: a stale citation in an untouched section is not this edit's.
+		const [reuseBefore, reuseAfter] = [e.before, e.after].map((t) => t.split(/^(?=## )/m).find((s) => /^## Reuse\b/.test(s)) ?? "");
+		const reuse = reuseBefore !== reuseAfter ? reuseMapWriteProblems(e.after, e.path, cfg, graph) : [];
 		if (reuse.length) {
 			log(cfg.paths.plan_guard_log, `RESTORE ${e.path} (reuse map)`);
 			return {
@@ -156,11 +183,11 @@ export function checkPlanEdit(e: PlanEditEvent, cfg: Config, graph: ReuseGraph =
 			restore: { path: e.path, text: e.before },
 		};
 	}
-	if (e.agent === "sub" && newProgressEntries(e.before, e.after).some(b => REVIEW_LINE.test(b)) && matchReviewSpawn(readReviewSpawns(cfg.paths), e.agentId ?? "")?.spawn.plan !== e.path) {
+	if (e.agent === "sub" && newProgressEntries(e.before, e.after).some(b => REVIEW_LINE.test(b)) && !(bound?.role === "review" && bound.plans[0] === e.path)) {
 		log(cfg.paths.plan_guard_log, `RESTORE ${e.path} review line from a spawn that is not its named review spawn`);
 		return { allow: false, reason: `plan-guard: a PLAN REVIEW or CODE REVIEW line counts only from the named review spawn of ${e.path}; the file was restored.`, restore: { path: e.path, text: e.before } };
 	}
-	recordReviews(e, cfg);
+	recordReviews(e, cfg, bound);
 	return ALLOW;
 }
 
@@ -308,9 +335,9 @@ function reuseMapBase(
 	lines: string[],
 	build: boolean,
 ): { repo: string; problems: string[] } {
-	const roots = planRoots(planPath, text);
-	const repo = roots[roots.length - 1]!;
-	if (!cfg.reuse_map.repos.map((r) => path.resolve(q.expandHome(r))).includes(path.resolve(repo)))
+	const mapped = cfg.reuse_map.repos.map((r) => path.resolve(q.expandHome(r)));
+	const repo = mappedPlanRepo(planPath, text, mapped);
+	if (!mapped.includes(repo))
 		return { repo, problems: [`reuse map: ${repo} is not mapped — run \`neurastream reuse on ${repo}\` first`] };
 	// A dashed term is refused before the seam runs: graphify would read it as an option.
 	const options = optionTermProblems(planTerms(lines));
@@ -448,6 +475,38 @@ export function planRoots(planPath: string, text: string): string[] {
 	const cut = planPath.indexOf("/docs/plans/");
 	const repo = cut >= 0 ? planPath.slice(0, cut) : path.dirname(path.dirname(path.dirname(planPath)));
 	return wt && wt !== "-" ? [wt, repo] : [repo];
+}
+
+/** The repo a plan's writes and `reuse map` resolve to: its last planRoots root, except that a linked worktree of a mapped repo resolves to that repo. Exported so `reuse map` and the write gate agree. */
+export function mappedPlanRepo(planPath: string, text: string, mapped: string[]): string {
+	const root = planRoots(planPath, text).at(-1)!;
+	const g = q.gitTop(root);
+	if (!g || g.top === g.repo) return path.resolve(root);
+	return mappedWorktreeOf(g.top, mapped) ?? g.top;
+}
+
+/** The mapped repo a linked worktree at `top` belongs to, or null. Its `.git` pointer must name <R>/.git/worktrees/<name>, and that dir must point back at <R>/.git (commondir) and at top/.git (gitdir), so a forged or stale pointer stays the worktree itself. */
+function mappedWorktreeOf(top: string, mapped: string[]): string | null {
+	let gd: string;
+	try {
+		gd = path.resolve(top, (/^gitdir:\s*(.+)$/m.exec(readFileSync(path.join(top, ".git"), "utf8"))?.[1] ?? "").trim());
+	} catch {
+		return null;
+	}
+	const m = /^(.*)\/\.git\/worktrees\/[^/]+$/.exec(gd);
+	if (!m) return null;
+	const repo = m[1]!;
+	const pointer = (file: string): string | null => {
+		try {
+			return q.realish(path.resolve(gd, readFileSync(path.join(gd, file), "utf8").trim()));
+		} catch {
+			return null;
+		}
+	};
+	if (!statSync(path.join(repo, ".git"), { throwIfNoEntry: false })?.isDirectory()) return null;
+	if (pointer("commondir") !== q.realish(path.join(repo, ".git")) || pointer("gitdir") !== q.realish(path.join(top, ".git"))) return null;
+	const real = q.realish(repo);
+	return mapped.find((r) => q.realish(r) === real) ?? null;
 }
 
 /** The same repo-relative file under the plan's other root (Worktree ↔ main checkout), or null when `abs` sits under neither. */

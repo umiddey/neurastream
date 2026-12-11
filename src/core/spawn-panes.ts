@@ -3,13 +3,16 @@
 // the spawning process in queue_state; only a recorded pane whose listed name still matches may
 // close, because `agent list` shows every pane on the server (Main's own, other projects too).
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Config } from "./config.ts";
 import { reviewSpawnEnd } from "./guards/review.ts";
 import type { AgentLifecycleState, RunnerAgentInfo } from "./runner.ts";
 import { endRunRow } from "./oc-run.ts";
 import { withFileLock, writeAtomicSync } from "./file-lock.ts";
+import { strftime } from "./clock.ts";
+import { helperPlan, readStaffingEntries } from "./guards/state.ts";
+import { progressBody, withProgress } from "./queue/lib.ts";
 
 /** One recorded pane: the helper name it was launched with, when pick-up was confirmed, and when a sweep first saw its turn ended. `run` is the spawn's oc-runs row start (the sweep ends that row when the pane goes). */
 export interface SweepPaneEntry {
@@ -102,18 +105,19 @@ type SweepVerdict = { paneId: string; verdict: "prune" | "keep" | "closed"; entr
  * SWEEP_ENDED_GRACE_MS, and whose listed name still equals the stored name (a reused paneId drops
  * the stale entry and keeps the pane). The first ended reading only stamps `ended`; any other state
  * clears it. An ended turn whose optional `busy` check returns true counts as `working` (so its
- * `ended` stamp clears and it is kept). `working`/`blocked`/`unknown` and unlisted panes are never touched. An empty list does
- * nothing — no stops, no write, entries kept — because a runner's `list()` also returns `[]` when
- * `.result.agents` is missing, and pruning then would wipe the allow-list. A failed stop keeps that
+ * `ended` stamp clears and it is kept). `working`/`blocked`/`unknown` and unlisted panes are never touched.
+ * An empty list is no panes: every recorded pane is pruned, since a runner's `list()` throws rather than
+ * returns `[]` for a reply without `.result.agents`. A failed stop keeps that
  * pane and its entry; the rest continue. One locked write, only when something changed. Every
  * dropped entry that carries a `run` ends its spawn's oc-runs row. When a turn reads ended, it
  * also calls `reviewSpawnEnd` so a review spawn with no edit hook records its verdict.
+ * A closed or gone pane whose helper left no Progress entry since its spawn gets one line on each staffed
+ * plan (`traceHelperEnd`); its record drops only once that line reads back, else the next sweep retries.
  */
 export async function sweepDoneSpawns(cfg: Config, seams: SweepSeams, now = Date.now()): Promise<{ closed: string[]; kept: string[] }> {
 	const closed: string[] = [];
 	const kept: string[] = [];
 	const agents = await seams.list();
-	if (agents.length === 0) return { closed, kept };
 	const panes = readSweepPanes(cfg);
 	const verdicts = await Promise.all(
 		Object.entries(panes).map(async ([paneId, entry]): Promise<SweepVerdict> => {
@@ -144,6 +148,20 @@ export async function sweepDoneSpawns(cfg: Config, seams: SweepSeams, now = Date
 		if (verdict === "closed") closed.push(paneId);
 		else if (verdict === "keep") kept.push(paneId);
 	}
+	// A closed or gone pane whose helper left no Progress entry since its spawn gets one line on each
+	// staffed plan; its record stays for the next sweep unless that line reads back.
+	const untraced = new Set<string>();
+	for (const { paneId, verdict } of verdicts) {
+		if (verdict !== "closed" && verdict !== "prune") continue;
+		const entry = panes[paneId]!;
+		let held = false;
+		try {
+			held = traceHelperEnd(cfg, entry.name, paneId, verdict === "closed" ? "closed" : "gone", entry.ts, now);
+		} catch {
+			// no ledger write may fail a sweep
+		}
+		if (!held) untraced.add(paneId);
+	}
 	if (verdicts.some((v) => v.verdict !== "keep" || v.entry)) {
 		const file = sweepPanesFile(cfg);
 		// Re-read under the lock: a spawn may have recorded a pane while the stops ran.
@@ -151,7 +169,7 @@ export async function sweepDoneSpawns(cfg: Config, seams: SweepSeams, now = Date
 			const next = readSweepPanes(cfg);
 			for (const { paneId, verdict, entry } of verdicts) {
 				if (next[paneId]?.name !== panes[paneId]!.name || next[paneId]?.ts !== panes[paneId]!.ts) continue; // re-recorded meanwhile
-				if (verdict !== "keep") delete next[paneId];
+				if (verdict !== "keep" && !untraced.has(paneId)) delete next[paneId];
 				else if (entry) next[paneId] = entry;
 			}
 			writeAtomicSync(file, `${JSON.stringify(next, null, 2)}\n`);
@@ -162,7 +180,7 @@ export async function sweepDoneSpawns(cfg: Config, seams: SweepSeams, now = Date
 	// Entries recorded before the run ledger existed carry no `run` and end nothing, and no
 	// ledger write may fail a sweep.
 	for (const { paneId, verdict } of verdicts) {
-		if (verdict !== "closed" && verdict !== "prune") continue;
+		if ((verdict !== "closed" && verdict !== "prune") || untraced.has(paneId)) continue;
 		const entry = panes[paneId]!;
 		if (entry.run === undefined) continue;
 		const seenEnded = verdict === "closed" || entry.ended !== undefined;
@@ -173,6 +191,37 @@ export async function sweepDoneSpawns(cfg: Config, seams: SweepSeams, now = Date
 		}
 	}
 	return { closed, kept };
+}
+
+/** True when a `## Progress` entry stamped at or after `since` (local `YYYY-MM-DD HH:MM`) names `name` as one word. */
+function namesSince(progress: string, name: string, since: string): boolean {
+	return progress.split(/^- /m).some((entry) => {
+		const stamp = /^(\d{4}-\d{2}-\d{2}) ~?(\d{2}:\d{2})/.exec(entry);
+		return stamp !== null && `${stamp[1]} ${stamp[2]}` >= since && entry.split(/[^\w-]+/).includes(name);
+	});
+}
+
+/**
+ * Writes `- <now> neurastream: helper <name> (pane <id>) <how> with no Progress entry since <spawn minute>. Findings: none`
+ * as the last Progress line of each plan the helper is staffed on, unless a Progress entry since its spawn already names it.
+ * True only when every such line reads back; a plan missing on disk has nothing to trace.
+ */
+function traceHelperEnd(cfg: Config, name: string, paneId: string, how: "closed" | "gone", spawnedAt: number, now: number): boolean {
+	const bound = helperPlan(name, readStaffingEntries(cfg.paths));
+	if (!bound) return true;
+	const since = strftime(Math.floor(spawnedAt / 60000) * 60, "%Y-%m-%d %H:%M");
+	const line = `- ${strftime(Math.floor(now / 1000), "%Y-%m-%d %H:%M")} neurastream: helper ${name} (pane ${paneId}) ${how} with no Progress entry since ${since}. Findings: none`;
+	let held = true;
+	for (const file of bound.plans) {
+		const ok = withFileLock(`${file}.lock`, () => {
+			if (!existsSync(file)) return true;
+			const text = readFileSync(file, "utf8");
+			if (!namesSince(progressBody(text), name, since)) writeAtomicSync(file, withProgress(text, line));
+			return namesSince(progressBody(readFileSync(file, "utf8")), name, since);
+		});
+		held = held && ok;
+	}
+	return held;
 }
 
 /** Observed pane state for wake dedupe: any lifecycle state, or "gone" (row vanished, or a reused paneId whose name no longer matches). */

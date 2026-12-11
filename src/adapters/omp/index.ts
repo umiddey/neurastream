@@ -26,7 +26,7 @@ import { fileClaimStore, type ClaimStore } from "../../core/claims.ts";
 import { nowSec } from "../../core/clock.ts";
 import { configFile, loadConfig, reloadingConfig, type Config } from "../../core/config.ts";
 import { tryLock, type HeldLock } from "../../core/file-lock.ts";
-import { checkInject, checkPlanEdit, checkStop, checkTool, findingsValue, MAIN_PLAN_FILE, mainId, mainStateDir, newProgressEntries, planReadNote, plannerSpawnPlan, recordMainResult, rekeySpawnFile, resetMainCalls, revertMainEdit, reviewSpawnEnd, STOP_PLAN_OFFER_REFUSAL } from "../../core/guards.ts";
+import { checkInject, checkPlanEdit, checkStop, checkTool, findingsValue, MAIN_PLAN_FILE, mainId, mainStateDir, newProgressEntries, planReadNote, recordMainResult, rekeySpawnFile, resetMainCalls, revertMainEdit, reviewSpawnEnd, STOP_PLAN_OFFER_REFUSAL } from "../../core/guards.ts";
 import { runDetectors, type DetectorInput } from "../../core/incident-detectors.ts";
 import { appendOwnerAnswer } from "../../core/incidents.ts";
 import { mainDetectors } from "../../core/main-start.ts";
@@ -174,7 +174,7 @@ function writeCheckSnapshot(tool: string, input: Record<string, unknown>, cwd: s
 
 // Plan files a subagent write/edit may touch: snapshot before the call so tool_result can verify
 // and restore (the original snapshotted inside checkCall; core returns pure decisions now).
-function snapshotPlans(tool: string, input: Record<string, unknown>, cwd: string, snap: Map<string, string>, main: boolean, plannerPlan: string | null, cfg: Config): void {
+function snapshotPlans(tool: string, input: Record<string, unknown>, cwd: string, snap: Map<string, string>, main: boolean, cfg: Config): void {
 	if (tool !== "write" && tool !== "edit") return;
 	const delegated = currentPlanner(cfg) === "delegated";
 	const plans = q.activePlans(cfg.paths);
@@ -191,10 +191,10 @@ function snapshotPlans(tool: string, input: Record<string, unknown>, cwd: string
 			continue;
 		}
 		if (!q.isOrchestrationPath(p, plans, cfg.paths.queue_index) || !q.planAt(p, plans)) {
-			// planner mode P2 (b): the brief's named plan snapshots before its create/edit so
-			// checkPlanEdit judges it (Planner header, Main-only lines) — a new plan file is not
-			// an indexed path yet, and every other plan write is refused pre-tool while delegated.
-			if (!(delegated && p === plannerPlan)) continue;
+			// planner mode P2: a delegated sub's plan write snapshots before its create or edit, indexed
+			// or not, so checkPlanEdit judges it against the before text (a new plan file is not indexed
+			// yet). The seam has already refused every plan write that is not the sub's own.
+			if (!(delegated && MAIN_PLAN_FILE.test(p))) continue;
 		}
 		try {
 			snap.set(p, readFileSync(p, "utf8"));
@@ -615,11 +615,9 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 		if (isSub) calls.set(id, n);
 		if (!isSub) callsSinceStop++;
 		const cwd = c.cwd ?? process.cwd();
-		// planner mode P2 (plan 20261102_1515): the plan a sub's approved spawn bound to it (the
-		// brief's `Planner role for <plan path>` line) — the gates check it against plan-path writes.
-		const plannerPlan = isSub ? plannerSpawnPlan(id, cfg.paths) : null;
+		// planner mode P2: a sub's plan writes are snapshotted for checkPlanEdit (see snapshotPlans).
 		const snap = new Map<string, string>();
-		snapshotPlans(tool, input, cwd, snap, !isSub, plannerPlan, cfg);
+		snapshotPlans(tool, input, cwd, snap, !isSub, cfg);
 		// Drain (src/core/rollover.ts): while a rollover is pending no new subagent starts; the
 		// running ones finish first. Subagents' own tool calls are unaffected. Main's task calls
 		// also carry the running job labels for the priority gate (20261025_0215 P2).
@@ -714,7 +712,7 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 					after = readFileSync(file, "utf8");
 				} catch {}
 				// agentId must be the agent identity (ctx.agent.id = spawn name for subs), not the
-				// tool-call id: matchReviewSpawn compares it with the registered review spawn name,
+				// tool-call id: the staffing binding (helperPlan) matches it exactly with the registered spawn name,
 				// and a toolCallId there made every named reviewer's verdict restore (2026-10-29).
 				const d = checkPlanEdit({ path: file, before, after, agent: c.kind === "sub" ? "sub" : "main", agentId: c.id ?? "main" }, cfg);
 				if (!d.allow && d.restore) {

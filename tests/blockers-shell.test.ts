@@ -158,6 +158,12 @@ describe("deny-path (plan P3): real mutation targets only", () => {
 	});
 });
 
+describe("P3: the live blockers are the TypeScript ones (fep5d's command)", () => {
+	test("a foreign plan's ln from a denied path into /tmp is allowed", () => {
+		expect(refused(denyPath, { ...bash("ln -sfn /home/ukd/.bun/install/cache /tmp/fep5d-head/cache"), foreign: true }, ["/home/ukd/.bun/**"])).toBe(false);
+	});
+});
+
 describe("plan files (plan P4): Progress edits are not blocked by deny-path", () => {
 	const PLANS = ["docs/plans/**"];
 

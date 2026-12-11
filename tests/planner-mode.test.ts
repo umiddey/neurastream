@@ -9,8 +9,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { runConfigKeys } from "../src/cli/config-set.ts";
 import { chatPlanner, currentPlanner, plannerBaselineFile, plannerFile, plannerPin, verifyPlannerMode } from "../src/core/autonomy.ts";
+import { nowSec } from "../src/core/clock.ts";
 import { configFile, loadConfig, type Config } from "../src/core/config.ts";
-import { checkPlanEdit, checkTool, plannerBody, plannerSpawnPlan, spawnProblem } from "../src/core/guards.ts";
+import { checkPlanEdit, checkTool, plannerBody, plannerSpawnPlan, spawnProblem, taskLaunch } from "../src/core/guards.ts";
 import { protectedHit, protectedPaths } from "../src/core/queue/lib.ts";
 
 const roots: string[] = [];
@@ -183,7 +184,7 @@ function bindPlanner(name: string, plan: string): string | null {
 	mkdirSync(join(root, "docs/plans"), { recursive: true });
 	mkdirSync(dirname(cfg.paths.subagents), { recursive: true });
 	writeFileSync(cfg.paths.subagents, "## Allowed\n\n- `task`\n");
-	return spawnProblem({ context: "# Goal\nRoute the planning.\n", tasks: [{ name, agent: "task", task: `Planner role for ${plan}\n\nDraft the plan for the thing.` }] }, cfg);
+	return taskLaunch({ context: "# Goal\nRoute the planning.\n", tasks: [{ name, agent: "task", task: `Planner role for ${plan}\n\nDraft the plan for the thing.` }] }, cfg, [], "main");
 }
 
 test("delegated: Main writing a NEW plan file is refused", () => {
@@ -230,7 +231,8 @@ test("delegated: the planner sub's brief-named NEW plan with its Planner header 
 test("delegated: the named review spawn may write its own plan's verdict, anyone else may not", () => {
 	writePlannerFile("delegated");
 	const plan = planPath("immediate/20261102_1801_planner_work.md");
-	writeFileSync(join(cfg.paths.queue_state, "review-spawns.json"), JSON.stringify({ revPunch: { plan, text: "", hash: "x", verdicts: 0 } }));
+	writeFileSync(join(cfg.paths.queue_state, "review-spawns.json"), JSON.stringify({ revPunch: { plan, text: "", hash: "x", verdicts: 0, at: nowSec() } }));
+	writeFileSync(join(cfg.paths.queue_state, "staffing.json"), JSON.stringify({ [plan]: { names: ["revPunch"], at: 1, roles: { revPunch: "review" } } }));
 	const line = "- 2026-11-02 23:40 revPunch: PLAN REVIEW: PASS — redundant: none — inefficient: none — insecure: none\n";
 	const pre = checkTool({ tool: "edit", input: { path: plan, old_string: "## Progress\n", new_string: `## Progress\n${line}` }, cwd: root, agent: "sub", agentId: "revPunch", calls: 0, paths: [], writes: [], command: "" }, cfg);
 	expect(pre.allow).toBe(true);
@@ -315,7 +317,7 @@ test("delegated: a sub WITHOUT a Planner-role brief writing any new plan file is
 	const pre = checkTool({ tool: "write", input: { path: plan, content: "# Smuggled\n" }, cwd: root, agent: "sub", agentId: "HelperOne", calls: 0, paths: [], writes: [], command: "" }, cfg);
 	expect(pre.allow).toBe(false);
 	expect(pre.reason).toContain("planner is delegated");
-	expect(pre.reason).toContain("Planner role for");
+	expect(pre.reason).toContain("yours: none");
 });
 
 test("mode main: a task brief with a Planner-role line is refused at spawn", () => {
@@ -452,4 +454,115 @@ test("(d10) a TTY config set of a mode key stamps and survives the next seam; an
 	rmSync(plannerBaselineFile(plannerPin(cfg)), { force: true });
 	expect((await capture(() => runConfigKeys(["set", "workspace.port", "7788"], root, true))).code).toBe(0);
 	expect(existsSync(plannerBaselineFile(plannerPin(cfg)))).toBe(false);
+});
+
+test("delegated: a bound planner name passes its plan edit; its suffixed spawn name, bound to nothing, is refused", () => {
+	writePlannerFile("delegated");
+	const plan = planPath("20261211_0144_suffix.md");
+	const before = "# Suffix plan\n\nPlanner: gfr\n\n## Phases\n- [ ] P1 research\n\n## Progress\nStatus: open\n";
+	const after = before.replace("P1 research", "P1 research and more");
+	expect(bindPlanner("gfr", plan)).toBeNull();
+	mkdirSync(cfg.paths.queue_state, { recursive: true });
+	writeFileSync(join(cfg.paths.queue_state, "staffing.json"), JSON.stringify({ [plan]: { names: ["gfr"], at: 1, roles: { gfr: "planner" } } }));
+	expect(checkPlanEdit({ path: plan, before, after, agent: "sub", agentId: "gfr" }, cfg).allow).toBe(true);
+	const d = checkPlanEdit({ path: plan, before, after, agent: "sub", agentId: "gfr-7" }, cfg);
+	expect(d.allow).toBe(false);
+	expect(d.reason).toContain("outside your progress entries");
+	expect(d.restore?.text).toBe(before);
+});
+
+// P1 (j): the binding is the exact spawn name. `gfr-7` with only `gfr` bound owns nothing here.
+test("(j) delegated: a suffixed spawn name bound to nothing is refused at the tool seam (yours: none) and its plan write is restored", () => {
+	writePlannerFile("delegated");
+	const plan = planPath("20261211_0144_exact.md");
+	const before = "# Exact plan\n\nPlanner: gfr\n\n## Phases\n- [ ] P1 research\n\n## Progress\nStatus: open\n";
+	const after = before.replace("P1 research", "P1 research and more");
+	mkdirSync(cfg.paths.queue_state, { recursive: true });
+	writeFileSync(join(cfg.paths.queue_state, "staffing.json"), JSON.stringify({ [plan]: { names: ["gfr"], at: 1, roles: { gfr: "planner" } } }));
+	const pre = checkTool({ tool: "edit", input: { path: plan, old_string: "P1 research", new_string: "P1 research and more" }, cwd: root, agent: "sub", agentId: "gfr-7", calls: 0, paths: [], writes: [], command: "" }, cfg);
+	expect(pre.allow).toBe(false);
+	expect(pre.reason).toContain("yours: none");
+	const d = checkPlanEdit({ path: plan, before, after, agent: "sub", agentId: "gfr-7" }, cfg);
+	expect(d.allow).toBe(false);
+	expect(d.restore?.text).toBe(before);
+});
+
+// P2 own-plan write authority: staffing.json alone binds a name to its plan, and a bound name
+// writes only its own plan (its Progress; its body only as the planner). planner-spawns.json and
+// review-spawns.json are history and never grant or refuse a write.
+const OWN_BODY = "# Own plan\n\nPlanner: someoneelse\n\n## Phases\n- [ ] P1 research\n\n## Progress\nStatus: open\n";
+type ToolCall = Parameters<typeof checkTool>[0];
+const editOf = (plan: string, agentId: string, oldString: string, newString: string): ToolCall => ({
+	tool: "edit",
+	input: { path: plan, old_string: oldString, new_string: newString },
+	cwd: root,
+	agent: "sub",
+	agentId,
+	calls: 0,
+	paths: [],
+	writes: [],
+	command: "",
+});
+function staff(plan: string, roles: Record<string, string>): void {
+	mkdirSync(cfg.paths.queue_state, { recursive: true });
+	writeFileSync(join(cfg.paths.queue_state, "staffing.json"), JSON.stringify({ [plan]: { names: Object.keys(roles), at: 1, roles } }));
+}
+
+test("P2 (a): a staffed reviewer writes its own verdict; a stale planner-spawns.json entry grants nothing", () => {
+	writePlannerFile("delegated");
+	const plan = planPath("20261211_0200_review_own.md");
+	mkdirSync(cfg.paths.queue_state, { recursive: true });
+	writeFileSync(join(cfg.paths.queue_state, "planner-spawns.json"), JSON.stringify({ rvw: plan }));
+	staff(plan, { rvw: "review" });
+	const entry = "- 2026-12-11 01:30 rvw: PLAN REVIEW: FAIL — redundant: none — inefficient: none — insecure: none\n  Findings: none\n";
+	const after = OWN_BODY.replace("Status: open\n", `Status: open\n${entry}`);
+	expect(checkTool(editOf(plan, "rvw", "Status: open\n", `Status: open\n${entry}`), cfg).allow).toBe(true);
+	expect(checkPlanEdit({ path: plan, before: OWN_BODY, after, agent: "sub", agentId: "rvw" }, cfg).allow).toBe(true);
+});
+
+test("P2 (b): a staffed implementer writes its own Progress entry with Findings", () => {
+	writePlannerFile("delegated");
+	const plan = planPath("20261211_0201_impl_own.md");
+	staff(plan, { imp: "implementer" });
+	const entry = "- 2026-12-11 01:31 imp: built P1.\n  Findings: none\n";
+	const after = OWN_BODY.replace("Status: open\n", `Status: open\n${entry}`);
+	expect(checkTool(editOf(plan, "imp", "Status: open\n", `Status: open\n${entry}`), cfg).allow).toBe(true);
+	expect(checkPlanEdit({ path: plan, before: OWN_BODY, after, agent: "sub", agentId: "imp" }, cfg).allow).toBe(true);
+});
+
+test("P2 (c): a staffed implementer changing its plan body is refused and restored", () => {
+	writePlannerFile("delegated");
+	const plan = planPath("20261211_0202_impl_body.md");
+	staff(plan, { imp: "implementer" });
+	const after = OWN_BODY.replace("P1 research", "P1 research and more");
+	const d = checkPlanEdit({ path: plan, before: OWN_BODY, after, agent: "sub", agentId: "imp" }, cfg);
+	expect(d.allow).toBe(false);
+	expect(d.restore?.text).toBe(OWN_BODY);
+});
+
+test("P2 (d): Main, delegated, may change a verify command in its own plan", () => {
+	writePlannerFile("delegated");
+	const p = planPath("20261211_0203_verify_cmd.md");
+	const before = "# Verify plan\n\n## Phases\n- [ ] P1 the work — verify: `bun test tests/a.test.ts`\n\n## Code read by Main\n- `tests/a.test.ts`\n\n## Progress\nStatus: open\n";
+	const after = before.replace("bun test tests/a.test.ts", "bun test --bail tests/a.test.ts");
+	const decision = checkPlanEdit({ path: p, before, after, agent: "main", agentId: "main" }, cfg);
+	expect(decision.reason).toBe("");
+	expect(decision.allow).toBe(true);
+});
+
+test("P2 (f): a name bound as planner on one plan and review on another is refused, one role per name", () => {
+	writePlannerFile("delegated");
+	const planA = planPath("20261211_0204_amb_a.md");
+	const planB = planPath("20261211_0204_amb_b.md");
+	mkdirSync(cfg.paths.queue_state, { recursive: true });
+	writeFileSync(
+		join(cfg.paths.queue_state, "staffing.json"),
+		JSON.stringify({
+			[planA]: { names: ["amb"], at: 1, roles: { amb: "planner" } },
+			[planB]: { names: ["amb"], at: 1, roles: { amb: "review" } },
+		}),
+	);
+	const d = checkTool(editOf(planA, "amb", "P1 research", "P1 research and more"), cfg);
+	expect(d.allow).toBe(false);
+	expect(d.reason).toContain("one role per name");
 });

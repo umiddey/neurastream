@@ -217,37 +217,62 @@ function spawnsFile(paths: Pick<q.QueuePaths, "queue_state">): string {
 	return path.join(paths.queue_state, "spawns.json");
 }
 
-function staffingFile(paths: Pick<q.QueuePaths, "queue_state">): string {
+export function staffingFile(paths: Pick<q.QueuePaths, "queue_state">): string {
 	return path.join(paths.queue_state, "staffing.json");
 }
 
-/** One staffing.json entry: the task names of a plan's newest spawn and when it was spawned (epoch sec). An old bare-array entry has no spawn time and reads as at 0. */
+/** One staffing.json entry: the names of a plan's spawns and when the newest was spawned (epoch sec). `roles` marks the names that hold a planner or review role; a name without one is an implementer. An old bare-array entry has no spawn time and reads as at 0. */
 export interface StaffingEntry {
 	names: string[];
 	at: number;
+	roles?: Record<string, "planner" | "review">;
 }
 
-/** plan → its staffing entry (staffing.json). */
-export function readStaffingEntries(paths: Pick<q.QueuePaths, "queue_state">): Record<string, StaffingEntry> {
+/** plan → its staffing entry (staffing.json). `strict` throws on an unreadable file (a binding read must fail closed); a missing file reads as {} either way. */
+export function readStaffingEntries(paths: Pick<q.QueuePaths, "queue_state">, strict = false): Record<string, StaffingEntry> {
+	let raw: unknown;
 	try {
-		const raw: unknown = JSON.parse(readFileSync(staffingFile(paths), "utf8"));
-		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-		const out: Record<string, StaffingEntry> = {};
-		for (const [k, v] of Object.entries(raw)) {
-			if (Array.isArray(v)) out[k] = { names: v.map(String), at: 0 };
-			else if (v && typeof v === "object" && "names" in v && Array.isArray(v.names)) {
-				out[k] = { names: v.names.map(String), at: "at" in v ? Number(v.at) || 0 : 0 };
-			}
-		}
-		return out;
-	} catch {
+		raw = JSON.parse(readFileSync(staffingFile(paths), "utf8"));
+	} catch (err) {
+		if (strict && (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
 		return {};
 	}
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+	const out: Record<string, StaffingEntry> = {};
+	for (const [k, v] of Object.entries(raw)) {
+		if (Array.isArray(v)) out[k] = { names: v.map(String), at: 0 };
+		else if (v && typeof v === "object" && "names" in v && Array.isArray(v.names)) {
+			const roles: Record<string, "planner" | "review"> = {};
+			if ("roles" in v && v.roles && typeof v.roles === "object") {
+				for (const [n, r] of Object.entries(v.roles)) if (r === "planner" || r === "review") roles[n] = r;
+			}
+			out[k] = { names: v.names.map(String), at: "at" in v ? Number(v.at) || 0 : 0, ...(Object.keys(roles).length ? { roles } : {}) };
+		}
+	}
+	return out;
 }
 
-/** plan → the task names of its newest spawn (staffing.json); read for the staffed check. */
+/** plan → the task names of its spawns (staffing.json); read for the staffed check. */
 export function readStaffing(paths: Pick<q.QueuePaths, "queue_state">): Record<string, string[]> {
 	return Object.fromEntries(Object.entries(readStaffingEntries(paths)).map(([f, e]) => [f, e.names]));
+}
+
+export interface HelperPlan {
+	plans: string[];
+	role: "planner" | "review" | "implementer" | "ambiguous";
+}
+
+/** The plan(s) whose staffing entry holds `agentId` exactly. One entry: its role. Two+ entries all implementers (an unnamed agent-kind label) → implementer; two+ where any is planner or review → ambiguous. None → null. Pure: `entries` is a readStaffingEntries result the caller holds. */
+export function helperPlan(agentId: string, entries: Record<string, StaffingEntry>): HelperPlan | null {
+	if (!agentId) return null;
+	const hits = Object.entries(entries)
+		.filter(([, e]) => e.names.includes(agentId))
+		.map(([file, e]) => ({ file, role: e.roles?.[agentId] ?? ("implementer" as const) }));
+	const [first] = hits;
+	if (!first) return null;
+	const plans = hits.map(h => h.file);
+	if (hits.length === 1) return { plans, role: first.role };
+	return { plans, role: hits.some(h => h.role !== "implementer") ? "ambiguous" : "implementer" };
 }
 
 export function readSpawns(paths: Pick<q.QueuePaths, "queue_state">): Record<string, string> {
@@ -262,8 +287,11 @@ export function readSpawns(paths: Pick<q.QueuePaths, "queue_state">): Record<str
 	}
 }
 
-/** Remember the "## Progress" hash of the plans an agent was just spawned on. With `staffing`, also record the spawn's task names per plan (staffing.json); a plan's entry is replaced by the newest spawn that names it. */
-export function recordSpawns(files: string[], paths: Pick<q.QueuePaths, "queue_state">, staffing: Record<string, string[]> = {}): void {
+/** Plan → (name → role) of one call's spawns; null marks an unnamed agent-kind label. */
+export type StaffingRoles = Record<string, "planner" | "review" | "implementer" | null>;
+
+/** Remember the "## Progress" hash of the plans an agent was just spawned on. With `staffing` (plan → its named spawns), also record the names in staffing.json: a named role moves the name off every other plan (a name is bound to one plan); null (unnamed label) only merges. Planner and review roles are kept per name, an implementer role clears them. Returns the staffing.json write failure, null when written or nothing to write: the caller refuses the spawn on it, so it never runs unbound. */
+export function recordSpawns(files: string[], paths: Pick<q.QueuePaths, "queue_state">, staffing: Record<string, StaffingRoles> = {}): string | null {
 	const spFile = spawnsFile(paths);
 	try {
 		withFileLock(`${spFile}.lock`, () => {
@@ -278,18 +306,38 @@ export function recordSpawns(files: string[], paths: Pick<q.QueuePaths, "queue_s
 	} catch (err) {
 		log(`${paths.queue_state}/../main-guard.log`, `cannot write ${spFile}: ${err}`);
 	}
-	if (!Object.keys(staffing).length) return;
+	if (!Object.keys(staffing).length) return null;
 	const stFile = staffingFile(paths);
+	let failure: string | null = null;
 	try {
 		withFileLock(`${stFile}.lock`, () => {
-			const st = readStaffingEntries(paths);
+			const st = readStaffingEntries(paths, true);
 			const at = nowSec();
-			for (const [f, names] of Object.entries(staffing)) if (names.length) st[f] = { names: [...names], at };
+			for (const [f, named] of Object.entries(staffing)) {
+				for (const [name, role] of Object.entries(named)) {
+					if (role !== null) {
+						for (const [g, e] of Object.entries(st)) {
+							if (g === f || !e.names.includes(name)) continue;
+							e.names = e.names.filter(n => n !== name);
+							if (e.roles) delete e.roles[name];
+							if (!e.names.length) delete st[g];
+						}
+					}
+					const cur: StaffingEntry = st[f] ?? { names: [], at };
+					if (!cur.names.includes(name)) cur.names.push(name);
+					cur.at = at;
+					if (role === "planner" || role === "review") cur.roles = { ...cur.roles, [name]: role };
+					else if (role === "implementer" && cur.roles) delete cur.roles[name];
+					st[f] = cur;
+				}
+			}
 			writeAtomicSync(stFile, JSON.stringify(st, null, 1));
 		});
 	} catch (err) {
+		failure = String(err);
 		log(`${paths.queue_state}/../main-guard.log`, `cannot write ${stFile}: ${err}`);
 	}
+	return failure;
 }
 
 /**
@@ -315,11 +363,16 @@ export function deleteSpawnRecord(file: string, paths: Pick<q.QueuePaths, "queue
 	} catch {}
 }
 
-/** Plans with a running subagent: one of the plan's staffing names equals a running job label, or the label is that name with the spawner's uniqueness suffix ("-2", "-3", …; real snapshot 2026-10-25: `allocate()` keeps the exact name first, then appends). Pure; no job info staffs nothing. */
+/** A running job label holds `name`: the exact name, or the name with the spawner's uniqueness suffix ("-2", "-3", …; real snapshot 2026-10-25: `allocate()` keeps the exact name first, then appends). */
+export function jobHoldsName(name: string, runningJobs: string[]): boolean {
+	return runningJobs.some(j => j === name || j.startsWith(`${name}-`));
+}
+
+/** Plans with a running subagent: one of the plan's staffing names is held by a running job label (`jobHoldsName`). Pure; no job info staffs nothing. */
 export function staffedPlans(staffing: Record<string, string[]>, runningJobs: string[] | undefined): string[] {
 	if (!runningJobs?.length) return [];
 	return Object.entries(staffing)
-		.filter(([, names]) => names.some(n => runningJobs.some(j => j === n || j.startsWith(`${n}-`))))
+		.filter(([, names]) => names.some(n => jobHoldsName(n, runningJobs)))
 		.map(([file]) => file);
 }
 

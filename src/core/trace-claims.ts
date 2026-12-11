@@ -5,6 +5,7 @@
 // runs are masked, so a claim line can never carry a secret into findings or logs.
 
 import type { TraceEvent } from "./adapter.ts";
+import { SHELL_SEGMENT } from "./queue/lib.ts";
 
 export type ClaimKind =
 	| "tests-passed"
@@ -225,7 +226,7 @@ export function verifyClaims(claims: Claim[], events: TraceEvent[], related: Rel
 				// write operator before the path inside one command segment backs the claim,
 				// a bare mention (grep, cat) does not.
 				const written = calls.some((c2) =>
-					c2.args.split(/\n|&&|\|\||[;|]/).some((seg) => {
+					c2.args.split(SHELL_SEGMENT).some((seg) => {
 						const at = seg.indexOf(v);
 						return at >= 0 && SHELL_WRITE.test(seg.slice(0, at));
 					})
