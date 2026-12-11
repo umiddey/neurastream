@@ -600,7 +600,7 @@ export function repoRoot(p: string): string | null {
 
 // Symlinks resolved on the longest existing prefix (macOS: /tmp → /private/tmp); a path not yet
 // written keeps its tail. A helper's cwd comes back resolved, the plan's paths as written.
-function realish(p: string): string {
+export function realish(p: string): string {
 	const abs = path.resolve(p);
 	try {
 		return realpathSync(abs);

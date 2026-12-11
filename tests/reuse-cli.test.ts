@@ -152,10 +152,12 @@ function mapped(h: string): { bin: string; r1: string; plan: string } {
 	const work = join(h, "Work");
 	mkdirSync(work, { recursive: true });
 	const r1 = planRepo(work, "alpha");
+	const plan = join(r1, "docs/plans/20261126_1200_toy.md");
+	writeFileSync(plan, "");
 	writeConfig(h, work);
 	const bin = fakeBins(h);
 	expect(run(h, bin, ["on", r1]).code).toBe(0);
-	return { bin, r1, plan: join(r1, "docs/plans/20261126_1200_toy.md") };
+	return { bin, r1, plan };
 }
 
 describe("reuse on", () => {
@@ -459,6 +461,42 @@ describe("reuse map", () => {
 		const r = run(h, bin, ["map", plan, "-x", "zzz1", "zzz2"]);
 		expect(r.code).toBe(1);
 		expect(r.stderr).toContain('"-x"');
+	}, 60_000);
+
+	test("usage: a plan that is not an existing .md file is exit 2 with the usage line", () => {
+		const h = sandbox("map-usage-plan");
+		const { bin, plan } = mapped(h);
+		const notMd = run(h, bin, ["map", "plan-guard", "deny-path"]);
+		expect(notMd.code).toBe(2);
+		expect(notMd.stderr).toContain("usage: neurastream reuse map <plan.md>");
+		expect(run(h, bin, ["map", join(dirname(plan), "missing.md"), "alpha", "beta", "gamma"]).code).toBe(2);
+	}, 60_000);
+
+	test("a plan in a git worktree of a mapped repo maps against that repo", () => {
+		const h = sandbox("map-worktree");
+		const { bin, r1 } = mapped(h);
+		const wt = join(h, "Work", "alpha-wt");
+		git(r1, "worktree", "add", "-q", "--detach", wt);
+		mkdirSync(join(wt, "docs/plans"), { recursive: true });
+		const plan = join(wt, "docs/plans/20261126_1200_toy.md");
+		writeFileSync(plan, "");
+		const r = run(h, bin, ["map", plan, "alpha"]);
+		expect(r.code).toBe(0);
+		expect(r.stdout.split("\n")[0]).toBe('- map: graphify "alpha" → src/a.ts — cite: 1');
+	}, 60_000);
+
+	test("a plan in a git worktree of an unmapped repo refuses as not mapped", () => {
+		const h = sandbox("map-worktree-unmapped");
+		const { bin } = mapped(h);
+		const other = planRepo(join(h, "Elsewhere"), "other");
+		const wt = join(h, "Elsewhere", "other-wt");
+		git(other, "worktree", "add", "-q", "--detach", wt);
+		mkdirSync(join(wt, "docs/plans"), { recursive: true });
+		const plan = join(wt, "docs/plans/20261126_1200_toy.md");
+		writeFileSync(plan, "");
+		const r = run(h, bin, ["map", plan, "alpha"]);
+		expect(r.code).toBe(1);
+		expect(r.stderr).toContain("is not mapped");
 	}, 60_000);
 });
 

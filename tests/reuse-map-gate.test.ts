@@ -191,6 +191,33 @@ test("a plan whose repo is not in reuse_map.repos is refused with the reuse on f
 	expect(d.reason).toContain(`reuse on ${REPO}`);
 });
 
+test("a dir whose gitdir back-pointers disagree with a mapped repo's worktree is refused as itself", () => {
+	const dir = join(TMP, "fake-wt");
+	const gdir = join(REPO, ".git/worktrees/fake");
+	mkdirSync(join(dir, "docs/plans"), { recursive: true });
+	mkdirSync(gdir, { recursive: true });
+	writeFileSync(join(dir, ".git"), `gitdir: ${gdir}\n`);
+	writeFileSync(join(gdir, "commondir"), "../..\n");
+	writeFileSync(join(gdir, "gitdir"), "/elsewhere/fake/.git\n");
+	try {
+		const d = checkPlanEdit({ path: join(dir, "docs/plans/20261126_0900_toy.md"), before: "", after: body(GOOD_MAP), agent: "main", agentId: "main" }, cfg, fakeGraphify().graph);
+		expect(d.allow).toBe(false);
+		expect(d.reason).toContain(`${dir} is not mapped`);
+	} finally {
+		rmSync(join(REPO, ".git/worktrees"), { recursive: true, force: true });
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a .git pointer at a missing worktree of a mapped repo is refused as itself", () => {
+	const dir = join(TMP, "ghost-wt");
+	mkdirSync(join(dir, "docs/plans"), { recursive: true });
+	writeFileSync(join(dir, ".git"), `gitdir: ${REPO}/.git/worktrees/ghost\n`);
+	const d = checkPlanEdit({ path: join(dir, "docs/plans/20261126_0900_toy.md"), before: "", after: body(GOOD_MAP), agent: "main", agentId: "main" }, cfg, fakeGraphify().graph);
+	expect(d.allow).toBe(false);
+	expect(d.reason).toContain(`${dir} is not mapped`);
+});
+
 test("off means off: allowed and the seam is never called", () => {
 	const fake = fakeGraphify();
 	const d = checkPlanEdit({ path: PLAN, before: "", after: body(LEGACY_REUSE), agent: "main", agentId: "main" }, cfgOff, fake.graph);

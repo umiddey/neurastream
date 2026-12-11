@@ -314,9 +314,9 @@ function reuseMapBase(
 	lines: string[],
 	build: boolean,
 ): { repo: string; problems: string[] } {
-	const roots = planRoots(planPath, text);
-	const repo = roots[roots.length - 1]!;
-	if (!cfg.reuse_map.repos.map((r) => path.resolve(q.expandHome(r))).includes(path.resolve(repo)))
+	const mapped = cfg.reuse_map.repos.map((r) => path.resolve(q.expandHome(r)));
+	const repo = mappedPlanRepo(planPath, text, mapped);
+	if (!mapped.includes(repo))
 		return { repo, problems: [`reuse map: ${repo} is not mapped — run \`neurastream reuse on ${repo}\` first`] };
 	// A dashed term is refused before the seam runs: graphify would read it as an option.
 	const options = optionTermProblems(planTerms(lines));
@@ -454,6 +454,38 @@ export function planRoots(planPath: string, text: string): string[] {
 	const cut = planPath.indexOf("/docs/plans/");
 	const repo = cut >= 0 ? planPath.slice(0, cut) : path.dirname(path.dirname(path.dirname(planPath)));
 	return wt && wt !== "-" ? [wt, repo] : [repo];
+}
+
+/** The repo a plan's writes and `reuse map` resolve to: its last planRoots root, except that a linked worktree of a mapped repo resolves to that repo. Exported so `reuse map` and the write gate agree. */
+export function mappedPlanRepo(planPath: string, text: string, mapped: string[]): string {
+	const root = planRoots(planPath, text).at(-1)!;
+	const g = q.gitTop(root);
+	if (!g || g.top === g.repo) return path.resolve(root);
+	return mappedWorktreeOf(g.top, mapped) ?? g.top;
+}
+
+/** The mapped repo a linked worktree at `top` belongs to, or null. Its `.git` pointer must name <R>/.git/worktrees/<name>, and that dir must point back at <R>/.git (commondir) and at top/.git (gitdir), so a forged or stale pointer stays the worktree itself. */
+function mappedWorktreeOf(top: string, mapped: string[]): string | null {
+	let gd: string;
+	try {
+		gd = path.resolve(top, (/^gitdir:\s*(.+)$/m.exec(readFileSync(path.join(top, ".git"), "utf8"))?.[1] ?? "").trim());
+	} catch {
+		return null;
+	}
+	const m = /^(.*)\/\.git\/worktrees\/[^/]+$/.exec(gd);
+	if (!m) return null;
+	const repo = m[1]!;
+	const pointer = (file: string): string | null => {
+		try {
+			return q.realish(path.resolve(gd, readFileSync(path.join(gd, file), "utf8").trim()));
+		} catch {
+			return null;
+		}
+	};
+	if (!statSync(path.join(repo, ".git"), { throwIfNoEntry: false })?.isDirectory()) return null;
+	if (pointer("commondir") !== q.realish(path.join(repo, ".git")) || pointer("gitdir") !== q.realish(path.join(top, ".git"))) return null;
+	const real = q.realish(repo);
+	return mapped.find((r) => q.realish(r) === real) ?? null;
 }
 
 /** The same repo-relative file under the plan's other root (Worktree ↔ main checkout), or null when `abs` sits under neither. */
