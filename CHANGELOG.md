@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.58
+
+### Fixed
+
+- `neurastream spawn` can reuse a planner or reviewer name once its pane is gone. Example: respawning `i18nplan1` after its run ended no longer says `"i18nplan1" is a live planner … pick another name`; a name a running pane holds is still refused.
+
 ## 0.3.57
 
 ### Fixed

@@ -159,8 +159,12 @@ function recordingHost(): {
 function fakeRunner(opts: { sendState?: "idle" | "done" | "blocked"; sendError?: string; readOutput?: string; agents?: RunnerAgentInfo[]; waitStates?: ("idle" | "working" | "done" | "blocked")[]; withKeys?: boolean } = {}): {
 	runner: AgentRunner;
 	calls: { op: string; arg?: unknown }[];
+	preLists: number;
 } {
+	// `calls` holds the pane lifecycle; the live-name query `runSpawn` makes before `start` is counted in `preLists`.
 	const calls: { op: string; arg?: unknown }[] = [];
+	let preLists = 0;
+	let started = false;
 	let waitIndex = 0;
 	const handle: SpawnHandle = {
 		runner: "herdr",
@@ -172,9 +176,13 @@ function fakeRunner(opts: { sendState?: "idle" | "done" | "blocked"; sendError?:
 	};
 	return {
 		calls,
+		get preLists() {
+			return preLists;
+		},
 		runner: {
 			name: "herdr",
 			async start(spec: SpawnLaunchSpec) {
+				started = true;
 				calls.push({ op: "start", arg: spec });
 				return { ...handle, name: spec.name, target: spec.name, kind: spec.kind, cwd: spec.cwd };
 			},
@@ -200,7 +208,8 @@ function fakeRunner(opts: { sendState?: "idle" | "done" | "blocked"; sendError?:
 				return opts.readOutput ?? "finished P1 cleanly";
 			},
 			async list() {
-				calls.push({ op: "list" });
+				if (started) calls.push({ op: "list" });
+				else preLists++;
 				return opts.agents ?? [{ name: "omp-coder", kind: "omp", paneId: "w1:p42", state: "working", cwd: TOY }];
 			},
 			async stop(target) {
@@ -467,6 +476,25 @@ test("neurastream spawn: happy path runs start -> send(wait) -> read -> stop wit
 		keptPane: false,
 		output: "P1 complete: all tests pass",
 	});
+});
+
+test("neurastream spawn: a planner name no running pane holds spawns again; a live one is refused", async () => {
+	const staff = JSON.stringify({ [PLAN]: { names: ["plan-a"], at: 1, roles: { "plan-a": "planner" } } });
+	const args = ["--agent", "omp-coder", "--name", "plan-a", "--plan", PLAN, "--cwd", TOY, "--brief", "Implement P1 for the toy plan.", "--no-wait"];
+	let cfg = setupSandbox();
+	writeFileSync(join(STATE, "staffing.json"), staff);
+	const live = fakeRunner({ agents: [{ name: "plan-a", kind: "omp", paneId: "w1:p7", state: "working", cwd: TOY }] });
+	const err: string[] = [];
+	expect(await runSpawn(args, { loadConfig: () => cfg, getRunner: () => live.runner, out: () => {}, err: (l) => err.push(l) })).toBe(2);
+	expect(err.join("\n")).toContain('"plan-a" is a live planner');
+	expect(live.calls).toHaveLength(0);
+
+	cfg = setupSandbox();
+	writeFileSync(join(STATE, "staffing.json"), staff);
+	const ended = fakeRunner({ agents: [] });
+	expect(await runSpawn(args, { loadConfig: () => cfg, getRunner: () => ended.runner, out: () => {}, err: () => {} })).toBe(0);
+	expect(ended.preLists).toBe(1);
+	expect(ended.calls.map((c) => c.op)).toContain("start");
 });
 
 test("neurastream spawn: --keep-pane is refused as an unknown argument", async () => {
@@ -771,7 +799,8 @@ test("neurastream spawn writes one oc-runs row per attempt: ended on wait, open 
 
 test("neurastream spawn list, read, and stop management subcommands", async () => {
 	const cfg = setupSandbox();
-	const { runner, calls } = fakeRunner({ readOutput: "line 1\nline 2\n" });
+	const fake = fakeRunner({ readOutput: "line 1\nline 2\n" });
+	const { runner, calls } = fake;
 	const out: string[] = [];
 
 	expect(await runSpawn(["list", "--json"], { loadConfig: () => cfg, getRunner: () => runner, out: (l) => out.push(l), err: () => {} })).toBe(0);
@@ -792,8 +821,8 @@ test("neurastream spawn list, read, and stop management subcommands", async () =
 	expect(await runSpawn(["stop", "w1:p42"], { loadConfig: () => cfg, getRunner: () => runner, out: (l) => out.push(l), err: () => {} })).toBe(0);
 	expect(out).toEqual(["stopped w1:p42"]);
 
+	expect(fake.preLists).toBe(1);
 	expect(calls).toEqual([
-		{ op: "list" },
 		{ op: "read", arg: { target: "omp-coder", readOpts: { lines: 40 } } },
 		{ op: "stop", arg: "w1:p42" },
 	]);
