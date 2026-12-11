@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.57
+
+### Fixed
+
+- Main can spawn helpers again from the shell: `neurastream spawn --plan <plan.md>` no longer trips `tool.shell-plan` (0.3.56 refused it; the spawn checks still gate it). Helpers stay refused.
+
 ## 0.3.56
 
 ### Fixed
