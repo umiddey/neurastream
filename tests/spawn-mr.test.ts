@@ -87,6 +87,7 @@ const cfg: Config = (() => {
 {
 	const before = readFileSync(PLAN, "utf8");
 	writeFileSync(join(STATE, "review-spawns.json"), JSON.stringify({ rev1: { plan: PLAN, text: before, hash: reviewHash(before), verdicts: 0 } }));
+	writeFileSync(join(STATE, "staffing.json"), JSON.stringify({ [PLAN]: { names: ["rev1"], at: 1, roles: { rev1: "review" } } }));
 	checkPlanEdit(
 		{ path: PLAN, before, after: `${before}\n- PLAN REVIEW: PASS — redundant: none — inefficient: none — insecure: none — MRs: !211\n  Findings: none\n`, agent: "sub", agentId: "rev1" },
 		cfg,

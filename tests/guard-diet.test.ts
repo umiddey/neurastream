@@ -226,6 +226,7 @@ test("cancel wording in system notices, task results and incident lines does not
 test("a named review spawn may run read-only shell; rm, push and secret reads stay denied", () => {
 	fresh();
 	writeFileSync(join(STATE, "review-spawns.json"), JSON.stringify({ "rev-1": { plan: PLAN, text: "", hash: "x", verdicts: 0 } }));
+	writeFileSync(join(STATE, "staffing.json"), JSON.stringify({ [PLAN]: { names: ["rev-1"], at: 1, roles: { "rev-1": "review" } } }));
 	expect(reviewShell("git diff origin/main..HEAD").allow).toBe(true);
 	expect(reviewShell("rm x").allow).toBe(false);
 	expect(reviewShell("git push origin main").allow).toBe(false);
