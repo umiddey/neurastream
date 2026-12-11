@@ -486,3 +486,83 @@ test("(j) delegated: a suffixed spawn name bound to nothing is refused at the to
 	expect(d.allow).toBe(false);
 	expect(d.restore?.text).toBe(before);
 });
+
+// P2 own-plan write authority: staffing.json alone binds a name to its plan, and a bound name
+// writes only its own plan (its Progress; its body only as the planner). planner-spawns.json and
+// review-spawns.json are history and never grant or refuse a write.
+const OWN_BODY = "# Own plan\n\nPlanner: someoneelse\n\n## Phases\n- [ ] P1 research\n\n## Progress\nStatus: open\n";
+type ToolCall = Parameters<typeof checkTool>[0];
+const editOf = (plan: string, agentId: string, oldString: string, newString: string): ToolCall => ({
+	tool: "edit",
+	input: { path: plan, old_string: oldString, new_string: newString },
+	cwd: root,
+	agent: "sub",
+	agentId,
+	calls: 0,
+	paths: [],
+	writes: [],
+	command: "",
+});
+function staff(plan: string, roles: Record<string, string>): void {
+	mkdirSync(cfg.paths.queue_state, { recursive: true });
+	writeFileSync(join(cfg.paths.queue_state, "staffing.json"), JSON.stringify({ [plan]: { names: Object.keys(roles), at: 1, roles } }));
+}
+
+test("P2 (a): a staffed reviewer writes its own verdict; a stale planner-spawns.json entry grants nothing", () => {
+	writePlannerFile("delegated");
+	const plan = planPath("20261211_0200_review_own.md");
+	mkdirSync(cfg.paths.queue_state, { recursive: true });
+	writeFileSync(join(cfg.paths.queue_state, "planner-spawns.json"), JSON.stringify({ rvw: plan }));
+	staff(plan, { rvw: "review" });
+	const entry = "- 2026-12-11 01:30 rvw: PLAN REVIEW: FAIL — redundant: none — inefficient: none — insecure: none\n  Findings: none\n";
+	const after = OWN_BODY.replace("Status: open\n", `Status: open\n${entry}`);
+	expect(checkTool(editOf(plan, "rvw", "Status: open\n", `Status: open\n${entry}`), cfg).allow).toBe(true);
+	expect(checkPlanEdit({ path: plan, before: OWN_BODY, after, agent: "sub", agentId: "rvw" }, cfg).allow).toBe(true);
+});
+
+test("P2 (b): a staffed implementer writes its own Progress entry with Findings", () => {
+	writePlannerFile("delegated");
+	const plan = planPath("20261211_0201_impl_own.md");
+	staff(plan, { imp: "implementer" });
+	const entry = "- 2026-12-11 01:31 imp: built P1.\n  Findings: none\n";
+	const after = OWN_BODY.replace("Status: open\n", `Status: open\n${entry}`);
+	expect(checkTool(editOf(plan, "imp", "Status: open\n", `Status: open\n${entry}`), cfg).allow).toBe(true);
+	expect(checkPlanEdit({ path: plan, before: OWN_BODY, after, agent: "sub", agentId: "imp" }, cfg).allow).toBe(true);
+});
+
+test("P2 (c): a staffed implementer changing its plan body is refused and restored", () => {
+	writePlannerFile("delegated");
+	const plan = planPath("20261211_0202_impl_body.md");
+	staff(plan, { imp: "implementer" });
+	const after = OWN_BODY.replace("P1 research", "P1 research and more");
+	const d = checkPlanEdit({ path: plan, before: OWN_BODY, after, agent: "sub", agentId: "imp" }, cfg);
+	expect(d.allow).toBe(false);
+	expect(d.restore?.text).toBe(OWN_BODY);
+});
+
+test("P2 (d): Main, delegated, may change a verify command in its own plan", () => {
+	writePlannerFile("delegated");
+	const p = planPath("20261211_0203_verify_cmd.md");
+	const before = "# Verify plan\n\n## Phases\n- [ ] P1 the work — verify: `bun test tests/a.test.ts`\n\n## Code read by Main\n- `tests/a.test.ts`\n\n## Progress\nStatus: open\n";
+	const after = before.replace("bun test tests/a.test.ts", "bun test --bail tests/a.test.ts");
+	const decision = checkPlanEdit({ path: p, before, after, agent: "main", agentId: "main" }, cfg);
+	expect(decision.reason).toBe("");
+	expect(decision.allow).toBe(true);
+});
+
+test("P2 (f): a name bound as planner on one plan and review on another is refused, one role per name", () => {
+	writePlannerFile("delegated");
+	const planA = planPath("20261211_0204_amb_a.md");
+	const planB = planPath("20261211_0204_amb_b.md");
+	mkdirSync(cfg.paths.queue_state, { recursive: true });
+	writeFileSync(
+		join(cfg.paths.queue_state, "staffing.json"),
+		JSON.stringify({
+			[planA]: { names: ["amb"], at: 1, roles: { amb: "planner" } },
+			[planB]: { names: ["amb"], at: 1, roles: { amb: "review" } },
+		}),
+	);
+	const d = checkTool(editOf(planA, "amb", "P1 research", "P1 research and more"), cfg);
+	expect(d.allow).toBe(false);
+	expect(d.reason).toContain("one role per name");
+});

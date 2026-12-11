@@ -65,7 +65,7 @@ export function plannerBody(text: string): string {
 		.flatMap((l) => {
 			if (l.startsWith("## ")) section = l;
 			if (/^## +Done check\b/i.test(section) || MAIN_ONLY_LINE.test(l)) return [];
-			if (/^## +Phases\b/i.test(section) && /^- \[[ x]\]/.test(l)) return [l.replace(/`verify:[^`]*`/g, "`verify:`")];
+			if (/^## +Phases\b/i.test(section) && /^- \[[ x]\]/.test(l)) return [l.replace(/`verify:[^`]*`/g, "`verify:`").replace(/verify: `[^`]*`/g, "`verify:`")];
 			return [l];
 		})
 		.join("\n");

@@ -220,6 +220,15 @@ test("delegated planner: a plan without a map line is refused and restored; with
 	expect(ok.allow).toBe(true);
 });
 
+// P2: the planner-branch reuse gate judges a Reuse section only when this edit changed it.
+test("P2 (e): a delegated planner editing only Phases is not judged on an untouched stale Reuse section", () => {
+	bindPlanner();
+	const stale = GOOD_MAP.replace('"export const a = 1;"', '"export const gone = 9;"');
+	const before = body(stale, true);
+	const after = before.replace("P1 do it", "P1 do it again");
+	expect(checkPlanEdit({ path: PLAN, before, after, agent: "sub", agentId: "GatePlanner" }, cfg, fakeGraphify().graph).allow).toBe(true);
+});
+
 // --- the text half never touches the seam ---
 
 test("parsePlan judges the map line as text only: no errors, no graphify-out, no query", () => {

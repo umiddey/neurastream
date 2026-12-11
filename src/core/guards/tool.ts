@@ -295,22 +295,20 @@ function subRules(e: ToolEvent, input: Record<string, unknown>, paths: string[],
 		if (!keeper)
 			return "this is the read tool's redaction placeholder, not the real value; re-read the file raw or keep the original line";
 	}
-	// planner mode P2 (b): while delegated, every sub write to a plan path is refused except the
-	// plan its brief named in the approved spawn's `Planner role for <plan path>` line (the
-	// staffing binding). A NEW plan file is invisible to the indexed-plan gate below
-	// (isOrchestrationPath + planAt both false), so the refusal fires here — never by accident of
-	// indexing — and covers shell redirects through writeTargets too.
-	const delegatedPlanner = currentPlanner(cfg) === "delegated" && bound?.role === "planner" ? (bound.plans[0] ?? null) : null;
-	// I-20261102-27: the seam above also refused the REVIEW spawn, and a review spawn's only write
-	// is its own PLAN REVIEW / CODE REVIEW line — so in delegated mode no plan could ever record a
-	// PASS and no implementer could spawn. The named review spawn of a plan may still write that
-	// plan; the REVIEW_LINE rule below then decides whether the line is its verdict.
-	const delegatedReview = currentPlanner(cfg) === "delegated" && bound?.role === "review" ? (bound.plans[0] ?? null) : null;
+	// planner mode P2: while delegated, a bound name writes its own plans only. Binding is
+	// staffing.json alone (planner, review or implementer); a name bound on two roles is refused.
+	// A NEW plan file is invisible to the indexed-plan gate below (isOrchestrationPath + planAt
+	// both false), so the refusal fires here — never by accident of indexing — and covers shell
+	// redirects through writeTargets too. What a bound name may write inside its plan is
+	// checkPlanEdit's call.
+	const yours = bound && bound.role !== "ambiguous" ? bound.plans.map(p => path.resolve(p)) : [];
 	if (currentPlanner(cfg) === "delegated") {
 		for (const p of writes) {
-			if (!MAIN_PLAN_FILE.test(p) || p === delegatedPlanner) continue;
-			if (delegatedReview && path.resolve(e.cwd, p) === path.resolve(delegatedReview)) continue;
-			return `planner is delegated — ${p} is not your plan (yours: ${delegatedPlanner ?? "none"}); report what you need in your own plan's ## Progress.`;
+			if (!MAIN_PLAN_FILE.test(p)) continue;
+			if (bound?.role === "ambiguous")
+				return `planner is delegated — ${e.agentId} is bound to ${bound.plans.join(", ")} with a planner or review role; one role per name.`;
+			if (yours.includes(path.resolve(e.cwd, p))) continue;
+			return `planner is delegated — ${p} is not your plan (yours: ${yours.join(", ") || "none"}); report what you need in your own plan's ## Progress.`;
 		}
 	}
 	const plans = q.activePlans(cfg.paths);
@@ -328,9 +326,9 @@ function subRules(e: ToolEvent, input: Record<string, unknown>, paths: string[],
 	for (const p of writes) {
 		if (!q.isOrchestrationPath(p, plans, cfg.paths.queue_index)) continue;
 		if (!q.planAt(p, plans)) {
-			// planner mode P2 (b): the bound planner plan routes into checkPlanEdit (Planner header,
-			// Main-only lines), it is not Main's — but only that path, and only while delegated.
-			if (currentPlanner(cfg) === "delegated" && p === delegatedPlanner) continue;
+			// planner mode P2: a plan this name is bound to routes into checkPlanEdit (Planner
+			// header, Main-only lines), it is not Main's — but only that path, and only while delegated.
+			if (currentPlanner(cfg) === "delegated" && yours.includes(path.resolve(e.cwd, p))) continue;
 			return `${p} belongs to Main (main index / blocker script); read it, never change it. Report instead.`;
 		}
 		if (e.tool !== "write" && e.tool !== "edit")

@@ -124,8 +124,10 @@ export function checkPlanEdit(e: PlanEditEvent, cfg: Config, graph: ReuseGraph =
 			};
 		}
 		// Reuse map (plan 20261122_1828_reuse_map P2): the planner's plan body carries the map
-		// line or none line too — the same write-time check Main's plan text faces.
-		const reuse = reuseMapWriteProblems(e.after, e.path, cfg, graph);
+		// line or none line too — the same write-time check Main's plan text faces. Judged only when
+		// this edit changed the Reuse section: a stale citation in an untouched section is not this edit's.
+		const [reuseBefore, reuseAfter] = [e.before, e.after].map((t) => t.split(/^(?=## )/m).find((s) => /^## Reuse\b/.test(s)) ?? "");
+		const reuse = reuseBefore !== reuseAfter ? reuseMapWriteProblems(e.after, e.path, cfg, graph) : [];
 		if (reuse.length) {
 			log(cfg.paths.plan_guard_log, `RESTORE ${e.path} (reuse map)`);
 			return {
