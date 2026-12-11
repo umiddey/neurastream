@@ -80,6 +80,29 @@ test("init creates the layout and a second run changes nothing", () => {
 	expect(refused.stderr).toContain("subagents never push");
 });
 
+test("P3: init replaces the shipped Python blockers, leaves an edited one and any other byte-for-byte, and reports it", () => {
+	const home = "/tmp/neurastream-home-init-p3";
+	rmSync(home, { recursive: true, force: true });
+	const dir = join(home, ".config/neurastream/blockers");
+	mkdirSync(dir, { recursive: true });
+	const py = join(import.meta.dir, "fixtures/originals/agent/blockers");
+	for (const name of ["deny-command", "deny-path", "deny-text", "no-push"]) writeFileSync(join(dir, name), readFileSync(join(py, name)));
+	writeFileSync(join(dir, "deny-text"), `${readFileSync(join(py, "deny-text"), "utf8")}#`);
+	writeFileSync(join(dir, "my-guard"), "#!/bin/sh\nexit 0\n");
+	const first = initHome(home, { env: {} });
+	for (const name of ["deny-command", "deny-path", "no-push"]) {
+		expect(readFileSync(join(dir, name), "utf8")).toContain("runBlockerScript(");
+		expect(first.created).toContain(join(dir, name));
+	}
+	expect(first.differs).toEqual([join(dir, "deny-text")]);
+	expect(first.unchanged).toContain(join(dir, "deny-text"));
+	expect(readFileSync(join(dir, "deny-text"), "utf8").endsWith("#")).toBe(true);
+	expect(readFileSync(join(dir, "my-guard"), "utf8")).toBe("#!/bin/sh\nexit 0\n");
+	const second = initHome(home, { env: {} });
+	expect(second.created).toEqual([]);
+	expect(second.differs).toEqual([join(dir, "deny-text")]);
+});
+
 test("adapter install keeps one omp load route: no extension link, stale symlink removed, plugin linked", () => {
 	rmSync(HOME, { recursive: true, force: true });
 	initHome(HOME, { env: {} });
