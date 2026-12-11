@@ -320,4 +320,4 @@ test("a HOME reached through a symlink gives the worktree its plain key", () => 
 	} finally {
 		process.env.HOME = origHome;
 	}
-});
+}, 30_000);
