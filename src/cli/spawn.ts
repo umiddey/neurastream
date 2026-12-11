@@ -564,8 +564,17 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 	const primary = deps.getAdapter(cfg);
 	const others = deps.allAdapters().filter((a) => a.name !== primary.name);
 	const runSource = new MultiRunSource([primary, ...others].map((a) => a.runSource(cfg)));
+	// The live-name gate needs the running helpers: a finished planner's name may be spawned again.
+	// A runner that cannot list leaves runningJobs undefined, so that gate fails closed.
+	let runningJobs: string[] | undefined;
+	try {
+		const runnerName = cfg.spawn.profiles[parsed.agent]?.runner ?? cfg.spawn.default_runner;
+		runningJobs = (await deps.getRunner(runnerName).list()).map((a) => a.name);
+	} catch {
+		runningJobs = undefined;
+	}
 	const decision = checkSpawn(
-		{ agent: parsed.agent, invocationKind: "task", brief, name: initialAgentId },
+		{ agent: parsed.agent, invocationKind: "task", brief, name: initialAgentId, runningJobs },
 		cfg,
 		defaultRunner,
 		runSource,
