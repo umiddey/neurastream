@@ -135,16 +135,86 @@ test("an entry whose pane vanished from the list is pruned without a stop call",
 	expect(readSweepPanes(cfg)).toEqual({});
 });
 
-test("an empty list does nothing: no stops, no write, entries kept", async () => {
+/** A plan whose staffing.json binds `names` to it; `progress` are its `## Progress` lines. */
+function staffedPlan(cfg: Config, names: string[], progress: string[] = []): string {
+	const plan = join(cfg.paths.queue_state, "plan.md");
+	writeFileSync(plan, `# Plan\n\n## Progress\n${progress.map((l) => `${l}\n`).join("")}`);
+	writeFileSync(join(cfg.paths.queue_state, "staffing.json"), JSON.stringify({ [plan]: { names, at: 1 } }));
+	return plan;
+}
+
+const SPAWNED_0141 = new Date(2026, 11, 11, 1, 41, 30).getTime(); // a helper spawned at 01:41:30 local
+const AT_0152 = new Date(2026, 11, 11, 1, 52).getTime();
+
+test("a helper gone with no Progress entry since its spawn leaves one line on its plan, once", async () => {
 	const { cfg } = sandbox();
-	recordSweepPane(cfg, "w1:p1", "helper", 1);
-	const before = readFileSync(sweepPanesFile(cfg), "utf8");
-	const stopped: string[] = [];
-	const res = await sweepDoneSpawns(cfg, seams([], stopped));
+	const plan = staffedPlan(cfg, ["h1"]);
+	recordSweepPane(cfg, "w1:p1", "h1", SPAWNED_0141);
+	const res = await sweepDoneSpawns(cfg, seams([], []), AT_0152);
 	expect(res).toEqual({ closed: [], kept: [] });
+	expect(readSweepPanes(cfg)).toEqual({});
+	expect(readFileSync(plan, "utf8").trimEnd().split("\n").at(-1)).toBe(
+		"- 2026-12-11 01:52 neurastream: helper h1 (pane w1:p1) gone with no Progress entry since 2026-12-11 01:41. Findings: none",
+	);
+	await sweepDoneSpawns(cfg, seams([], []), AT_0152 + 60_000);
+	expect(readFileSync(plan, "utf8").match(/helper h1/g)).toHaveLength(1);
+});
+
+test("a Progress entry naming the helper since its spawn means nothing is added", async () => {
+	const { cfg } = sandbox();
+	const plan = staffedPlan(cfg, ["h1"], ["- 2026-12-11 01:45 h1: wrote the fix"]);
+	const before = readFileSync(plan, "utf8");
+	recordSweepPane(cfg, "w1:p1", "h1", SPAWNED_0141);
+	await sweepDoneSpawns(cfg, seams([], []), AT_0152);
+	expect(readFileSync(plan, "utf8")).toBe(before);
+	expect(readSweepPanes(cfg)).toEqual({});
+});
+
+test("an entry stamped in the spawn's minute counts as since the spawn", async () => {
+	const { cfg } = sandbox();
+	const plan = staffedPlan(cfg, ["h1"], ["- 2026-12-11 01:41 h1: started"]);
+	const before = readFileSync(plan, "utf8");
+	recordSweepPane(cfg, "w1:p1", "h1", SPAWNED_0141);
+	await sweepDoneSpawns(cfg, seams([], []), AT_0152);
+	expect(readFileSync(plan, "utf8")).toBe(before);
+});
+
+test("an entry naming the helper from before its spawn does not count", async () => {
+	const { cfg } = sandbox();
+	const plan = staffedPlan(cfg, ["h1"], ["- 2026-12-11 01:40 h1: an earlier run"]);
+	recordSweepPane(cfg, "w1:p1", "h1", SPAWNED_0141);
+	await sweepDoneSpawns(cfg, seams([], []), AT_0152);
+	expect(readFileSync(plan, "utf8").trimEnd().split("\n").at(-1)).toContain("helper h1 (pane w1:p1) gone");
+});
+
+test("a pane that was done and then closed says closed", async () => {
+	const { cfg } = sandbox();
+	const plan = staffedPlan(cfg, ["h1"]);
+	recordSweepPane(cfg, "w1:p1", "h1", SPAWNED_0141);
+	const stopped: string[] = [];
+	const list = [agent("w1:p1", "h1", "done")];
+	await sweepDoneSpawns(cfg, seams(list, stopped), AT_0152);
+	await sweepDoneSpawns(cfg, seams(list, stopped), AT_0152 + SWEEP_ENDED_GRACE_MS);
+	expect(stopped).toEqual(["w1:p1"]);
+	expect(readFileSync(plan, "utf8").trimEnd().split("\n").at(-1)).toMatch(
+		/^- \d{4}-\d{2}-\d{2} \d{2}:\d{2} neurastream: helper h1 \(pane w1:p1\) closed with no Progress entry since 2026-12-11 01:41\. Findings: none$/,
+	);
+});
+
+test("an empty list traces and prunes each recorded pane; an unstaffed name leaves no trace", async () => {
+	const { cfg } = sandbox();
+	const plan = staffedPlan(cfg, ["h1", "h2"]);
+	recordSweepPane(cfg, "w1:p1", "h1", SPAWNED_0141);
+	recordSweepPane(cfg, "w1:p2", "h2", SPAWNED_0141);
+	recordSweepPane(cfg, "w1:p9", "ghost", SPAWNED_0141);
+	const stopped: string[] = [];
+	expect(await sweepDoneSpawns(cfg, seams([], stopped), AT_0152)).toEqual({ closed: [], kept: [] });
 	expect(stopped).toEqual([]);
-	expect(readFileSync(sweepPanesFile(cfg), "utf8")).toBe(before);
-	expect(readSweepPanes(cfg)).toEqual({ "w1:p1": { name: "helper", ts: 1 } });
+	expect(readSweepPanes(cfg)).toEqual({});
+	const text = readFileSync(plan, "utf8");
+	expect(text).toContain("helper h1 (pane w1:p1) gone");
+	expect(text).toContain("helper h2 (pane w1:p2) gone");
+	expect(text).not.toContain("ghost");
 });
 
 test("one failed stop keeps its pane and entry; the rest still close", async () => {

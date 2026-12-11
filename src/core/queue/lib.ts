@@ -280,6 +280,20 @@ export function outsideProgress(text: string): string {
 export function progressBody(text: string): string {
 	return sections(text).get("progress") ?? "";
 }
+
+/** The text with `line` as the last line of its `## Progress` section, or in a new section at the end when the plan has none. */
+export function withProgress(text: string, line: string): string {
+	const lines = text.replace(/\s*$/, "").split("\n");
+	const head = lines.findIndex(l => /^## Progress\s*$/.test(l));
+	if (head < 0) return `${lines.join("\n")}\n\n## Progress\n${line}\n`;
+	let end = lines.findIndex((l, i) => i > head && l.startsWith("## "));
+	if (end < 0) end = lines.length;
+	let last = end - 1;
+	while (last > head && lines[last]?.trim() === "") last--;
+	lines.splice(last + 1, 0, line);
+	return `${lines.join("\n")}\n`;
+}
+
 /** Last real Progress bullet, collapsed to one line. Main-only lines and the archive pointer are not entries. */
 export function lastProgressLine(text: string): string {
 	let last = "";

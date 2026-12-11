@@ -252,7 +252,7 @@ export function createHerdrRunner(opts: HerdrRunnerOptions = {}): AgentRunner {
 			const res = await run("agent list", ["agent", "list"]);
 			const parsed = parseJson(res.stdout);
 			const agentsRaw = asObj(parsed?.result)?.agents;
-			if (!Array.isArray(agentsRaw)) return [];
+			if (!Array.isArray(agentsRaw)) throw new Error("herdr agent list: reply has no result.agents");
 			const out: RunnerAgentInfo[] = [];
 			for (const item of agentsRaw) {
 				const row = asObj(item);
