@@ -5,6 +5,7 @@ import path from "node:path";
 import type { PlanEditEvent } from "../adapter.ts";
 import { currentPlanner } from "../autonomy.ts";
 import { heldByOther } from "../claims.ts";
+import { nowSec, strftime } from "../clock.ts";
 import type { Config } from "../config.ts";
 import { MAIN_ONLY_LINE } from "../plan-approval.ts";
 import * as q from "../queue/lib.ts";
@@ -86,6 +87,24 @@ function mainOnlyLines(text: string): string {
 	return text.split("\n").filter(l => MAIN_ONLY_LINE.test(l)).join("\n");
 }
 
+// P5: a new Progress entry stamped later than the local minute of the clock is a guessed stamp
+// (`date '+%F %H:%M'` is the only source); the `~` approximate marker does not exempt it.
+function aheadStampProblem(e: PlanEditEvent, cfg: Config): PlanEditDecision | null {
+	const now = strftime(nowSec(), "%Y-%m-%d %H:%M");
+	for (const b of newProgressEntries(e.before, e.after)) {
+		const m = /^- (\d{4}-\d{2}-\d{2}) ~?(\d{2}:\d{2})/.exec(b);
+		const stamp = m ? `${m[1]} ${m[2]}` : "";
+		if (!stamp || stamp <= now) continue;
+		log(cfg.paths.plan_guard_log, `RESTORE ${e.path} (ahead stamp)`);
+		return {
+			allow: false,
+			reason: `plan-guard: Progress stamp ${stamp} is ahead of the clock (${now}) — run \`date '+%F %H:%M'\` and use its output. The file was restored.`,
+			restore: { path: e.path, text: e.before || null },
+		};
+	}
+	return null;
+}
+
 /**
  * plan-edit: after a subagent changed a plan, everything outside "## Progress" and every
  * Main-only line must be unchanged, and every Progress entry the edit adds must carry a
@@ -94,6 +113,8 @@ function mainOnlyLines(text: string): string {
  * file itself before reporting).
  */
 export function checkPlanEdit(e: PlanEditEvent, cfg: Config, graph: ReuseGraph = realGraphify): PlanEditDecision {
+	const ahead = aheadStampProblem(e, cfg);
+	if (ahead) return ahead;
 	if (e.agent === "main") return checkMainPlan(e, cfg, graph);
 	// P1: one staffing.json read binds this sub (helperPlan); the planner and review rules below read its role.
 	const bound = helperPlan(e.agentId ?? "", readStaffingEntries(cfg.paths));

@@ -192,3 +192,68 @@ test("guard stop --json allows a reply without the offer", () => {
 	expect(r.code).toBe(0);
 	expect(r.d.allow).toBe(true);
 });
+
+// P5 (gap 4): a new Progress entry stamped later than the local minute of the clock is a guessed
+// stamp and is restored; an equal, earlier or stamp-less entry passes.
+function atClock(local: [number, number, number, number, number], fn: () => void): void {
+	const saved = process.env.NEURASTREAM_NOW;
+	process.env.NEURASTREAM_NOW = String(new Date(...local).getTime() / 1000);
+	try {
+		fn();
+	} finally {
+		if (saved === undefined) delete process.env.NEURASTREAM_NOW;
+		else process.env.NEURASTREAM_NOW = saved;
+	}
+}
+
+function withEntry(entry: string): string {
+	return BEFORE.replace(OLD, `${OLD}\n${entry}`);
+}
+
+test("a Progress stamp ahead of the clock is restored, naming date", () => {
+	fresh();
+	atClock([2026, 11, 11, 1, 41], () => {
+		const after = withEntry("- 2026-12-11 01:52 Main: wrote the entry. Findings: none");
+		const d = checkPlanEdit({ path: PLAN, before: BEFORE, after, agent: "main" }, cfg);
+		expect(d.allow).toBe(false);
+		expect(d.reason).toContain("Progress stamp 2026-12-11 01:52 is ahead of the clock (2026-12-11 01:41)");
+		expect(d.reason).toContain("run `date '+%F %H:%M'`");
+		expect(d.restore).toEqual({ path: PLAN, text: BEFORE });
+	});
+});
+
+test("a sub's Progress stamp ahead of the clock is restored too", () => {
+	fresh();
+	atClock([2026, 11, 11, 1, 41], () => {
+		const after = withEntry("- 2026-12-11 01:52 gfr: done. Findings: none");
+		const d = checkPlanEdit({ path: PLAN, before: BEFORE, after, agent: "sub", agentId: "gfr" }, cfg);
+		expect(d.allow).toBe(false);
+		expect(d.reason).toContain("Progress stamp 2026-12-11 01:52 is ahead of the clock");
+	});
+});
+
+test("a `~` approximate stamp ahead of the clock is restored", () => {
+	fresh();
+	atClock([2026, 11, 11, 1, 41], () => {
+		const after = withEntry("- 2026-12-11 ~01:52 Main: guessed. Findings: none");
+		expect(checkPlanEdit({ path: PLAN, before: BEFORE, after, agent: "main" }, cfg).allow).toBe(false);
+	});
+});
+
+test("a Progress stamp at the clock's minute or earlier is allowed", () => {
+	fresh();
+	atClock([2026, 11, 11, 1, 41], () => {
+		for (const stamp of ["2026-12-11 01:41", "2026-12-10 23:00"]) {
+			const after = withEntry(`- ${stamp} Main: real time. Findings: none`);
+			expect(checkPlanEdit({ path: PLAN, before: BEFORE, after, agent: "main" }, cfg).allow).toBe(true);
+		}
+	});
+});
+
+test("a Progress entry with no stamp is not judged by the clock", () => {
+	fresh();
+	atClock([2026, 11, 11, 1, 41], () => {
+		const after = withEntry("- Main: no stamp here. Findings: none");
+		expect(checkPlanEdit({ path: PLAN, before: BEFORE, after, agent: "main" }, cfg).allow).toBe(true);
+	});
+});
