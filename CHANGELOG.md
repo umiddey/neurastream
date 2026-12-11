@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.55
+
+### Fixed
+
+- The managed AGENTS.md block no longer tells Main that every plan needs a page and the owner's approval. Plan order is now plan → reviewer PASS → implementer; the page and Approve step apply only when the banner shows `approval: on`. Example: with `approval: off`, Main no longer asks the owner to approve a plan page.
+
 ## 0.3.54
 
 ### Fixed
