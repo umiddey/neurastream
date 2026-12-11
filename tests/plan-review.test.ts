@@ -748,13 +748,15 @@ test("Main may not add a PLAN REVIEW line: the edit is refused and restored", ()
 	expect(reviewsNow()[LOCKED]).toBeUndefined();
 });
 
-test("a review spawn's PASS that never reached an edit is recorded at its agent_end", () => {
+test("a review spawn's PASS that never reached an edit is recorded as FAIL at its agent_end, and blocks the next spawn", () => {
 	rmSync(REVIEWS, { force: true });
 	registerReviewer();
 	const before = readFileSync(LOCKED, "utf8");
 	writeFileSync(LOCKED, before + PASS_ENTRY);
 	expect(reviewSpawnEnd("rev1", gcfg)).toBeNull();
-	expect(reviewsNow()[LOCKED]).toMatchObject({ verdict: "PASS", by: "rev1" });
+	expect(reviewsNow()[LOCKED]).toMatchObject({ verdict: "FAIL", by: "rev1" });
+	freshProgress();
+	expect(gspawn(`Work ${LOCKED} on P1`)).toMatchObject({ allow: false, reason: expect.stringContaining("no current reviewer PASS") });
 	writeFileSync(LOCKED, before);
 });
 

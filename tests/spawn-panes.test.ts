@@ -233,7 +233,7 @@ test("a pane that goes back to working keeps its run field", async () => {
 	expect(readSweepPanes(cfg)).toEqual({ "w1:p5": { name: "helper", ts: 1, run: 10 } });
 });
 
-test("a review spawn whose turn ends during the sweep records its PLAN REVIEW verdict", async () => {
+test("a review spawn whose turn ends during the sweep records a PASS it finds as FAIL: no edit hook", async () => {
 	const { cfg, state } = sandbox();
 	const plan = join(state, "plan.md");
 	const before = "# Plan\n\n## Progress\nStatus: open\n";
@@ -247,7 +247,7 @@ test("a review spawn whose turn ends during the sweep records its PLAN REVIEW ve
 	const list = [agent("w1:p5", "rev1", "done")];
 	await sweepDoneSpawns(cfg, seams(list, stopped), T0);
 	expect(stopped).toEqual([]);
-	expect(readPlanReviews(cfg.paths)[plan]).toMatchObject({ verdict: "PASS", by: "rev1" });
+	expect(readPlanReviews(cfg.paths)[plan]).toMatchObject({ verdict: "FAIL", by: "rev1", finding: `PASS reached ${plan} with no edit hook; re-review` });
 	const reviewsFile = join(state, "plan-reviews.json");
 	const reviewsBeforeSecondSweep = readFileSync(reviewsFile, "utf8");
 	await sweepDoneSpawns(cfg, seams(list, stopped), LATER);

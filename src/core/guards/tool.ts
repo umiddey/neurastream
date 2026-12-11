@@ -94,8 +94,8 @@ const LAUNCHERS: Record<string, true> = { bun: true, run: true, neurastream: tru
 // Segments also split at $( and backticks, so substitutions and `sh -c "..."` bodies are checked too.
 function runsCloser(input: Record<string, unknown>): boolean {
 	const text = Object.values(input).filter((v): v is string => typeof v === "string").join("\n");
-	return text.split(/&&|\|\||;|\||\n|\$\(|`/).some(seg => {
-		const words = seg.trim().split(/\s+/).filter(Boolean).map(w => w.replace(/^["'(]+|["')]+$/g, ""));
+	return text.split(q.SHELL_SEGMENT).some(seg => {
+		const words = q.shellWords(seg);
 		let i = 0;
 		while (i < words.length && (LAUNCHERS[words[i] ?? ""] === true || /^\w+=/.test(words[i] ?? "") || /(^|\/)main\.ts$/.test(words[i] ?? ""))) i++;
 		const cmd = (words[i] ?? "").split("/").pop() ?? "";
@@ -115,8 +115,8 @@ function runsCloser(input: Record<string, unknown>): boolean {
  */
 function runsSpawner(input: Record<string, unknown>): boolean {
 	const text = Object.values(input).filter((v): v is string => typeof v === "string").join("\n");
-	return text.split(/&&|\|\||;|\||\n|\$\(|`/).some(seg => {
-		const words = seg.trim().split(/\s+/).filter(Boolean).map(w => w.replace(/^["'(]+|["')]+$/g, ""));
+	return text.split(q.SHELL_SEGMENT).some(seg => {
+		const words = q.shellWords(seg);
 		let i = 0;
 		while (i < words.length && (LAUNCHERS[words[i] ?? ""] === true || /^\w+=/.test(words[i] ?? "") || /(^|\/)main\.ts$/.test(words[i] ?? ""))) {
 			if (bin(words[i]) === "neurastream") break;
@@ -158,8 +158,8 @@ function shellText(input: Record<string, unknown>): string {
 // (The command and unit were `ui` before the workspace rename; that name is gone, no alias.)
 function startsOwnerUi(input: Record<string, unknown>): boolean {
 	const text = shellText(input);
-	return text.split(/&&|\|\||;|\||\n|\$\(|`/).some(seg => {
-		const words = seg.trim().split(/\s+/).filter(Boolean).map(w => w.replace(/^["'(]+|["')]+$/g, ""));
+	return text.split(q.SHELL_SEGMENT).some(seg => {
+		const words = q.shellWords(seg);
 		let i = 0;
 		while (i < words.length && (LAUNCHERS[words[i] ?? ""] === true || /^\w+=/.test(words[i] ?? "") || /(^|\/)main\.ts$/.test(words[i] ?? ""))) i++;
 		const cmd = bin(words[i]);
@@ -179,8 +179,8 @@ function startsOwnerUi(input: Record<string, unknown>): boolean {
 // --force"` and `sudo neurastream claim release x --force` are seen too.
 function forceClaimRelease(input: Record<string, unknown>): boolean {
 	const text = Object.values(input).filter((v): v is string => typeof v === "string").join("\n");
-	return text.split(/&&|\|\||;|\||\n|\$\(|`/).some(seg => {
-		const words = seg.trim().split(/\s+/).filter(Boolean).map(w => w.replace(/^["'(]+|["')]+$/g, ""));
+	return text.split(q.SHELL_SEGMENT).some(seg => {
+		const words = q.shellWords(seg);
 		let i = 0;
 		while (i < words.length && (LAUNCHERS[words[i] ?? ""] === true || /^\w+=/.test(words[i] ?? "") || /(^|\/)main\.ts$/.test(words[i] ?? ""))) i++;
 		const seq = words.slice(i).map(bin);
@@ -194,8 +194,8 @@ function forceClaimRelease(input: Record<string, unknown>): boolean {
 // so `sh -c "git push"`, `sudo git push` and chained pushes are seen too.
 function landingCommand(input: Record<string, unknown>): boolean {
 	const text = Object.values(input).filter((v): v is string => typeof v === "string").join("\n");
-	return text.split(/&&|\|\||;|\||\n|\$\(|`/).some(seg => {
-		const words = seg.trim().split(/\s+/).filter(Boolean).map(w => w.replace(/^["'(]+|["')]+$/g, ""));
+	return text.split(q.SHELL_SEGMENT).some(seg => {
+		const words = q.shellWords(seg);
 		let i = 0;
 		while (i < words.length && (LAUNCHERS[words[i] ?? ""] === true || /^\w+=/.test(words[i] ?? "") || /(^|\/)main\.ts$/.test(words[i] ?? ""))) i++;
 		const cmd = (words[i] ?? "").split("/").pop() ?? "";
@@ -254,6 +254,7 @@ function pathArgs(input: Record<string, unknown>): Record<string, unknown> {
  *     input (Record<string, unknown>): Normalized tool input arguments
  *     paths (string[]): Resolved paths referenced by the call
  *     writes (string[]): Resolved paths mutated by the call
+ *     dynamic (string[]): Write targets the shell cannot spell out (a $, glob or substitution)
  *     cfg (Config): Loaded configuration
  *     cap (number): Effective hard call cap for this subagent
  *     bound (HelperPlan | null): the sub's staffing binding, read once by checkToolRules
@@ -261,7 +262,7 @@ function pathArgs(input: Record<string, unknown>): Record<string, unknown> {
  * Returns:
  *     string | null: Refusal reason when blocked, or null when allowed
  */
-function subRules(e: ToolEvent, input: Record<string, unknown>, paths: string[], writes: string[], cfg: Config, cap: number, bound: HelperPlan | null): string | null {
+function subRules(e: ToolEvent, input: Record<string, unknown>, paths: string[], writes: string[], dynamic: string[], cfg: Config, cap: number, bound: HelperPlan | null): string | null {
 	// P6 (plan 20261024_1915): a sub's `git commit` is scanned first — its staged diff must not add
 	// the removal comments diff-check flags. Detected through GIT_ADD_OR_COMMIT (the predicate
 	// writesShellText carries); the refusal goes back through checkTool's deny(). Git that cannot
@@ -281,6 +282,10 @@ function subRules(e: ToolEvent, input: Record<string, unknown>, paths: string[],
 				);
 		}
 	}
+	// A sub's shell writes go only to paths spelled out in full: a $, glob or substitution in a
+	// write target, or an eval / bash -c body or xargs command that hides one, is refused.
+	if (cfg.guards.shell_tools.includes(e.tool) && typeof input.command === "string" && subShellHides(input.command, dynamic))
+		return "a sub writes only to paths spelled out in full: no $, backtick, <(, glob or other dynamic word in a write target, eval or bash -c body; xargs runs only read-only commands.";
 	// Closing and cancelling are Main's decisions: a shell that runs the tool is refused; one that only names its path is not.
 	if (cfg.guards.shell_tools.includes(e.tool) && runsCloser(input))
 		return 'queue-close and queue-cancel are Main\'s; report in your plan\'s "## Progress" instead.';
@@ -352,6 +357,64 @@ function subRules(e: ToolEvent, input: Record<string, unknown>, paths: string[],
 		}
 	}
 	return null;
+}
+
+// Read-only commands: they write no file and run no other program. A plan named in a shell
+// command that is not made only of these is refused (shellPlanProblem). Main alone adds the
+// plan CLIs and the git reads below.
+const READ_CMDS: Record<string, true> = { cat: true, head: true, tail: true, wc: true, rg: true, grep: true, ls: true, stat: true, diff: true, cmp: true, cut: true, nl: true, jq: true, echo: true, printf: true, test: true, true: true, cd: true, "brief-lint": true, "queue-check": true };
+const MAIN_PLAN_CMDS: Record<string, true> = { "queue-close": true, "queue-cancel": true, "queue-trim": true };
+const GIT_READS: Record<string, true> = { add: true, log: true, show: true, status: true, blame: true, diff: true };
+
+/** One shell segment's words: read-only, or (Main only) a plan CLI or a git read that writes no --output file. */
+function plainSegment(words: string[], main: boolean): boolean {
+	const [cmd = "", sub = "", op = ""] = words;
+	if (cmd === "rg" && words.some(w => w === "--pre" || w.startsWith("--pre="))) return false;
+	if (cmd === "neurastream") {
+		if (sub === "brief-lint" || sub === "queue-check" || sub === "claim") return true;
+		return main && (MAIN_PLAN_CMDS[sub] === true || (sub === "team" && (op === "share" || op === "unshare")) || (sub === "reuse" && op === "map"));
+	}
+	if (READ_CMDS[cmd] === true) return true;
+	if (!main) return false;
+	if (MAIN_PLAN_CMDS[cmd] === true) return true;
+	return cmd === "git" && GIT_READS[sub] === true && !words.some(w => w.startsWith("--output"));
+}
+
+/** Refuses a shell call that writes a plan, or names one while not made only of plainSegment words or bypass launches (the spawn checks gate those), or has a non-literal write target beside one. */
+function shellPlanProblem(e: ToolEvent, input: Record<string, unknown>, paths: string[], writes: string[], dynamic: string[], cfg: Config): string | null {
+	if (e.tool === "write" || e.tool === "edit" || e.tool === "ast_edit") return null;
+	const written = writes.find(p => MAIN_PLAN_FILE.test(p));
+	if (written) return `plan-guard: ${written} is a plan file: change it with the edit or write tool (close or cancel it with queue-close / queue-cancel).`;
+	const named = paths.find(p => MAIN_PLAN_FILE.test(p));
+	const command = input.command;
+	if (!named || !cfg.guards.shell_tools.includes(e.tool) || typeof command !== "string") return null;
+	const main = e.agent === "main";
+	const readOnly = command.split(q.SHELL_SEGMENT).every(seg => {
+		const words = q.shellWords(seg);
+		return words.length === 0 || plainSegment(words, main) || cfg.guards.bypass_spawn.some(entry => bypassRegExp(entry).test(seg));
+	});
+	if (readOnly && dynamic.length === 0) return null;
+	return `plan-guard: ${named} is a plan file: read it with the read tool, change it with edit or write (only Main runs queue-close, queue-cancel, queue-trim, team share and reuse map).`;
+}
+
+/** The shell-plan refusal for one call, logged, or null. Runs after the Main and sub rules, so their own refusals keep their messages. */
+function shellPlanRefusal(e: ToolEvent, input: Record<string, unknown>, paths: string[], writes: string[], dynamic: string[], cfg: Config): Decision | null {
+	const why = shellPlanProblem(e, input, paths, writes, dynamic, cfg);
+	if (!why) return null;
+	log(cfg.paths.plan_guard_log, `BLOCK ${e.agent}:${e.agentId} tool=${e.tool} ${why} rule=tool.shell-plan`);
+	return deny(why, "tool.shell-plan");
+}
+
+/** True when a sub's shell command hides a write target: a dynamic target, an eval or bash -c body with a dynamic word, or xargs running a command that is not read-only. */
+function subShellHides(command: string, dynamic: string[]): boolean {
+	if (dynamic.length > 0) return true;
+	return command.split(q.SHELL_SEGMENT).some(seg => {
+		const words = q.shellWords(seg);
+		const [cmd = ""] = words;
+		if (cmd === "eval" || ((cmd === "bash" || cmd === "sh" || cmd === "zsh") && words[1] === "-c")) return words.slice(1).some(w => q.dynamicWord(w));
+		if (cmd === "xargs") return READ_CMDS[words.slice(1).find(w => !w.startsWith("-")) ?? ""] !== true;
+		return false;
+	});
 }
 
 // Main's edit limit (20261025_1940 P2): the cap follows the autonomy tier — autonomy.strict_edit_limit
@@ -440,12 +503,8 @@ const FRESH_TAIL =
 
 /** The words after the first `resume_commands`/`pane_send_commands` entry matched in a command segment, or null. Entry words must sit contiguously after the runsSpawner launcher walk, so a quoted entry line under `bash -c` is seen and a fresh-spawn launch is not. bypassRegExp cannot stand in: its `\btail\b` never matches a tail that starts with a flag, and the shipped resume defaults all end in one ("-r"). */
 function commandHit(text: string, entries: string[]): { rest: string[] } | null {
-	for (const seg of text.split(/&&|\|\||;|\||\n|\$\(|`/)) {
-		const raw = seg
-			.trim()
-			.split(/\s+/)
-			.filter(Boolean)
-			.map(w => w.replace(/^["'(]+|["')]+$/g, ""));
+	for (const seg of text.split(q.SHELL_SEGMENT)) {
+		const raw = q.shellWords(seg);
 		let i = 0;
 		while (i < raw.length && (LAUNCHERS[raw[i] ?? ""] === true || /^\w+=/.test(raw[i] ?? "") || /(^|\/)main\.ts$/.test(raw[i] ?? ""))) {
 			if (bin(raw[i]) === "neurastream") break;
@@ -617,7 +676,8 @@ function checkToolRules(e: ToolEvent, cfg: Config, runs?: RunSource): Decision {
 	for (const p of [...(e.paths ?? []), ...q.touchedPaths(e.tool, input, e.cwd)]) if (!paths.includes(p)) paths.push(p);
 	const writes: string[] = [];
 	const relative: string[] = [];
-	for (const p of [...(e.writes ?? []), ...q.writeTargets(e.tool, input, e.cwd, cfg.paths, relative)]) if (!writes.includes(p)) writes.push(p);
+	const dynamic: string[] = [];
+	for (const p of [...(e.writes ?? []), ...q.writeTargets(e.tool, input, e.cwd, cfg.paths, relative, dynamic)]) if (!writes.includes(p)) writes.push(p);
 	// A relative plan path resolves against cwd to a file that does not exist, so the plan gate never
 	// sees the edit (plan 20261028_1600 P4j). A plan is named by its absolute path, for every agent.
 	const relPlan = PLAN_WRITE_TOOLS[e.tool] ? relative.find(isPlanName) : undefined;
@@ -661,13 +721,6 @@ function checkToolRules(e: ToolEvent, cfg: Config, runs?: RunSource): Decision {
 		);
 	}
 	if (e.agent === "main") {
-		// The plan-text checks (checkPlanEdit) see only edit/write results; a shell redirect,
-		// sed -i or heredoc into a plan would skip them, so plans change through edit/write only.
-		const shellPlan = e.tool !== "write" && e.tool !== "edit" ? writes.find(p => MAIN_PLAN_FILE.test(p)) : undefined;
-		if (shellPlan) {
-			log(cfg.paths.plan_guard_log, `BLOCK main tool=${e.tool} shell write to plan ${shellPlan} rule=tool.shell-plan`);
-			return deny(`plan-guard: ${shellPlan} is a plan file: change it with the edit or write tool (close or cancel it with queue-close / queue-cancel).`, "tool.shell-plan");
-		}
 		const stop = mainCallStop(e, cfg);
 		if (stop) {
 			log(cfg.paths.guard_log, `BLOCK tool=${e.tool} after ${readWindow(cfg.paths).mainCalls} calls this turn rule=main.call-budget`);
@@ -675,13 +728,15 @@ function checkToolRules(e: ToolEvent, cfg: Config, runs?: RunSource): Decision {
 		}
 		const d = mainTool(e, input, cfg, runs);
 		if (!d.allow) return d;
+		const planRefusal = shellPlanRefusal(e, input, paths, writes, dynamic, cfg);
+		if (planRefusal) return planRefusal;
 		const warn = mainCallWarn(e, cfg);
 		// A task brief names paths it does not read; only the other tools' paths count as reads.
 		if (e.tool !== "task") recordMainReads(paths.filter(p => !writes.includes(p)), cfg.paths);
 		return warn ? { ...d, inject: d.inject ? `${d.inject}\n${warn}` : warn } : d;
 	}
 	const cap = subCallCap(e.agentId, cfg);
-	const why = subRules(e, input, paths, writes, cfg, cap, bound);
+	const why = subRules(e, input, paths, writes, dynamic, cfg, cap, bound);
 	if (why) {
 		log(cfg.paths.plan_guard_log, `BLOCK sub:${e.agentId} tool=${e.tool} ${why} rule=sub.rule`);
 		return deny(`plan-guard: ${why}`, "sub.rule");
@@ -698,6 +753,8 @@ function checkToolRules(e: ToolEvent, cfg: Config, runs?: RunSource): Decision {
 			return deny('plan-guard: only Main may spawn subagents; report what is needed in your plan\'s "## Progress" instead.', "sub.launch");
 		}
 	}
+	const planRefusal = shellPlanRefusal(e, input, paths, writes, dynamic, cfg);
+	if (planRefusal) return planRefusal;
 	const n = e.calls + 1;
 	// The warn band has the global width (sub_max_calls - sub_warn_calls) ending at the cap;
 	// unbudgeted subs keep sub_warn_calls exactly.

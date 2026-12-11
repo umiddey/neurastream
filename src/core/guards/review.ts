@@ -123,11 +123,11 @@ export function reviewPassProblem(named: string[], brief: string, agent: string,
 export function recordReviews(e: PlanEditEvent, cfg: Config, bound: HelperPlan | null): void {
 	if (!newProgressEntries(e.before, e.after).some(b => REVIEW_LINE.test(b))) return;
 	// Lock order: review-spawns.json.lock -> plan-reviews.json.lock (strictly acyclic).
-	withFileLock(`${reviewSpawnsFile(cfg.paths)}.lock`, () => recordReviewsUnlocked(e, cfg, readReviewSpawns(cfg.paths), bound));
+	withFileLock(`${reviewSpawnsFile(cfg.paths)}.lock`, () => recordReviewsUnlocked(e, cfg, readReviewSpawns(cfg.paths), bound, false));
 }
 
 /** recordReviews' body under the review-spawns lock, on a snapshot the caller has read. Writes the snapshot back when a verdict is recorded. */
-function recordReviewsUnlocked(e: PlanEditEvent, cfg: Config, spawns: Record<string, ReviewSpawn>, bound: HelperPlan | null): void {
+function recordReviewsUnlocked(e: PlanEditEvent, cfg: Config, spawns: Record<string, ReviewSpawn>, bound: HelperPlan | null, backstop: boolean): void {
 	const entries = newProgressEntries(e.before, e.after).filter(b => REVIEW_LINE.test(b));
 	const name = e.agentId ?? "";
 	const spawn = Object.hasOwn(spawns, name) ? spawns[name] : undefined;
@@ -141,11 +141,14 @@ function recordReviewsUnlocked(e: PlanEditEvent, cfg: Config, spawns: Record<str
 			spawn.verdicts++;
 			const at = nowSec();
 			// Judged against the plan as the spawn first saw it (P4k): a plan that moved during the review cannot pass.
+			const pass = REVIEW_LINE.exec(block)![2] === "PASS";
 			const record: PlanReview = repeat
 				? { verdict: "FAIL", hash: spawn.hash, finding: "review spawn wrote 2 verdicts", at, by: name }
 				: reviewHash(e.after) !== spawn.hash
 					? { verdict: "FAIL", hash: spawn.hash, finding: "plan changed during review", at, by: name }
-					: { verdict: REVIEW_LINE.exec(block)![2] === "PASS" ? "PASS" : "FAIL", hash: spawn.hash, finding: findingsValue(block) ?? "", at, by: name };
+					: backstop && pass
+						? { verdict: "FAIL", hash: spawn.hash, finding: `PASS reached ${e.path} with no edit hook; re-review`, at, by: name }
+						: { verdict: pass ? "PASS" : "FAIL", hash: spawn.hash, finding: findingsValue(block) ?? "", at, by: name };
 			// A CODE REVIEW record covers only the phases the verdict names before its Findings line: a phase in the Findings text ("see P2") is a reference, not coverage; an entry without a Findings line covers nothing.
 			if (kind === "CODE") {
 				const head = block.slice(0, Math.max(block.indexOf("Findings:"), 0));
@@ -166,7 +169,7 @@ export function reviewSpawnEnd(agentId: string, cfg: Config): string | null {
 		const spawn = Object.hasOwn(spawns, agentId) ? spawns[agentId] : undefined;
 		if (!spawn || spawn.verdicts > 0) return;
 		const after = readPlanText(spawn.plan);
-		if (newProgressEntries(spawn.text, after).some(b => REVIEW_LINE.test(b))) recordReviewsUnlocked({ path: spawn.plan, before: spawn.text, after, agent: "sub", agentId }, cfg, spawns, bound);
+		if (newProgressEntries(spawn.text, after).some(b => REVIEW_LINE.test(b))) recordReviewsUnlocked({ path: spawn.plan, before: spawn.text, after, agent: "sub", agentId }, cfg, spawns, bound, true);
 		else note = `${agentId} wrote no verdict on ${spawn.plan}.`;
 	});
 	return note;
@@ -273,9 +276,9 @@ function reviewShellProblem(command: string, cfg: Config): string | null {
 	if (/[\r\n]/.test(command)) return "a multi-line command";
 	if (command.includes("`") || command.includes("$(") || command.includes("<(") || command.includes(">(")) return "command substitution";
 	if (q.withoutQuotedRedirects(command).includes(">")) return "a shell redirect";
-	for (const raw of command.split(/&&|\|\||[|;&]/)) {
+	for (const raw of command.split(q.SHELL_SEGMENT)) {
 		const seg = raw.trim();
-		const toks = seg.split(/\s+/);
+		const toks = q.shellWords(seg);
 		const pre = cfg.review.shell_allow.find(p => seg.startsWith(p) && (seg.length === p.length || /\s/.test(seg.charAt(p.length))));
 		if (!pre) return `${toks[0] || "an empty segment"} is not a review.shell_allow command`;
 		const opt = toks.find(t => SHELL_DENY_OPTS.some(o => t === o || t.startsWith(`${o}=`)));

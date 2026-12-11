@@ -645,8 +645,18 @@ export function isOrchestrationPath(p: string, plans: Plan[], indexFile: string)
 
 const SHELL_TOOLS = new Set(["bash", "eval"]);
 // A shell command is a list of segments; each `cd` segment moves the directory for the ones after it.
-const SHELL_SEGMENT = /&&|\|\||[;|\n]/;
+// `$(`, backticks, `<(`/`>(` and a lone `&` also start a segment; `2>&1`, `&>` and `>&` do not.
+export const SHELL_SEGMENT = /&&|\|\||[;|\n]|\$\(|`|<\(|>\(|(?<![<>])&(?![>&])/;
 const CD_SEGMENT = /^\s*cd\s+(\S+)/;
+
+/** The words of one shell segment, with the quotes and grouping parens at each end removed. */
+export function shellWords(seg: string): string[] {
+	return seg.trim().split(/\s+/).map(w => w.replace(/^["'(]+|["')]+$/g, "")).filter(Boolean);
+}
+/** A word the shell expands at run time, so the file it names is not in the text. */
+export function dynamicWord(w: string): boolean {
+	return /[$`*?[{]|<\(|>\(/.test(w);
+}
 
 /** The directory a shell command leaves in effect: `base`, moved by each `cd` segment in order. */
 export function shellCwd(command: string, base: string): string {
@@ -692,7 +702,7 @@ export function touchedPaths(toolName: string, input: Record<string, unknown>, c
 }
 
 export const MUTATING =
-	/(\brm\b|\bmv\b|\bcp\b|\btouch\b|\btruncate\b|\bchmod\b|\bln\b|\bsed\s+(-\w*\s+)*-i|\bperl\s+(-\w*\s+)*-[a-z]*i|\btee\b|(^|[^0-9&>=-])>{1,2}\s*[^\s&>]|\bgit\s+(rm|mv|checkout|restore|apply|am|stash|reset|clean)\b|\bpatch\b|\binstall\b|\bdd\b|writeFile|appendFile|Bun\.write|unlink|rmSync|renameSync|cpSync|copyFileSync|linkSync|symlinkSync|mkdtempSync|mkdirSync|rmdirSync|\.write_text\(|\.write_bytes\(|\bopen\([^)]*,\s*["'][wax]b?\+?["']|shutil\.|os\.(remove|rename|replace|unlink|chmod)|\.writelines\()/;
+	/(\brm\b|\bmv\b|\bcp\b|\btouch\b|\btruncate\b|\bchmod\b|\bln\b|\bsed\s+(-\w*\s+)*-i|\bperl\s+(-\w*\s+)*-[a-z]*i|\btee\b|(^|[^0-9&>=-])>{1,2}\s*[^\s&>]|\bgit\s+(rm|mv|checkout|restore|apply|am|stash|reset|clean)\b|\bpatch\b|\binstall\b|\bdd\b|\bsd\b|writeFile|appendFile|Bun\.write|unlink|rmSync|renameSync|cpSync|copyFileSync|linkSync|symlinkSync|mkdtempSync|mkdirSync|rmdirSync|\.write_text\(|\.write_bytes\(|\bopen\([^)]*,\s*["'][wax]b?\+?["']|shutil\.|os\.(remove|rename|replace|unlink|chmod)|\.writelines\()/;
 
 export function withoutQuotedRedirects(code: string): string {
 	return code.replace(/'[^']*'/g, m => m.replace(/>/g, " ")).replace(/"(?:[^"\\]|\\.)*"/g, m => m.replace(/>/g, " "));
@@ -727,7 +737,7 @@ export function registerPackageOpTarget(fn: PackageOpMatcher): void {
 }
 
 function packageOpTarget(code: string, paths?: Pick<QueuePaths, "agent_dir">): string | null {
-	for (const seg of code.split(/&&|\|\||;|\n|\|/)) {
+	for (const seg of code.split(SHELL_SEGMENT)) {
 		const toks = seg.trim().split(/\s+/).filter(Boolean);
 		let i = 0;
 		while (i < toks.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(toks[i] ?? "")) i++;
@@ -783,7 +793,7 @@ function withoutHeredocBodies(code: string): string {
 // `neurastream agents allow|deny` and `neurastream init --allow` edit the subagent allow-list,
 // a protected guard file, so they count as writes to it (also when run as `bun .../src/cli/main.ts`).
 function subagentsOpWrites(code: string): boolean {
-	for (const seg of code.split(/&&|\|\||;|\n|\|/)) {
+	for (const seg of code.split(SHELL_SEGMENT)) {
 		const toks = seg.trim().split(/\s+/).filter(Boolean);
 		let i = 0;
 		while (i < toks.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(toks[i] ?? "")) i++;
@@ -798,10 +808,11 @@ function subagentsOpWrites(code: string): boolean {
 	return false;
 }
 
-export function writeTargets(toolName: string, input: Record<string, unknown>, cwd: string, paths?: Pick<QueuePaths, "agent_dir" | "subagents">, relative?: string[]): string[] {
+export function writeTargets(toolName: string, input: Record<string, unknown>, cwd: string, paths?: Pick<QueuePaths, "agent_dir" | "subagents">, relative?: string[], dynamic?: string[]): string[] {
 	const out = new Set<string>();
 	const add = (raw: string, from: string) => {
 		const typed = String(raw).trim().replace(/^["']|["']$/g, "");
+		if (dynamic && dynamicWord(typed)) dynamic.push(typed);
 		const s = expandHome(typed);
 		if (!s || s.includes("://") || s.startsWith("$") || s === "/dev/null" || s.startsWith("/dev/")) return;
 		if (relative && !typed.startsWith("/")) relative.push(typed);
@@ -836,7 +847,7 @@ export function writeTargets(toolName: string, input: Record<string, unknown>, c
 	const subOp = subagentsOpWrites(code);
 	if (!MUTATING.test(withoutQuotedRedirects(code)) && !pkgOp && !subOp) return [];
 	let dir = typeof input?.cwd === "string" ? path.resolve(cwd, expandHome(input.cwd)) : cwd;
-	for (const seg of withoutHeredocBodies(code).split(/&&|\|\||;|\n|\|/)) {
+	for (const seg of withoutHeredocBodies(code).split(SHELL_SEGMENT)) {
 		const s = seg.trim();
 		const cd = s.match(/^cd\s+(\S+)/);
 		if (cd) {
@@ -857,6 +868,7 @@ export function writeTargets(toolName: string, input: Record<string, unknown>, c
 		if (["cp", "install"].includes(cmd) && args.length) add(args[args.length - 1] ?? "", dir);
 		if ((cmd === "sed" && /\s-[a-zA-Z]*i/.test(s)) || (cmd === "perl" && /\s-[a-z]*i/.test(s)))
 			for (const a of args.slice(1)) add(a, dir);
+		if (cmd === "sd") for (const a of args.slice(2)) add(a, dir);
 		const g = s.match(/^git\s+(?:-C\s+(\S+)\s+)?(rm|mv|checkout|restore|apply|am|stash|reset|clean)\b/);
 		if (g && !(g[2] === "checkout" && /\s-b\s/.test(s)) && !(g[2] === "reset" && !/--hard/.test(s)))
 			add(g[1] ?? ".", dir);
