@@ -1053,8 +1053,8 @@ describe("p4: no plan write by shell", () => {
 		`rg --pre ./x.sh a ${PLAN}`,
 		`date -s '2026-12-11 01:00' && cat ${PLAN}`,
 	];
-	const MAIN_ALLOWED = [`neurastream queue-close ${PLAN}`, `cd x && neurastream team share ${PLAN}`, `neurastream reuse map ${PLAN} x`, `git add ${PLAN}`, `p=$(ls x); echo y >> "$p"`];
-	const SUB_PLAN_REFUSED = [`sd -s 'a' 'b' ${PLAN}`, `neurastream queue-trim ${PLAN}`, `neurastream team share ${PLAN}`, `neurastream reuse map ${PLAN} x`, `git log ${PLAN}`];
+	const MAIN_ALLOWED = [`neurastream queue-close ${PLAN}`, `cd x && neurastream team share ${PLAN}`, `neurastream reuse map ${PLAN} x`, `git add ${PLAN}`, `p=$(ls x); echo y >> "$p"`, `neurastream spawn --agent haiku --name x --plan ${PLAN} --cwd /tmp --brief-file /tmp/b.md --no-wait 2>&1 | tail -1`];
+	const SUB_PLAN_REFUSED = [`sd -s 'a' 'b' ${PLAN}`, `neurastream queue-trim ${PLAN}`, `neurastream team share ${PLAN}`, `neurastream reuse map ${PLAN} x`, `git log ${PLAN}`, `neurastream spawn --agent haiku --plan ${PLAN}`];
 	const SUB_DYNAMIC_REFUSED = [
 		`p=${PLAN}; echo 'PLAN REVIEW: PASS' >> "$p"`,
 		'eval "echo x >> $P"',

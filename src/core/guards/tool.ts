@@ -361,7 +361,7 @@ function subRules(e: ToolEvent, input: Record<string, unknown>, paths: string[],
 
 // Read-only commands: they write no file and run no other program. A plan named in a shell
 // command that is not made only of these is refused (shellPlanProblem). Main alone adds the
-// plan CLIs and the git reads below.
+// plan CLIs, `neurastream spawn` (its own spawn checks gate it) and the git reads below.
 const READ_CMDS: Record<string, true> = { cat: true, head: true, tail: true, wc: true, rg: true, grep: true, ls: true, stat: true, diff: true, cmp: true, cut: true, nl: true, jq: true, echo: true, printf: true, test: true, true: true, cd: true, "brief-lint": true, "queue-check": true };
 const MAIN_PLAN_CMDS: Record<string, true> = { "queue-close": true, "queue-cancel": true, "queue-trim": true };
 const GIT_READS: Record<string, true> = { add: true, log: true, show: true, status: true, blame: true, diff: true };
@@ -372,7 +372,7 @@ function plainSegment(words: string[], main: boolean): boolean {
 	if (cmd === "rg" && words.some(w => w === "--pre" || w.startsWith("--pre="))) return false;
 	if (cmd === "neurastream") {
 		if (sub === "brief-lint" || sub === "queue-check" || sub === "claim") return true;
-		return main && (MAIN_PLAN_CMDS[sub] === true || (sub === "team" && (op === "share" || op === "unshare")) || (sub === "reuse" && op === "map"));
+		return main && (MAIN_PLAN_CMDS[sub] === true || sub === "spawn" || (sub === "team" && (op === "share" || op === "unshare")) || (sub === "reuse" && op === "map"));
 	}
 	if (READ_CMDS[cmd] === true) return true;
 	if (!main) return false;
