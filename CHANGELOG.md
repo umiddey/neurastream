@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.56
+
+### Fixed
+
+- A helper is bound to the one plan staffing.json records for its exact spawn name; one name can no longer hold two roles. Example: a reviewer whose brief also says `Planner role for` keeps its PASS instead of having it restored (gap 5).
+- A helper may write its own plan's `## Progress` whatever its role, Main may correct a `verify:` command in delegated mode, and the reuse-cite check runs only when `## Reuse` itself changed. Example: a planner fixing P4 text is no longer refused because a landed phase moved a Reuse cite (gaps 7, 8).
+- The live blockers are the TypeScript ones; `neurastream init` replaces the old Python copies. Example: a read of another plan's denied path (`ln -sfn …/node_modules /tmp/x`) is no longer refused by a stale blocker (gap 2).
+- Plan files can no longer be changed by shell commands (`sd`, `sed -i`, redirects) by Main or helpers; only the edit tool, which plan-guard checks. Example: `sd -s old new plan.md` is refused with rule `tool.shell-plan` (gap 1).
+- A `## Progress` stamp later than the clock is refused. Example: an entry stamped 01:52 written at 01:41 is restored (gap 4).
+- `neurastream reuse map` with no plan prints its usage line, and a worktree of a mapped repo counts as mapped. Example: `neurastream reuse map` in `$HOME` no longer says "<HOME> is not mapped" (gap 3).
+- A helper pane that closes or vanishes without writing Progress gets one line in its plan saying how it ended. Example: `neurastream: helper fep12c (pane w5:pJJ) gone with no Progress entry since 2026-12-11 13:55. Findings: none` (gap 6).
+
 ## 0.3.55
 
 ### Fixed
