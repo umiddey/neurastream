@@ -606,7 +606,7 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 			return { block: true, reason: d.reason };
 		}
 		// The pre-call state of a call that can change files, for the post-call judgement in tool_result.
-		saveCall(cfg.paths.queue_state, { agent, agentId: id }, asString(e.toolCallId) || undefined, tool, input, cwd, cfg);
+		saveCall(cfg.paths.queue_state, { agent, agentId: id }, asString(e.toolCallId) || undefined, tool, input, cwd, cfg, n - 1);
 		// An allowed Main call inside a repo queues that repo's rules for the next prompt (P3).
 		if (!isSub) for (const repo of touchedRepos(tool, input, cwd)) pendingRules.add(repo);
 		// The originals return nothing on a clean call; only warn injects carry an object.

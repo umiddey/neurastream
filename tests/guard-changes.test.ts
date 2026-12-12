@@ -1,9 +1,14 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applyChangeDecision, callKey, diffSnapshot, dropSaved, gcSnapshots, rebasePending, saveSnapshot, takeSaved, takeSnapshot, type Change, type Scope } from "../src/core/guards/changes";
+import type { ToolEvent } from "../src/core/adapter";
+import { loadConfig } from "../src/core/config";
+import { applyChangeDecision, callKey, type CallCtx, changeRefusal, diffSnapshot, dropSaved, gcSnapshots, protectedHit, rawProtectedHit, rebasePending, saveSnapshot, takeSaved, takeSnapshot, type Change, type Scope } from "../src/core/guards/changes";
+import type { HelperPlan } from "../src/core/guards/state";
+import { checkTool } from "../src/core/guards";
+import { PLACEHOLDER } from "../src/core/secret-redact";
 import { BUILTIN_SECRET_GLOBS } from "../src/core/trace-actions";
 
 const dirs: string[] = [];
@@ -12,6 +17,88 @@ afterAll(() => {
 });
 
 const HOUR = 3600_000;
+
+function callSetup() {
+	const home = realpathSync(mkdtempSync(join(tmpdir(), "neurastream-home-")));
+	dirs.push(home);
+	const cfg = loadConfig({ home });
+	const ctx = (over: Partial<CallCtx> = {}): CallCtx => ({ agent: "sub", agentId: "X", tool: "write", input: {}, cwd: home, calls: 0, cap: 100, bound: null, plans: [], ...over });
+	return { home, cfg, ctx };
+}
+
+describe("changeRefusal", () => {
+	test("a sub may not add the read tool's placeholder to a file; the producer and an existing placeholder are exempt", () => {
+		const { home, cfg, ctx } = callSetup();
+		const after = `key = ${PLACEHOLDER}generic-secret]`;
+		const file = join(home, "projects/app/src/config.ts");
+		expect(changeRefusal(file, null, after, ctx(), cfg)).toMatch(/redaction placeholder/);
+		expect(changeRefusal(file, after, after, ctx(), cfg)).toBeNull();
+		expect(changeRefusal(join(home, "src/core/secret-redact.ts"), null, after, ctx(), cfg)).toBeNull();
+	});
+
+	test("a sub at its call cap may not change a file that is not its plan", () => {
+		const { home, cfg, ctx } = callSetup();
+		const file = join(home, "projects/app/src/a.ts");
+		expect(changeRefusal(file, null, "x", ctx({ calls: 100, cap: 100 }), cfg)).toMatch(/call budget spent \(100\/100\)/);
+		expect(changeRefusal(file, null, "x", ctx({ calls: 99, cap: 100 }), cfg)).toBeNull();
+	});
+
+	test("a review spawn may change only its own plan", () => {
+		const { home, cfg, ctx } = callSetup();
+		const plan = join(home, "docs/plans/20261212_0634_review.md");
+		const bound = { role: "review", plans: [plan] } as HelperPlan;
+		expect(changeRefusal(join(home, "projects/app/src/a.ts"), null, "x", ctx({ bound }), cfg)).toMatch(/review spawn X may edit only its plan/);
+		expect(changeRefusal(plan, null, "x", ctx({ bound }), cfg)).toBeNull();
+	});
+
+	test("a protected guard file refuses a write by Main; Main's shell calls are not judged here", () => {
+		const { cfg, ctx } = callSetup();
+		expect(changeRefusal(cfg.paths.queue_index, null, "x", ctx({ agent: "main", tool: "write" }), cfg)).toMatch(/protected guard file/);
+		expect(changeRefusal(cfg.paths.queue_index, null, "x", ctx({ agent: "main", tool: "bash" }), cfg)).toBeNull();
+	});
+});
+
+// protectedPaths reads $HOME for the owner's config and git-secret-gate paths, and the raw
+// spellings are built from the config home: the two must be the same directory for these tests.
+function homeSetup() {
+	const s = callSetup();
+	process.env.HOME = s.home;
+	return s;
+}
+
+describe("protectedHit and rawProtectedHit", () => {
+	const savedHome = process.env.HOME;
+	afterEach(() => {
+		if (savedHome === undefined) delete process.env.HOME;
+		else process.env.HOME = savedHome;
+	});
+
+	test("the snapshot store under queue_state is protected", () => {
+		const { cfg } = homeSetup();
+		expect(protectedHit([join(cfg.paths.queue_state, "change-snapshots", "x.json")], cfg)).not.toBeNull();
+	});
+
+	test("raw input that spells a guard file, absolute or home-relative, is named", () => {
+		const { home, cfg } = homeSetup();
+		const store = join(cfg.paths.queue_state, "change-snapshots", "blobs", "abc");
+		// The queue store is a non-shell raw name: a shell command's store write is judged by its target.
+		expect(rawProtectedHit("write", { path: store }, cfg)).not.toBeNull();
+		expect(rawProtectedHit("bash", { command: "cat ~/.config/git-secret-gate/key" }, cfg)).not.toBeNull();
+		expect(rawProtectedHit("bash", { command: "cat $HOME/.config/neurastream/config.yml" }, cfg)).not.toBeNull();
+		expect(rawProtectedHit("bash", { command: `ls ${join(home, "projects/app")}` }, cfg)).toBeNull();
+	});
+
+	test("checkTool refuses a Main shell command that names a guard file", () => {
+		const { home, cfg } = homeSetup();
+		const store = join(cfg.paths.queue_state, "change-snapshots", "blobs", "abc");
+		for (const command of [`echo x > ${store}`, "cat ~/.config/git-secret-gate/key"]) {
+			const e: ToolEvent = { tool: "bash", input: { command }, cwd: home, agent: "main", agentId: "M", calls: 0, paths: [], writes: [], command };
+			const d = checkTool(e, cfg);
+			expect(d.allow).toBe(false);
+			expect(d.reason).toMatch(/protected guard file/);
+		}
+	});
+});
 
 function git(cwd: string, args: string[], env: Record<string, string> = {}): string {
 	const r = spawnSync("git", args, {

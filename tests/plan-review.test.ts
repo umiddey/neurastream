@@ -670,11 +670,11 @@ test("a review spawn's spawn, cancel and MCP tools are denied; read-only shell i
 	expect(checkTool(spawnedAs("eval", { code: "1" }, "rev1"), gcfg).allow).toBe(false);
 });
 
-test("a review spawn may edit only its own plan", () => {
+test("a review spawn's edits and writes are judged post-tool, not refused pre-tool", () => {
 	registerReviewer();
-	expect(checkTool(spawnedAs("edit", {}, "rev1"), gcfg).reason).toMatch(/review spawn/);
-	expect(checkTool(spawnedAs("edit", {}, "rev1", { writes: [join(REPO, "src/x.ts")] }), gcfg).reason).toMatch(/review spawn/);
-	expect(checkTool(spawnedAs("write", {}, "rev1", { writes: [join(REPO, "docs/plans/20261030_0200_other.md")] }), gcfg).reason).toMatch(/review spawn/);
+	expect(checkTool(spawnedAs("edit", {}, "rev1"), gcfg).allow).toBe(true);
+	expect(checkTool(spawnedAs("edit", {}, "rev1", { writes: [join(REPO, "src/x.ts")] }), gcfg).allow).toBe(true);
+	expect(checkTool(spawnedAs("write", {}, "rev1", { writes: [join(REPO, "docs/plans/20261030_0200_other.md")] }), gcfg).allow).toBe(true);
 	expect(checkTool(spawnedAs("edit", {}, "rev1", { writes: [LOCKED] }), gcfg).reason).not.toMatch(/review spawn/);
 });
 

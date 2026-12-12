@@ -283,7 +283,7 @@ test("budgeted sub X: warning band opens at call 40, denial at 50, Progress work
 	expect(spent.d.allow).toBe(false);
 	expect(spent.d.reason).toContain("call budget spent (50/50)");
 	// Only plan Progress reads and edits pass at the limit. The omp edit tool names its target as
-	// a `[path#id]` marker inside `input.input` (queue/lib.ts writeTargets), not a `path` key.
+	// a `[path#id]` marker inside `input.input`, which the tool's path logic parses, not a `path` key.
 	const editBody = `[${PLAN}#d1ff]\n- Started the toy work.\n+ Started the toy work.\n- wrote progress. Findings: none.`;
 	expect(sub("X", 50, "edit", { input: editBody }).code).toBe(0);
 	expect(sub("X", 50, "read", { path: join(TOY, "src/a.ts") }).code).toBe(2);

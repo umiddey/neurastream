@@ -2,18 +2,22 @@
 // A judged call is saved before it runs and taken after it: the diff is what the call really changed in
 // the worktree roots and the named guard files, and a refused change is undone from the store.
 // Every store access runs under one lock beside the store dir: `<queue_state>/change-snapshots.lock`.
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import type { ToolEvent } from "../adapter.ts";
+import { currentPlanner } from "../autonomy.ts";
 import type { Config } from "../config.ts";
 import { withFileLock, writeAtomicSync } from "../file-lock.ts";
-import { activePlans, guardCodePaths, planAt } from "../queue/lib.ts";
+import { notifyProtectedPaths } from "../notify.ts";
+import { activePlans, expandHome, guardCodePaths, isOrchestrationPath, type Plan, packagePaths, planAt, planCovers, protectedHit as queueProtectedHit, protectedPaths } from "../queue/lib.ts";
+import { PLACEHOLDER } from "../secret-redact.ts";
 import { BUILTIN_SECRET_GLOBS, globMatch } from "../trace-actions.ts";
 import { checkWrite } from "../write-check.ts";
 import { checkPlanEdit } from "./plan-edit.ts";
-import { helperPlan, MAIN_PLAN_FILE, readStaffingEntries } from "./state.ts";
+import { helperPlan, type HelperPlan, MAIN_PLAN_FILE, mainStateDir, readStaffingEntries, subCallCap, unlockUntilMs } from "./state.ts";
 
 /** Per file: a larger file keeps its stat key only ("not restorable"). */
 export const CAP_FILE = 1 << 20;
@@ -55,6 +59,8 @@ export interface Snapshot {
 	roots: RootState[];
 	named: string[];
 	files: Record<string, Fact>;
+	/** Calls the agent made before this one: the cap count the post-tool judge checks against. */
+	calls: number;
 	taken: boolean;
 }
 
@@ -318,7 +324,7 @@ function factFor(abs: string, bytes: boolean, ctx: Ctx): Fact {
 }
 
 /** Snapshot of a scope before a call: copied named files first, then stat-only named entries, then dirty tracked and untracked files. Not saved. */
-export function takeSnapshot(agent: string, key: string, scope: Scope, now = Date.now()): Taken {
+export function takeSnapshot(agent: string, key: string, scope: Scope, now = Date.now(), calls = 0): Taken {
 	const scan = scanRoots(scope);
 	const ctx: Ctx = { ...scan, scope, bytes: new Map(), left: CAP_CALL };
 	const files: Record<string, Fact> = {};
@@ -326,7 +332,7 @@ export function takeSnapshot(agent: string, key: string, scope: Scope, now = Dat
 	for (const entry of scope.stat) for (const abs of expand(entry)) files[abs] ??= factFor(abs, false, ctx);
 	for (const abs of scan.dirty) files[abs] ??= factFor(abs, true, ctx);
 	for (const r of scan.roots) for (const u of r.untracked) if (!u.endsWith("/")) files[join(r.top, u)] ??= factFor(join(r.top, u), false, ctx);
-	return { agent, key, id: randomUUID(), at: now, roots: scan.roots, named: [...scope.copy, ...scope.stat], files, taken: false, bytes: ctx.bytes };
+	return { agent, key, id: randomUUID(), at: now, roots: scan.roots, named: [...scope.copy, ...scope.stat], files, calls, taken: false, bytes: ctx.bytes };
 }
 
 const ABSENT: Fact = { t: "absent" };
@@ -589,10 +595,10 @@ function scopeOf(who: Who, cwd: string, cfg: Config, input: Record<string, unkno
 }
 
 /** Saves the pre-call state of a call that can change files; the matching postTool call diffs against it. */
-export function saveCall(stateDir: string, who: Who, callId: string | undefined, tool: string, input: Record<string, unknown>, cwd: string, cfg: Config, now = Date.now()): void {
+export function saveCall(stateDir: string, who: Who, callId: string | undefined, tool: string, input: Record<string, unknown>, cwd: string, cfg: Config, calls: number, now = Date.now()): void {
 	if (tool === "task" || cfg.guards.skip_tools.includes(tool) || cfg.guards.read_tools.includes(tool)) return;
 	const key = callKey(tool, callId, input);
-	saveSnapshot(stateDir, takeSnapshot(who.agentId, key, scopeOf(who, cwd, cfg, input), now), now);
+	saveSnapshot(stateDir, takeSnapshot(who.agentId, key, scopeOf(who, cwd, cfg, input), now, calls), now);
 }
 
 function textOf(path: string): string | null {
@@ -610,7 +616,7 @@ export function postTool(stateDir: string, who: Who, callId: string | undefined,
 	if (!snap) return null;
 	const scope = scopeOf(who, cwd, cfg, input);
 	const changes = diffSnapshot(snap, scope);
-	const { refused, out } = judge(changes, snap, cfg, who);
+	const { refused, out } = judge(changes, snap, cfg, who, { tool, input, cwd });
 	const applied = applyChangeDecision(snap, scope, refused);
 	for (const a of applied) if (a.action === "not restored") out.reasons.push(`${a.path} could not be put back; the change stays`);
 	dropSaved(stateDir, who.agentId, key, snap.id);
@@ -621,10 +627,12 @@ export function postTool(stateDir: string, who: Who, callId: string | undefined,
 
 type Verdict = Omit<Judgement, "allowed">;
 
-function judge(changes: Change[], snap: Taken, cfg: Config, who: Who): { refused: Change[]; out: Verdict } {
+function judge(changes: Change[], snap: Taken, cfg: Config, who: Who, call: Pick<CallCtx, "tool" | "input" | "cwd">): { refused: Change[]; out: Verdict } {
 	const out: Verdict = { reasons: [], planRefused: false, rewrites: [], notes: [], planEdits: [], deferred: [], logs: [] };
 	const refused: Change[] = [];
 	const plans = activePlans(cfg.paths);
+	const sub = who.agent === "sub";
+	const ctx: CallCtx = { agent: who.agent, agentId: who.agentId, ...call, calls: snap.calls, cap: sub ? subCallCap(who.agentId, cfg) : 0, bound: sub ? helperPlan(who.agentId, readStaffingEntries(cfg.paths, true)) : null, plans };
 	const wc = cfg.write_check;
 	const lintOn = wc.enabled && (wc.applies_to === "all" || who.agent === "sub");
 	const refuse = (c: Change, reason: string, plan = false): void => {
@@ -635,11 +643,15 @@ function judge(changes: Change[], snap: Taken, cfg: Config, who: Who): { refused
 	const judgePath = (c: Change, path: string, before: Buffer | null | undefined): void => {
 		const isPlan = planAt(path, plans) !== null || MAIN_PLAN_FILE.test(path);
 		const lint = lintOn && wc.linters.some((l) => l.ext.includes(extname(path)));
+		// The call's refusal first: protected files, the sub rules and the redaction placeholder, judged on the real change.
+		const need = isPlan || lint || sub;
+		const was = need && before ? before.toString("utf8") : null;
+		const after = need ? textOf(path) : null;
+		const why = changeRefusal(path, was, after, ctx, cfg);
+		if (why) return refuse(c, why);
 		// A stat-only before (an untracked file) is not restorable: a plan is refused; a lint file is judged as all-new content.
 		if (before === undefined && isPlan) return refuse(c, `cannot restore ${path}: its before state is not in the snapshot; the call is refused`, true);
 		if (before === undefined && !lint) return;
-		const was = before ? before.toString("utf8") : null;
-		const after = textOf(path);
 		if (isPlan) {
 			const d = checkPlanEdit({ path, before: was ?? "", after: after ?? "", agent: who.agent, agentId: who.agentId }, cfg);
 			if (!d.allow) return refuse(c, d.reason, true);
@@ -658,5 +670,166 @@ function judge(changes: Change[], snap: Taken, cfg: Config, who: Who): { refused
 		if (c.walked) for (const w of c.walked) judgePath(c, w.path, null);
 		else judgePath(c, c.path, beforeOf(snap, c));
 	}
+	// A sub's plan blockers judge the changed paths each plan covers, as the pre-tool check judged the paths a call named.
+	if (sub) {
+		const pathsOf = (c: Change): string[] => (c.walked ? c.walked.map((w) => w.path) : [c.path]);
+		const all = changes.flatMap(pathsOf);
+		for (const plan of plans) {
+			const hit = all.filter((p) => !isOrchestrationPath(p, plans, cfg.paths.queue_index) && planCovers(plan, p, plans));
+			if (!hit.length) continue;
+			const why = coveredRefusal(plan, hit, all, ctx, cfg);
+			if (why) for (const c of changes) if (pathsOf(c).some((p) => hit.includes(p))) refuse(c, why);
+		}
+	}
 	return { refused, out };
+}
+
+// Guard rules over one call's paths (plan 20261212_0634 P2b): protected files,
+// the planner and review scope, the call budget, the redaction placeholder, and the plan blockers. The
+// pre-tool checks (tool.ts) and the post-tool judgement of real changed paths both use them.
+
+/** The caller a rule judges: who it is, what it ran, its call count and cap, its staffing binding and the active plans. */
+export interface CallCtx {
+	agent: ToolEvent["agent"];
+	agentId: string;
+	tool: string;
+	input: Record<string, unknown>;
+	cwd: string;
+	calls: number;
+	cap: number;
+	bound: HelperPlan | null;
+	plans: Plan[];
+}
+
+/** What a blocker script receives: the call's tool, input, cwd and agent. */
+export type BlockerCall = Pick<ToolEvent, "tool" | "input" | "cwd" | "agent">;
+
+// The files that may hold the placeholder: the one that produces it and the tests that exercise it.
+const PLACEHOLDER_FILES = [/\/src\/core\/secret-redact\.ts$/, /\/tests\/secret-redact[^/]*\.test\.ts$/];
+
+/** The first protected guard path among `paths`, or null. */
+export function protectedHit(paths: string[], cfg: Config): string | null {
+	const hit = queueProtectedHit(paths, cfg.paths);
+	if (hit) return hit;
+	for (const p of paths) {
+		for (const raw of cfg.guards.protected) {
+			const g = expandHome(raw);
+			if (g.endsWith("/") ? p.startsWith(g) || `${p}/` === g : p === g) return p;
+		}
+		// The user's config file and the configured notify secret files are guard surface too:
+		// an agent that could rewrite them could point notify at its own webhook.
+		if (notifyProtectedPaths(cfg).includes(p)) return p;
+	}
+	return null;
+}
+
+/** The refusal text for a write to a protected guard file. */
+export function protectedText(hit: string, cfg: Config): string {
+	// The plan index (plan 20261031_0911 P2) is guard surface like the rest, but unlike the
+	// others an agent has a sanctioned way to change it: the queue add/move CLI through
+	// writeIndex. Name it, so the refusal says what to do instead of naming the unlock.
+	const viaQueue = hit === cfg.paths.queue_index ? ` Plans enter the index or move within it through \`neurastream queue add\` / \`neurastream queue move\`.` : "";
+	return `plan-guard: ${hit} is a protected guard file. Only the owner changes it (unlock: \`touch ${cfg.paths.unlock}\` in a terminal${
+		cfg.guards.chat_unlock ? `, or type \`unlock ${cfg.guards.unlock_minutes}\` in chat` : ""
+	}, valid ${cfg.guards.unlock_minutes} min).${viaQueue}`;
+}
+
+/** The guard names the raw-input refusal looks for: stat-only guard files, notify files and guards.protected for every judged call; the queue store dir and the installed package surface for non-shell calls only. */
+function rawNames(cfg: Config): { always: string[]; nonShell: string[] } {
+	const code = guardCodePaths(cfg.paths);
+	const nonShell = [`${cfg.paths.queue_state.replace(/\/$/, "")}/`, ...packagePaths()];
+	const always = [...protectedPaths(cfg.paths).filter(p => !code.includes(p) && !nonShell.includes(p)), ...cfg.guards.protected.map(expandHome), ...notifyProtectedPaths(cfg)];
+	return { always, nonShell };
+}
+
+/** A path's spellings in raw text: absolute, and the home-relative forms `~/`, `$HOME/` and `${HOME}/`. */
+function spellings(abs: string, home: string): string[] {
+	if (!abs.startsWith(`${home}/`)) return [abs];
+	const rel = abs.slice(home.length + 1);
+	return [abs, `~/${rel}`, `$HOME/${rel}`, `\${HOME}/${rel}`];
+}
+
+/** The first guard name the raw input spells (a substring test, not a target parser), or null. */
+export function rawProtectedHit(tool: string, input: Record<string, unknown>, cfg: Config): string | null {
+	const text = JSON.stringify(input);
+	const names = rawNames(cfg);
+	const set = cfg.guards.shell_tools.includes(tool) ? names.always : [...names.always, ...names.nonShell];
+	for (const g of set) if (spellings(g, cfg.paths.home).some(s => text.includes(s))) return g;
+	return null;
+}
+
+/** Runs a plan's blocker scripts on the covered paths; the first failing one's reason, or null. */
+export function runBlockers(plan: Plan, hit: string[], e: BlockerCall, cfg: Config, bound: HelperPlan | null): string | null {
+	// A caller staffed on a different plan (staffing.json holds the task names, keyed by agentId)
+	// only grazes this plan (I-20261028-111): its path blockers must judge the covered paths,
+	// not every path the command names.
+	const foreign = bound !== null && bound.role !== "ambiguous" && !bound.plans.includes(plan.file);
+	for (const b of plan.blockers) {
+		try {
+			execFileSync(b.script, b.args, {
+				input: JSON.stringify({ tool: e.tool, input: e.input, cwd: e.cwd, agent: e.agent, repo: plan.repo, plan: plan.file, paths: hit, ...(foreign ? { foreign: true } : {}) }),
+				encoding: "utf8",
+				timeout: cfg.guards.blocker_timeout_ms,
+				stdio: ["pipe", "pipe", "pipe"],
+			});
+		} catch (err) {
+			// P5c (plan 20261031_1207): the deny names the hit paths and the script's own output
+			// (stdout+stderr, first 300 chars) so the worker can fix the named file instead of
+			// retrying blind; the Error message is the last resort for a script with no output.
+			const stdout = typeof err === "object" && err !== null && "stdout" in err && typeof err.stdout === "string" ? err.stdout.trim() : "";
+			const stderr = typeof err === "object" && err !== null && "stderr" in err && typeof err.stderr === "string" ? err.stderr.trim() : "";
+			const message = err instanceof Error ? err.message : String(err);
+			const detail = `${stdout}\n${stderr}`.trim().slice(0, 300);
+			const why = detail || `${basename(b.script)} failed (${message})`;
+			return `blocked by plan ${basename(plan.file)} (${hit.join(", ")}): ${why}`;
+		}
+	}
+	return null;
+}
+
+/**
+ * The refusal for one really changed path, or null. `before` and `after` are its text (null when
+ * not read or absent). Protected files apply to Main and subs; the other rules to subs only.
+ */
+export function changeRefusal(p: string, before: string | null, after: string | null, ctx: CallCtx, cfg: Config): string | null {
+	// Main's rollover note: a Write of a .md directly in <state>/rollover/ (the unattended note turn).
+	const rolloverNote = ctx.agent === "main" && ctx.tool === "write" && extname(p) === ".md" && dirname(resolve(p)) === join(mainStateDir(cfg), "rollover");
+	if (cfg.guards.write_tools.includes(ctx.tool) && unlockUntilMs(cfg) === null && protectedHit([p], cfg) !== null && !rolloverNote)
+		return protectedText(p, cfg);
+	if (ctx.agent !== "sub") return null;
+	const isPlan = planAt(p, ctx.plans) !== null;
+	const abs = resolve(p);
+	const yours = ctx.bound && ctx.bound.role !== "ambiguous" ? ctx.bound.plans.map(x => resolve(x)) : [];
+	const delegated = currentPlanner(cfg) === "delegated";
+	// planner mode P2: while delegated, a bound name writes its own plans only. Binding is
+	// staffing.json alone (planner, review or implementer); a name bound on two roles is refused.
+	if (delegated && MAIN_PLAN_FILE.test(p)) {
+		if (ctx.bound?.role === "ambiguous")
+			return `planner is delegated — ${ctx.agentId} is bound to ${ctx.bound.plans.join(", ")} with a planner or review role; one role per name.`;
+		if (!yours.includes(abs))
+			return `planner is delegated — ${p} is not your plan (yours: ${yours.join(", ") || "none"}); report what you need in your own plan's ## Progress.`;
+	}
+	if (ctx.calls >= ctx.cap && !isPlan)
+		return `call budget spent (${ctx.calls}/${ctx.cap}). Only reading and editing your plan's "## Progress" is allowed now: write what you did, what is verified, what is next, then end your run.`;
+	const review = ctx.bound?.role === "review" ? ctx.bound.plans[0] : undefined;
+	if (review !== undefined && abs !== resolve(review)) return `review spawn ${ctx.agentId} may edit only its plan ${review}.`;
+	if (isOrchestrationPath(p, ctx.plans, cfg.paths.queue_index)) {
+		if (!isPlan && !(delegated && yours.includes(abs))) return `${p} belongs to Main (main index / blocker script); read it, never change it. Report instead.`;
+		if (isPlan && ctx.tool !== "write" && ctx.tool !== "edit")
+			return `${p} is a plan file: change its "## Progress" section only with the edit or write tool.`;
+	}
+	// The read tool's placeholder is never a real value: a sub may not write it into a file.
+	if (after !== null && after.includes(PLACEHOLDER) && !(before ?? "").includes(PLACEHOLDER) && !PLACEHOLDER_FILES.some(rx => rx.test(p)))
+		return "this is the read tool's redaction placeholder, not the real value; re-read the file raw or keep the original line";
+	return null;
+}
+
+/**
+ * The refusal from one plan's checks over the changed paths it covers (`hit`), or null. An invalid
+ * plan refuses code changes; repairing plan files skips the blockers.
+ */
+export function coveredRefusal(plan: Plan, hit: string[], changedPaths: string[], ctx: CallCtx, cfg: Config): string | null {
+	if (changedPaths.every(p => planAt(p, ctx.plans) !== null)) return null;
+	if (plan.errors.length) return `plan ${plan.file} is invalid (${plan.errors.join("; ")}). Stop and report to Main.`;
+	return runBlockers(plan, hit, ctx, cfg, ctx.bound);
 }
