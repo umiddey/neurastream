@@ -606,12 +606,17 @@ Status: open
 `;
 }
 
+function storedText(state: string): string {
+	const root = join(state, "change-snapshots");
+	return (readdirSync(root, { recursive: true }) as string[]).map((n) => join(root, n)).filter((p) => statSync(p).isFile()).map((p) => readFileSync(p, "utf8")).join("\n");
+}
+
 // Post-tool judgement of writes whose command text hides the target (plan 20261212_0634 P4b): the real change decides.
 describe("post-tool judged writes", () => {
 	const main = { agent: "main" as const, agentId: "main" };
 	const commit = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
 
-	function setup() {
+	function setup(secretGlobs: string[] = []) {
 		const root = mkdtempSync(join(tmpdir(), "neurastream-p4b-"));
 		dirs.push(root);
 		const state = join(root, "state");
@@ -646,6 +651,9 @@ describe("post-tool judged writes", () => {
 guards:
   main_edit_limit: 5
   main_window_min: 15
+traces:
+  actions:
+    secret_globs: [${secretGlobs.map((g) => JSON.stringify(g)).join(", ")}]
 `,
 		);
 		const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("QUEUE_")));
@@ -755,6 +763,26 @@ guards:
 		const j = postTool(state, main, "p4b-eval", "eval", input, repo, cfg, false);
 		expect(j?.reasons.join("\n")).toContain("[rule main.edit-window]");
 		expect(existsSync(file)).toBe(false);
+	});
+
+	test("the change store never copies a named file matching a config secret glob, and keeps only its stat", () => {
+		const { state, repo, cfg } = setup(["**/*.vault"]);
+		const vault = join(repo, "x.vault");
+		writeFileSync(vault, "MARK-p6b\n");
+		const input = { path: vault, content: "x" };
+		saveCall(state, main, "p6b-vault", "write", input, repo, cfg, 0);
+		expect(takeSaved(state, "main", callKey("write", "p6b-vault", input))?.files[vault]?.t).toBe("stat");
+		expect(storedText(state)).not.toContain("MARK-p6b");
+	});
+
+	test("control: the same named file is copied when config adds no secret glob", () => {
+		const { state, repo, cfg } = setup([]);
+		const vault = join(repo, "x.vault");
+		writeFileSync(vault, "MARK-p6b\n");
+		const input = { path: vault, content: "x" };
+		saveCall(state, main, "p6b-vault-ctl", "write", input, repo, cfg, 0);
+		expect(takeSaved(state, "main", callKey("write", "p6b-vault-ctl", input))?.files[vault]?.t).toBe("blob");
+		expect(storedText(state)).toContain("MARK-p6b");
 	});
 
 	function blockerSetup() {

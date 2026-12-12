@@ -5,7 +5,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, type Stats } from "node:fs";
-import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ToolEvent } from "../adapter.ts";
 import { currentPlanner, currentTier } from "../autonomy.ts";
@@ -14,7 +13,7 @@ import { withFileLock, writeAtomicSync } from "../file-lock.ts";
 import { notifyProtectedPaths } from "../notify.ts";
 import { activePlans, expandHome, guardCodePaths, isOrchestrationPath, type Plan, packagePaths, planAt, planCovers, protectedHit as queueProtectedHit, protectedPaths } from "../queue/lib.ts";
 import { PLACEHOLDER } from "../secret-redact.ts";
-import { BUILTIN_SECRET_GLOBS, globMatch } from "../trace-actions.ts";
+import { actionsRules, globMatch } from "../trace-actions.ts";
 import { checkWrite } from "../write-check.ts";
 import { checkPlanEdit } from "./plan-edit.ts";
 import { editWindowEndMs, freeExt, helperPlan, type HelperPlan, isProjectPath, log, MAIN_PLAN_FILE, mainEditLimit, mainStateDir, readStaffingEntries, ruleOf, subCallCap, tuned, unlockUntilMs, updateWindow } from "./state.ts";
@@ -642,12 +641,13 @@ function scopeOf(who: Who, cwd: string, cfg: Config, input: Record<string, unkno
 	const bound = helperPlan(who.agentId, readStaffingEntries(cfg.paths))?.plans ?? [];
 	const worktrees = bound.map((f) => /^Worktree:\s*(\S+)/m.exec(textOf(f) ?? "")?.[1]).filter((w): w is string => !!w);
 	const indexed = activePlans(cfg.paths).map((p) => p.file);
+	const rules = actionsRules(cfg);
 	return {
 		roots: [...new Set([cwd, ...worktrees])],
 		copy: [...new Set([...bound, ...guardCodePaths(cfg.paths), ...indexed, ...namedTarget(input, cwd)])],
 		stat: [],
-		secretGlobs: BUILTIN_SECRET_GLOBS,
-		home: homedir(),
+		secretGlobs: rules.secret_globs,
+		home: rules.home,
 	};
 }
 

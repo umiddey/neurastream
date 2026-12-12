@@ -6,7 +6,7 @@
 
 - The built-in secret globs are wider (`BUILTIN_SECRET_GLOBS` in `src/core/trace-actions.ts`). A read of `.pem`, `.key`, `.p12`, `.pfx`, `.kdbx`, `id_rsa*`, `credentials*`, `secrets.*`, `*.secret`, `.git-credentials`, `.pgpass`, `.npmrc`, `.netrc` or `.docker/config.json`, or of anything under `.ssh/`, `.aws/`, `.gnupg/`, `secrets/` or `.secrets/`, now flags high in traces.
 - `traces.actions.secret_globs` only adds globs; it cannot remove a built-in.
-- The change snapshot store never copies a file matching a built-in secret glob.
+- The change snapshot store never copies a file matching a secret glob, built-in or from `traces.actions.secret_globs`; `~` in a glob follows `paths.home`.
 
 ## 0.3.59
 

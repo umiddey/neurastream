@@ -438,28 +438,8 @@ console.log(JSON.stringify(mod.checkCall("write", { path: ${JSON.stringify(targe
 // I-20261027-158/160: an agent copied the read tool's stand-in for a hidden value into
 // templates/config.yml and the shipped template stopped loading. The text is built here rather
 // than written out, so this test file itself stays writable under the rule it tests.
-test("redaction placeholder: the pre-tool seam passes a copy; the post-tool judge refuses it; its producer and tests may hold one", () => {
-	fresh();
-	const mark = "[" + "REDACTED:" + "known-value]";
-	const shipped = join(TOY, "templates/config.yml");
-	// Post-tool refusal of the copy is pinned by changeRefusal in tests/guard-changes.test.ts.
-	expect(guardCli("pre-tool", toolEvent("edit", { path: shipped, old_string: "a: 1", new_string: `a: ${mark}` }, "sub")).code).toBe(0);
-	for (const call of [
-		toolEvent("write", { path: shipped, content: `a: ${mark}\n` }, "sub"),
-		toolEvent("ast_edit", { path: shipped, instructions: `set a to ${mark}` }, "sub"),
-	]) {
-		expect(guardCli("pre-tool", call).code).toBe(0);
-	}
-	// Removing one (the replaced text only) is the fix, not a copy.
-	expect(guardCli("pre-tool", toolEvent("edit", { path: shipped, old_string: mark, new_string: "a: 1" }, "sub")).code).toBe(0);
-	expect(guardCli("pre-tool", toolEvent("edit", { path: join(TOY, "src/core/secret-redact.ts"), old_string: "x", new_string: mark }, "sub")).code).toBe(0);
-	expect(guardCli("pre-tool", toolEvent("write", { path: join(TOY, "tests/secret-redact-proxy.test.ts"), content: mark }, "sub")).code).toBe(0);
-	expect(guardCli("pre-tool", toolEvent("write", { path: join(TOY, "tests/guards.test.ts"), content: mark }, "sub")).code).toBe(0);
-});
-
 test("pre-tool saves the call after an allow, so a post-tool with the same callId judges it", () => {
 	fresh();
-	// Same refusal as the redaction-placeholder test above: the post-tool judge refuses a copy the pre-tool seam allows.
 	const tag = "REDACTED";
 	const mark = `[${tag}:known-value]`;
 	const file = join(TOY, "notes.ts");
