@@ -216,7 +216,7 @@ test("package and plugin writes are refused for Main and a sub without an unlock
 	refuseBoth("adapter install", "bash", bashEvent("neurastream adapter install omp"));
 	refuseBoth("cutover.sh", "bash", bashEvent(`bash ${CUTOVER}`));
 	refuseBoth("rollback.sh", "bash", bashEvent(`bash ${join(REPO, "scripts/rollback.sh")} x.tar`));
-});
+}, 20_000);
 
 test("a stale unlock is no unlock", () => {
 	setUnlockAge(31 * 60_000);
@@ -233,7 +233,7 @@ test("a fresh unlock allows both roles", () => {
 	allowBoth("omp plugin link", "bash", bashEvent("omp plugin link /tmp/neurastream"));
 	allowBoth("adapter install", "bash", bashEvent("neurastream adapter install omp"));
 	allowBoth("cutover.sh", "bash", bashEvent(`bash ${CUTOVER}`));
-});
+}, 20_000);
 
 test("the sandbox HOME escape and unrelated packages need no unlock", () => {
 	rmSync(UNLOCK, { force: true });

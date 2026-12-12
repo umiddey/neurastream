@@ -88,6 +88,12 @@ describe("protectedHit and rawProtectedHit", () => {
 		expect(rawProtectedHit("bash", { command: `ls ${join(home, "projects/app")}` }, cfg)).toBeNull();
 	});
 
+	test("a guard file name matches only as a whole path: a longer name that starts with it is not the guard", () => {
+		const { cfg } = homeSetup();
+		expect(rawProtectedHit("bash", { command: "cat ~/.config/neurastream/config.yml" }, cfg)).not.toBeNull();
+		expect(rawProtectedHit("bash", { command: "cat ~/.config/neurastream/config.yml.bak" }, cfg)).toBeNull();
+	});
+
 	test("checkTool refuses a Main shell command that names a guard file", () => {
 		const { home, cfg } = homeSetup();
 		const store = join(cfg.paths.queue_state, "change-snapshots", "blobs", "abc");
@@ -120,7 +126,7 @@ function fixture() {
 	writeFileSync(join(repo, ".gitignore"), "*.log\n");
 	git(repo, ["add", "."]);
 	git(repo, ["commit", "-qm", "init"]);
-	const scope = (over: Partial<Scope> = {}): Scope => ({ roots: [repo], copy: [], stat: [], secretGlobs: [...BUILTIN_SECRET_GLOBS], home, ...over });
+	const scope = (over: Partial<Scope> = {}): Scope => ({ roots: [repo], copy: [], stat: [], store: join(home, "state", "change-snapshots"), secretGlobs: [...BUILTIN_SECRET_GLOBS], home, ...over });
 	return { home, repo, state: join(home, "state"), scope, tracked: join(repo, "tracked.txt") };
 }
 
@@ -674,12 +680,12 @@ traces:
 		expect(existsSync(file)).toBe(false);
 	});
 
-	test("cp -t into a directory writes a new code file: refused in a full Main window and removed", () => {
+	test("cp into a directory writes a new code file: refused in a full Main window and removed", () => {
 		const { state, repo, cfg } = setup();
 		mkdirSync(join(repo, "u"));
-		const input = { command: "cp -t u src/code.ts" };
+		const input = { command: "cp src/code.ts u/" };
 		saveCall(state, main, "p4b-cp", "bash", input, repo, cfg, 0);
-		execFileSync("cp", ["-t", join(repo, "u"), join(repo, "src/code.ts")]);
+		execFileSync("cp", [join(repo, "src/code.ts"), join(repo, "u/")]);
 		const j = postTool(state, main, "p4b-cp", "bash", input, repo, cfg, false);
 		expect(j?.reasons.join("\n")).toContain("[rule main.edit-window]");
 		expect(existsSync(join(repo, "u/code.ts"))).toBe(false);
@@ -705,6 +711,30 @@ traces:
 		const j = postTool(state, main, "p4b-rel", "write", input, repo, cfg, false);
 		expect(j?.reasons.join("\n")).toContain("[rule tool.relative-plan]");
 		expect(existsSync(join(repo, "20261212_0634_guard.md"))).toBe(false);
+	});
+
+	test("a literal ~/ plan copy is a relative plan target: refused and removed in any Main window", () => {
+		const { state, repo, cfg } = setup();
+		const copy = join(repo, "~/x/docs/plans/20261212_0634_guard.md");
+		const input = { path: "~/x/docs/plans/20261212_0634_guard.md" };
+		saveCall(state, main, "p4b-tilde", "write", input, repo, cfg, 0);
+		mkdirSync(join(repo, "~/x/docs/plans"), { recursive: true });
+		writeFileSync(copy, "# copy\n");
+		const j = postTool(state, main, "p4b-tilde", "write", input, repo, cfg, false);
+		expect(j?.reasons.join("\n")).toContain("[rule tool.relative-plan]");
+		expect(existsSync(copy)).toBe(false);
+	});
+
+	test("a repo reached through a symlinked dir: a tracked edit named by the link is one change, refused and restored", () => {
+		const { state, repo, cfg } = setup();
+		const link = join(repo, "..", "linked");
+		symlinkSync(repo, link);
+		const input = { command: "sh edit.sh" };
+		saveCall(state, main, "p4b-link", "bash", input, link, cfg, 0);
+		writeFileSync(join(repo, "src/code.ts"), "export const a = 2;\n");
+		const j = postTool(state, main, "p4b-link", "bash", input, link, cfg, false);
+		expect(j?.reasons.join("\n").match(/main\.edit-window/g)).toHaveLength(1);
+		expect(readFileSync(join(repo, "src/code.ts"), "utf8")).toBe("export const a = 1;\n");
 	});
 
 	test("a relative write to a differently named file is judged normally and kept", () => {

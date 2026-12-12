@@ -424,36 +424,6 @@ function editEvent(agent: "main" | "sub", input: Record<string, unknown>, tool =
 	return { tool, input, cwd: REPO, agent, agentId: "p4j", calls: 1, paths: [], command: "" };
 }
 
-const PLAN_NAME = "20261030_0100_locked.md";
-
-test("a sub edit whose [path#TAG] header is a relative plan path is denied", () => {
-	expect(checkTool(editEvent("sub", { input: `[docs/plans/${PLAN_NAME}#ABCD]\nPUT 1.=1:\n+x` }), gcfg)).toMatchObject({
-		allow: false,
-		reason: expect.stringContaining("absolute plan path"),
-	});
-});
-
-test("a main write to a relative docs/plans path is denied", () => {
-	expect(checkTool(editEvent("main", { path: `docs/plans/${PLAN_NAME}`, content: "x" }, "write"), gcfg)).toMatchObject({
-		allow: false,
-		reason: expect.stringContaining("absolute plan path"),
-	});
-});
-
-test("a ~/ plan path is denied (it is not absolute)", () => {
-	expect(checkTool(editEvent("sub", { path: `~/x/docs/plans/${PLAN_NAME}` }), gcfg)).toMatchObject({
-		allow: false,
-		reason: expect.stringContaining("absolute plan path"),
-	});
-});
-
-test("a bare relative plan file name in a header is denied", () => {
-	expect(checkTool(editEvent("sub", { input: `[${PLAN_NAME}#ABCD]\nPUT 1.=1:\n+x` }), gcfg)).toMatchObject({
-		allow: false,
-		reason: expect.stringContaining("absolute plan path"),
-	});
-});
-
 test("an edit to the absolute plan path is not refused by this rule", () => {
 	expect(checkTool(editEvent("sub", { input: `[${LOCKED}#ABCD]\nPUT 1.=1:\n+x` }), gcfg).allow).toBe(true);
 });

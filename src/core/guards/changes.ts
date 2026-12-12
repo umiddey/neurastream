@@ -40,6 +40,8 @@ export interface Scope {
 	roots: string[];
 	copy: string[];
 	stat: string[];
+	/** The change store root: a path inside it is never a fact or a candidate. */
+	store: string;
 	secretGlobs: readonly string[];
 	home: string;
 }
@@ -287,12 +289,23 @@ interface Scan {
 	tracked: Set<string>;
 }
 
-/** Re-derives the scope's worktrees: one per top, with HEAD, untracked entries, dirty and tracked absolute paths. */
+/** The worktree top spelled as `dir` is: the ancestor whose realpath is git's toplevel, so paths match the spelling a call uses (macOS /var is /private/var). */
+function spelledTop(dir: string, gitTop: string): string {
+	for (let p = resolve(dir); ; p = dirname(p)) {
+		if (realOf(p) === gitTop) return p;
+		if (dirname(p) === p) return gitTop;
+	}
+}
+
+/** Re-derives the scope's worktrees: one per git top, with HEAD, untracked entries, dirty and tracked absolute paths. */
 function scanRoots(scope: Scope): Scan {
 	const scan: Scan = { roots: [], dirty: new Set(), tracked: new Set() };
+	const seen = new Set<string>();
 	for (const dir of scope.roots) {
-		const top = gitText(dir, ["rev-parse", "--show-toplevel"]);
-		if (!top || scan.roots.some((r) => r.top === top)) continue;
+		const gitTop = gitText(dir, ["rev-parse", "--show-toplevel"]);
+		if (!gitTop || seen.has(gitTop)) continue;
+		seen.add(gitTop);
+		const top = spelledTop(dir, gitTop);
 		const st = statusOf(top);
 		const tracked = git(top, ["ls-files", "-z"]);
 		const failed = st === null || tracked === null;
@@ -344,17 +357,17 @@ export function takeSnapshot(agent: string, key: string, scope: Scope, now = Dat
 	const scan = scanRoots(scope);
 	const ctx: Ctx = { ...scan, scope, bytes: new Map(), left: CAP_CALL };
 	const files: Record<string, Fact> = {};
-	for (const entry of scope.copy) for (const abs of expand(entry)) files[abs] ??= factFor(abs, true, ctx);
-	for (const entry of scope.stat) for (const abs of expand(entry)) files[abs] ??= factFor(abs, false, ctx);
+	for (const entry of scope.copy) for (const abs of expand(entry)) if (!inside(abs, scope.store)) files[abs] ??= factFor(abs, true, ctx);
+	for (const entry of scope.stat) for (const abs of expand(entry)) if (!inside(abs, scope.store)) files[abs] ??= factFor(abs, false, ctx);
 	for (const abs of scan.dirty) files[abs] ??= factFor(abs, true, ctx);
 	for (const r of scan.roots) {
-		for (const u of r.untracked) if (!u.endsWith("/")) files[join(r.top, u)] ??= factFor(join(r.top, u), false, ctx);
+		for (const u of r.untracked) if (!u.endsWith("/") && !inside(join(r.top, u), scope.store)) files[join(r.top, u)] ??= factFor(join(r.top, u), false, ctx);
 		const dirs = r.untracked.filter((u) => u.endsWith("/"));
 		if (dirs.length === 0) continue;
 		const listed = untrackedFiles(r.top, dirs);
 		if (listed === "failed") r.failed = true;
 		else if (listed === "over") r.capped = true;
-		else for (const abs of listed) files[abs] ??= factFor(abs, false, ctx);
+		else for (const abs of listed) if (!inside(abs, scope.store)) files[abs] ??= factFor(abs, false, ctx);
 	}
 	return { agent, key, id: randomUUID(), at: now, roots: scan.roots, named: [...scope.copy, ...scope.stat], files, calls, taken: false, bytes: ctx.bytes };
 }
@@ -449,11 +462,13 @@ export function diffSnapshot(snap: Taken, scope: Scope, unjudged: Unjudged[] = [
 		}
 	}
 	for (const top of failed) unjudged.push({ top, why: "git failed" });
-	for (const abs of cands) if (failed.some((top) => abs.startsWith(`${top}${sep}`))) cands.delete(abs);
+	for (const abs of cands) if (inside(abs, scope.store) || failed.some((top) => abs.startsWith(`${top}${sep}`))) cands.delete(abs);
 	const changes: Change[] = [];
 	for (const d of newDirs) {
+		const files = walkFiles(d);
+		if (inside(d, scope.store) || (inside(scope.store, d) && files.every((p) => inside(p, scope.store)))) continue;
 		const st = lstatSync(d);
-		const walked = walkFiles(d).flatMap((p) => {
+		const walked = files.filter((p) => !inside(p, scope.store)).flatMap((p) => {
 			const s = lstatSync(p, { throwIfNoEntry: false });
 			return s ? [{ path: p, key: statKey(s) }] : [];
 		});
@@ -637,7 +652,7 @@ function namedTarget(input: Record<string, unknown>, cwd: string): string[] {
 }
 
 /** The roots and copy set of one call: the cwd and the bound plans' `Worktree:` dirs; bound plans first, then guard code, then the other indexed plans, then the call's own target. */
-function scopeOf(who: Who, cwd: string, cfg: Config, input: Record<string, unknown>): Scope {
+function scopeOf(who: Who, cwd: string, cfg: Config, input: Record<string, unknown>, store: string): Scope {
 	const bound = helperPlan(who.agentId, readStaffingEntries(cfg.paths))?.plans ?? [];
 	const worktrees = bound.map((f) => /^Worktree:\s*(\S+)/m.exec(textOf(f) ?? "")?.[1]).filter((w): w is string => !!w);
 	const indexed = activePlans(cfg.paths).map((p) => p.file);
@@ -646,6 +661,7 @@ function scopeOf(who: Who, cwd: string, cfg: Config, input: Record<string, unkno
 		roots: [...new Set([cwd, ...worktrees])],
 		copy: [...new Set([...bound, ...guardCodePaths(cfg.paths), ...indexed, ...namedTarget(input, cwd)])],
 		stat: [],
+		store,
 		secretGlobs: rules.secret_globs,
 		home: rules.home,
 	};
@@ -655,7 +671,7 @@ function scopeOf(who: Who, cwd: string, cfg: Config, input: Record<string, unkno
 export function saveCall(stateDir: string, who: Who, callId: string | undefined, tool: string, input: Record<string, unknown>, cwd: string, cfg: Config, calls: number, now = Date.now()): void {
 	if (tool === "task" || cfg.guards.skip_tools.includes(tool) || cfg.guards.read_tools.includes(tool)) return;
 	const key = callKey(tool, callId, input);
-	saveSnapshot(stateDir, takeSnapshot(who.agentId, key, scopeOf(who, cwd, cfg, input), now, calls), now);
+	saveSnapshot(stateDir, takeSnapshot(who.agentId, key, scopeOf(who, cwd, cfg, input, storeRoot(stateDir)), now, calls), now);
 }
 
 function textOf(path: string): string | null {
@@ -673,7 +689,7 @@ export function postTool(stateDir: string, who: Who, callId: string | undefined,
 	if (!existsSync(callFile(stateDir, who.agentId, key))) return null;
 	const snap = takeSaved(stateDir, who.agentId, key);
 	if (!snap) return null;
-	const scope = scopeOf(who, cwd, cfg, input);
+	const scope = scopeOf(who, cwd, cfg, input, storeRoot(stateDir));
 	const unjudged: Unjudged[] = [];
 	const changes = diffSnapshot(snap, scope, unjudged);
 	for (const u of unjudged) log(cfg.paths.guard_log, u.why === "git failed" ? `BLOCK tool=${tool} unjudged: ${u.top} git failed rule=tool.unjudged` : `unjudged: ${u.top} ${u.why}`);
@@ -750,7 +766,7 @@ function judge(changes: Change[], snap: Taken, cfg: Config, who: Who, call: Pick
 	};
 	// A relative plan path resolves against cwd to a worktree copy the plan gate never sees. Judged on the real change: the copy is restored.
 	const relPlan = cfg.guards.write_tools.includes(call.tool)
-		? ["path", "file", "file_path"].map((k) => call.input[k]).find((v): v is string => typeof v === "string" && !v.startsWith("/") && !v.startsWith("~") && namesPlan(v))
+		? ["path", "file", "file_path"].map((k) => call.input[k]).find((v): v is string => typeof v === "string" && !v.startsWith("/") && namesPlan(v))
 		: undefined;
 	if (relPlan !== undefined) {
 		const target = resolve(call.cwd, relPlan);
@@ -799,7 +815,12 @@ function judge(changes: Change[], snap: Taken, cfg: Config, who: Who, call: Pick
 	// Main's edit window (plan 20261212_0634 P3): a call that really changed project files counts once,
 	// and a call past the limit is refused and restored. A failed call, or one another rule refused, counts nothing.
 	if (who.agent === "main" && !failed && out.reasons.length === 0) {
-		const files = changes.flatMap(pathsOf).filter((p) => !freeExt(cfg).test(p) && isProjectPath(p, cfg));
+		// A project file reached through a symlink outside the work roots is still a project file: judged by its realpath too.
+		const files = changes.flatMap(pathsOf).filter((p) => {
+			if (freeExt(cfg).test(p)) return false;
+			const resolved = realOf(p);
+			return isProjectPath(p, cfg) || (resolved !== null && isProjectPath(resolved, cfg));
+		});
 		if (files.length) {
 			const { why, note } = countEdit(call.tool, files, cfg);
 			if (note) out.notes.push(note);
@@ -883,12 +904,24 @@ function spellings(abs: string, home: string): string[] {
 	return [abs, `~/${rel}`, `$HOME/${rel}`, `\${HOME}/${rel}`];
 }
 
-/** The first guard name the raw input spells (a substring test, not a target parser), or null. */
+const NAME_BEFORE = /[A-Za-z0-9._/+@~-]/;
+const NAME_AFTER = /[A-Za-z0-9._+@~-]/;
+
+/** Whether raw text spells a guard name. A dir name ("/" suffix) matches as a substring; any other name only as a whole path element: `<dir>/neurastream-x` and `<other>/<dir>/neurastream` do not hit, while `<dir>/neurastream/…` does (writes into it). */
+function spelledIn(text: string, name: string): boolean {
+	if (name.endsWith("/")) return text.includes(name);
+	for (let i = text.indexOf(name); i >= 0; i = text.indexOf(name, i + 1)) {
+		if (!NAME_BEFORE.test(text[i - 1] ?? "") && !NAME_AFTER.test(text[i + name.length] ?? "")) return true;
+	}
+	return false;
+}
+
+/** The first guard name the raw input spells (see spelledIn), or null. */
 export function rawProtectedHit(tool: string, input: Record<string, unknown>, cfg: Config): string | null {
 	const text = JSON.stringify(input);
 	const names = rawNames(cfg);
 	const set = cfg.guards.shell_tools.includes(tool) ? names.always : [...names.always, ...names.nonShell];
-	for (const g of set) if (spellings(g, cfg.paths.home).some(s => text.includes(s))) return g;
+	for (const g of set) if (spellings(g, cfg.paths.home).some(s => spelledIn(text, s))) return g;
 	return null;
 }
 
@@ -933,7 +966,7 @@ export function isRolloverNote(p: string, cfg: Config): boolean {
 export function changeRefusal(p: string, before: string | null, after: string | null, ctx: CallCtx, cfg: Config): string | null {
 	const rolloverNote = ctx.agent === "main" && ctx.tool === "write" && isRolloverNote(p, cfg);
 	if (cfg.guards.write_tools.includes(ctx.tool) && unlockUntilMs(cfg) === null && protectedHit([p], cfg) !== null && !rolloverNote)
-		return `plan-guard: ${protectedText(p, cfg)} [rule tool.protected]`;
+		return `${protectedText(p, cfg)} [rule tool.protected]`;
 	if (ctx.agent !== "sub") return null;
 	const isPlan = planAt(p, ctx.plans) !== null;
 	const abs = resolve(p);
