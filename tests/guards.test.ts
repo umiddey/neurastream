@@ -479,6 +479,14 @@ test("redaction placeholder: copying the read tool's stand-in into a file is ref
 	expect(guardCli("pre-tool", toolEvent("write", { path: join(TOY, "tests/guards.test.ts"), content: mark }, "sub")).code).toBe(2);
 });
 
+test("post-tool: a call with no saved pre-call state is allowed, not judged", () => {
+	fresh();
+	const r = guardCli("post-tool", { ...toolEvent("edit", { path: join(TOY, "src/x.ts"), old_string: "a", new_string: "b" }, "sub"), callId: "never-saved" });
+	expect(r.code).toBe(0);
+	expect(r.d.allow).toBe(true);
+	expect(r.d.reason).toBe("post-tool: no saved state for this call");
+});
+
 test("subagent shell: a commit that names a queue-close path is allowed; a shell that runs the tool is refused", () => {
 	fresh();
 	expect(guardCli("pre-tool", toolEvent("bash", { command: "git commit -m x -- src/core/queue-close.ts" }, "sub")).code).toBe(0);

@@ -45,6 +45,8 @@ function fakeHost(): FakeHost {
 }
 
 const TMP = mkdtempSync(join(tmpdir(), "write-check-"));
+// A sub edits inside a git worktree; the guard judges changes there (design: roots are the cwd's worktree).
+Bun.spawnSync(["git", "init", "-q", TMP]);
 // The caller's shell may export live QUEUE_* (omp's plugin does); save and delete them so every
 // path resolves under the sandbox home, as the chat-unlock test does.
 const queueEnvBefore = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith("QUEUE_")));
@@ -92,6 +94,13 @@ function isBlock(r: unknown): boolean {
 	return typeof r === "object" && r !== null && "block" in r && r.block === true;
 }
 
+// A committed file: a refused edit is put back from HEAD (an untracked file is stat-only, not restorable).
+function seed(file: string, text: string): void {
+	writeFileSync(file, text);
+	Bun.spawnSync(["git", "-C", TMP, "add", file]);
+	Bun.spawnSync(["git", "-C", TMP, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "seed"]);
+}
+
 // One tool call the way the host runs it: the pre-call hook, the write lands, the post-call hook.
 async function run(host: FakeHost, ctx: unknown, toolName: string, input: Record<string, unknown>, text: string): Promise<unknown[]> {
 	const toolCallId = `call-${++seq}`;
@@ -103,7 +112,7 @@ async function run(host: FakeHost, ctx: unknown, toolName: string, input: Record
 
 test("a subagent write that adds a lint finding is refused and the file is put back", async () => {
 	const file = join(TMP, "refused.txt");
-	writeFileSync(file, "ok\n");
+	seed(file, "ok\n");
 	const host = fakeHost();
 	createOmpAdapter(host as never, cfgWith());
 	const results = await run(host, SUB, "write", { path: file }, "ok\nlint:no-eval\n");
@@ -116,7 +125,7 @@ test("a subagent write that adds a lint finding is refused and the file is put b
 
 test("a clean subagent edit is kept", async () => {
 	const file = join(TMP, "clean.txt");
-	writeFileSync(file, "ok\n");
+	seed(file, "ok\n");
 	const host = fakeHost();
 	createOmpAdapter(host as never, cfgWith());
 	const results = await run(host, SUB, "write", { path: file }, "ok\nfine\n");
@@ -126,7 +135,7 @@ test("a clean subagent edit is kept", async () => {
 
 test("a subagent edit that adds a suppression comment is refused", async () => {
 	const file = join(TMP, "suppress.txt");
-	writeFileSync(file, "ok\n");
+	seed(file, "ok\n");
 	const host = fakeHost();
 	createOmpAdapter(host as never, cfgWith());
 	const results = await run(host, SUB, "write", { path: file }, "ok\nnoqa\n");
@@ -147,7 +156,7 @@ test("a new file with a lint finding is removed", async () => {
 
 test("applies_to sub leaves a Main edit alone", async () => {
 	const file = join(TMP, "main.txt");
-	writeFileSync(file, "ok\n");
+	seed(file, "ok\n");
 	const host = fakeHost();
 	createOmpAdapter(host as never, cfgWith());
 	const results = await run(host, MAIN, "write", { path: file }, "lint:no-eval\n");
@@ -157,7 +166,7 @@ test("applies_to sub leaves a Main edit alone", async () => {
 
 test("enabled false leaves a subagent edit alone", async () => {
 	const file = join(TMP, "off.txt");
-	writeFileSync(file, "ok\n");
+	seed(file, "ok\n");
 	const host = fakeHost();
 	createOmpAdapter(host as never, cfgWith({ enabled: false }));
 	const results = await run(host, SUB, "write", { path: file }, "lint:no-eval\n");
@@ -167,7 +176,7 @@ test("enabled false leaves a subagent edit alone", async () => {
 
 test("a refused second edit on a file keeps the first allowed edit of the same batch", async () => {
 	const file = join(TMP, "parallel.txt");
-	writeFileSync(file, "ok\n");
+	seed(file, "ok\n");
 	const host = fakeHost();
 	createOmpAdapter(host as never, cfgWith());
 	// Two calls issued before either result, as in one parallel batch; both snapshot "ok\n".
@@ -187,8 +196,8 @@ test("a refused second edit on a file keeps the first allowed edit of the same b
 test("a Main session's turn end steers only its own deferred files (I-20261028-166)", async () => {
 	const file1 = join(TMP, "defer-s1.txt");
 	const file2 = join(TMP, "defer-s2.txt");
-	writeFileSync(file1, "ok\n");
-	writeFileSync(file2, "ok\n");
+	seed(file1, "ok\n");
+	seed(file2, "ok\n");
 	const host = fakeHost();
 	createOmpAdapter(host as never, cfgWith({ applies_to: "all", defer_rules: ["f401"] }));
 	await run(host, MAIN, "write", { path: file1 }, "ok\nlint:f401: one\n");
@@ -207,7 +216,7 @@ test("a Main session's turn end steers only its own deferred files (I-20261028-1
 
 test("a subagent's deferred finding rides the tool result and the turn-end log, never a steer (I-20261028-166)", async () => {
 	const file = join(TMP, "defer-sub.txt");
-	writeFileSync(file, "ok\n");
+	seed(file, "ok\n");
 	const host = fakeHost();
 	createOmpAdapter(host as never, cfgWith({ defer_rules: ["f401"] }));
 	const results = await run(host, SUB, "write", { path: file }, "ok\nlint:f401: helper\n");
@@ -220,7 +229,7 @@ test("a subagent's deferred finding rides the tool result and the turn-end log, 
 
 test("a deferred finding fixed by a later edit steers nothing (I-20261028-166)", async () => {
 	const file = join(TMP, "defer-fixed.txt");
-	writeFileSync(file, "ok\n");
+	seed(file, "ok\n");
 	const host = fakeHost();
 	createOmpAdapter(host as never, cfgWith({ applies_to: "all", defer_rules: ["f401"] }));
 	await run(host, MAIN, "write", { path: file }, "ok\nlint:f401 helper\n");

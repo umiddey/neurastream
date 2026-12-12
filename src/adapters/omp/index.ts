@@ -6,27 +6,27 @@
 //   session_start          (main only) auto-close now + every queue.auto_close_min minutes
 //   before_agent_start     (main only) checkInject: queue summary + cancel flag, reset counters
 //   before_subagent_spawn  allow-list + task-kind gate (the plan gate runs at the task tool call)
-//   tool_call              checkTool for everyone: protected files, sub budget/blockers/plan
-//                          snapshots, main spawn gates, main edit window
-//   tool_result            checkPlanEdit for snapshotted plan writes (applies `restore` itself,
-//                          like the original), auto-close after a main push/merge
+//   tool_call              checkTool for everyone: protected files, sub budget/blockers/plan,
+//                          main spawn gates, main edit window; saveCall keeps the pre-call state
+//   tool_result            postTool judges the call's real changes (plan-guard, write-check), puts
+//                          refused ones back, auto-close after a main push/merge
 //   session_stop           checkStop fed with `guards.ledger_command` output
 //
 // The decision JSON, thresholds and refusal texts come from core; this file only moves shapes.
 // Harness payloads are untyped at the boundary: every field read goes through a runtime check.
 
 import { execFileSync, spawn } from "node:child_process";
-import { closeSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { basename, extname, join, resolve } from "node:path";
+import { closeSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
 import type { TraceEvent } from "../../core/adapter.ts";
 import { AGENTS_TEMPLATE, renderBlock } from "../../core/agents-md.ts";
-import { currentPlanner, plannerPin, stampPlannerMode, verifyPlannerMode } from "../../core/autonomy.ts";
+import { plannerPin, stampPlannerMode, verifyPlannerMode } from "../../core/autonomy.ts";
 import { briefPaths } from "../../core/brief-lint.ts";
 import { fileClaimStore, type ClaimStore } from "../../core/claims.ts";
 import { nowSec } from "../../core/clock.ts";
 import { configFile, loadConfig, reloadingConfig, type Config } from "../../core/config.ts";
 import { tryLock, type HeldLock } from "../../core/file-lock.ts";
-import { checkInject, checkPlanEdit, checkStop, checkTool, findingsValue, MAIN_PLAN_FILE, mainId, mainStateDir, newProgressEntries, planReadNote, recordMainResult, rekeySpawnFile, resetMainCalls, revertMainEdit, reviewSpawnEnd, STOP_PLAN_OFFER_REFUSAL } from "../../core/guards.ts";
+import { checkInject, checkStop, checkTool, findingsValue, mainId, mainStateDir, newProgressEntries, planReadNote, recordMainResult, rekeySpawnFile, resetMainCalls, revertMainEdit, reviewSpawnEnd, STOP_PLAN_OFFER_REFUSAL } from "../../core/guards.ts";
 import { runDetectors, type DetectorInput } from "../../core/incident-detectors.ts";
 import { appendOwnerAnswer } from "../../core/incidents.ts";
 import { mainDetectors } from "../../core/main-start.ts";
@@ -43,12 +43,13 @@ import { readSweepPanes } from "../../core/spawn-panes.ts";
 import { realTailscale } from "../../core/tailscale.ts";
 import { remoteStoreFor } from "../../core/team-client.ts";
 import { actionsRules, ownedRepoOf, suspiciousActions, unreportedFindings } from "../../core/trace-actions.ts";
-import { checkWrite, deferSteer, type WriteCheckConfig } from "../../core/write-check.ts";
+import { deferSteer } from "../../core/write-check.ts";
 import { liveHerdrSubagents } from "../shared.ts";
 import { autoClose, blockedRecordedHelpers, spawnSweep, wakeStuckHelpers } from "./auto-close.ts";
 import { registerChatCommands } from "./chat-commands.ts";
 import { CLAIM_BEAT_MS, deliverOwnerInbox, OWNER_INBOX_POLL_MS, ownerInboxCursorPath, ownerInboxMessage, pendingInboxRecords, pressureTick, seedInboxFloor } from "./inbox.ts";
 import { adapterLog, MAIN_ENV } from "./launch.ts";
+import { postTool, saveCall } from "../../core/guards/changes.ts";
 // Registers the plugin-command matcher into core's writeTargets (side effect).
 import { createLimitWake } from "./limit-wake.ts";
 import "./package-ops.ts";
@@ -156,52 +157,6 @@ function ledgerText(cfg: Config): string {
 	}
 }
 
-// Write-time checks (plan 20261028_1228): the text of each file a call names that a configured linter
-// covers, read before the call runs; null when the file does not exist yet.
-function writeCheckSnapshot(tool: string, input: Record<string, unknown>, cwd: string, wc: WriteCheckConfig, cfg: Config): Map<string, string | null> {
-	const exts = wc.linters.flatMap((l) => l.ext);
-	const snap = new Map<string, string | null>();
-	for (const file of q.writeTargets(tool, input, cwd, cfg.paths)) {
-		if (!exts.includes(extname(file))) continue;
-		try {
-			snap.set(file, readFileSync(file, "utf8"));
-		} catch (err) {
-			if (err instanceof Error && "code" in err && err.code === "ENOENT") snap.set(file, null);
-		}
-	}
-	return snap;
-}
-
-// Plan files a subagent write/edit may touch: snapshot before the call so tool_result can verify
-// and restore (the original snapshotted inside checkCall; core returns pure decisions now).
-function snapshotPlans(tool: string, input: Record<string, unknown>, cwd: string, snap: Map<string, string>, main: boolean, cfg: Config): void {
-	if (tool !== "write" && tool !== "edit") return;
-	const delegated = currentPlanner(cfg) === "delegated";
-	const plans = q.activePlans(cfg.paths);
-	for (const p of q.writeTargets(tool, input, cwd, cfg.paths)) {
-		if (snap.has(p)) continue;
-		if (main) {
-			// Main's own plan text is checked too; a plan that did not exist yet snapshots as "".
-			if (!MAIN_PLAN_FILE.test(p)) continue;
-			try {
-				snap.set(p, readFileSync(p, "utf8"));
-			} catch {
-				snap.set(p, "");
-			}
-			continue;
-		}
-		if (!q.isOrchestrationPath(p, plans, cfg.paths.queue_index) || !q.planAt(p, plans)) {
-			// planner mode P2: a delegated sub's plan write snapshots before its create or edit, indexed
-			// or not, so checkPlanEdit judges it against the before text (a new plan file is not indexed
-			// yet). The seam has already refused every plan write that is not the sub's own.
-			if (!(delegated && MAIN_PLAN_FILE.test(p))) continue;
-		}
-		try {
-			snap.set(p, readFileSync(p, "utf8"));
-		} catch {}
-	}
-}
-
 // Secrets never reach the model, the chat or the session log (plan 20261025_2204): every tool
 // result of every agent — Main and subs both fire tool_result — is redacted here before the rest of
 // the handler, the model, the chat and the session file see it. The rewritten content goes back
@@ -287,8 +242,6 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 	let idleStops = 0;
 	let timer: unknown;
 	const calls = new Map<string, number>(); // subagent call budget, by agent id
-	const pending = new Map<string, Map<string, string>>(); // toolCallId -> plan snapshots
-	const pendingWrite = new Map<string, Map<string, string | null>>(); // toolCallId -> write-check snapshots; null: the file did not exist
 	const deferredWrite = new Map<string, Map<string, string | null>>(); // agent id -> files that added deferred findings this turn -> text before the first one (null: new file); judged at that session's own agent_end
 	const pendingRules = new Set<string>(); // repos Main worked in, rules to hand over at the next prompt
 	const pendingReviewNotes: string[] = []; // P4k: review spawns that ended with no verdict; Main hears at its next prompt
@@ -519,7 +472,6 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 		};
 		add(cwd);
 		if (cfg.guards.read_tools.includes(tool) && typeof input.path === "string") add(resolve(cwd, q.expandHome(input.path)));
-		for (const p of q.writeTargets(tool, input, cwd, cfg.paths)) add(p);
 		if (tool === "task") {
 			const plans = q.readIndex(cfg.paths.queue_index);
 			for (const t of Array.isArray(input.tasks) ? input.tasks : []) {
@@ -615,9 +567,6 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 		if (isSub) calls.set(id, n);
 		if (!isSub) callsSinceStop++;
 		const cwd = c.cwd ?? process.cwd();
-		// planner mode P2: a sub's plan writes are snapshotted for checkPlanEdit (see snapshotPlans).
-		const snap = new Map<string, string>();
-		snapshotPlans(tool, input, cwd, snap, !isSub, cfg);
 		// Drain (src/core/rollover.ts): while a rollover is pending no new subagent starts; the
 		// running ones finish first. Subagents' own tool calls are unaffected. Main's task calls
 		// also carry the running job labels for the priority gate (20261025_0215 P2).
@@ -656,12 +605,8 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 			if (!isSub && d.reason.includes("is a protected guard file. Only the owner changes it")) notifyUnlockNeeded(d.reason);
 			return { block: true, reason: d.reason };
 		}
-		if (snap.size) pending.set(asString(e.toolCallId), snap);
-		const wc = cfg.write_check;
-		if (wc.enabled && (wc.applies_to === "all" || isSub)) {
-			const ws = writeCheckSnapshot(tool, input, cwd, wc, cfg);
-			if (ws.size) pendingWrite.set(asString(e.toolCallId), ws);
-		}
+		// The pre-call state of a call that can change files, for the post-call judgement in tool_result.
+		saveCall(cfg.paths.queue_state, { agent, agentId: id }, asString(e.toolCallId) || undefined, tool, input, cwd, cfg);
 		// An allowed Main call inside a repo queues that repo's rules for the next prompt (P3).
 		if (!isSub) for (const repo of touchedRepos(tool, input, cwd)) pendingRules.add(repo);
 		// The originals return nothing on a clean call; only warn injects carry an object.
@@ -689,9 +634,6 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 		const e = asRecord(event);
 		const c = asCtx(ctx);
 		const id = asString(e.toolCallId);
-		const snap = pending.get(id);
-		const wsnap = pendingWrite.get(id);
-		pendingWrite.delete(id);
 		// Redact first: everything below (plan checks, detectors, the returned content, the model,
 		// the chat and the session log) then works on text that holds markers, never values.
 		const redacted = redactToolResult(Array.isArray(e.content) ? e.content : [], cfg);
@@ -704,74 +646,43 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 		} catch (err) {
 			adapterLog(cfg, `PROVIDER-OUT record failed: ${err instanceof Error ? err.message : String(err)}`);
 		}
-		if (snap) {
-			pending.delete(id);
-			for (const [file, before] of snap) {
-				let after = before;
+		// Judges the call's real changes (plan-guard, write-check), puts refused ones back, rebases the rest.
+		const judged = postTool(cfg.paths.queue_state, { agent: c.kind === "sub" ? "sub" : "main", agentId: c.id ?? "main" }, id || undefined, asString(e.toolName), asRecord(e.input), c.cwd ?? process.cwd(), cfg);
+		if (judged) {
+			if (judged.reasons.length > 0) {
+				if (judged.planRefused) revertMainEdit(asString(e.toolName), asRecord(e.input), c.cwd ?? process.cwd(), cfg);
+				return { isError: true, content: [{ type: "text", text: judged.reasons.join("\n\n") }] };
+			}
+			for (const r of judged.rewrites) {
 				try {
-					after = readFileSync(file, "utf8");
+					writeFileSync(r.path, r.text);
 				} catch {}
-				// agentId must be the agent identity (ctx.agent.id = spawn name for subs), not the
-				// tool-call id: the staffing binding (helperPlan) matches it exactly with the registered spawn name,
-				// and a toolCallId there made every named reviewer's verdict restore (2026-10-29).
-				const d = checkPlanEdit({ path: file, before, after, agent: c.kind === "sub" ? "sub" : "main", agentId: c.id ?? "main" }, cfg);
-				if (!d.allow && d.restore) {
-					try {
-						if (d.restore.text === null) rmSync(d.restore.path, { force: true });
-						else writeFileSync(d.restore.path, d.restore.text);
-					} catch {}
-					revertMainEdit(asString(e.toolName), asRecord(e.input), c.cwd ?? process.cwd(), cfg);
-					return { isError: true, content: [{ type: "text", text: d.reason }] };
-				}
-				// Plan-guard auto-listing (I-20261025-208): the allowed edit's file is amended to name
-				// the cited files Main did read; the note tells Main what moved into the list.
-				if (d.allow && d.rewrite) {
-					try {
-						writeFileSync(d.rewrite.path, d.rewrite.text);
-					} catch {}
-					if (d.note) notes.push(d.note);
-				}
-				if (d.allow && (!c.hasAgent || c.kind === "main") && q.doneCount(after) > q.doneCount(before) && q.planAt(file, q.activePlans(cfg.paths))) {
-					const note = trimProgress(file);
+			}
+			notes.push(...judged.notes);
+			for (const log of judged.logs) adapterLog(cfg, log);
+			for (const d of judged.deferred) {
+				// Per session (Main's review): the turn-end follow-up judges this session's files from the state
+				// before the first deferred addition; the note rides the result so the agent learns of the deferral in-band.
+				const key = c.id ?? "main";
+				let files = deferredWrite.get(key);
+				if (!files) deferredWrite.set(key, files = new Map());
+				if (!files.has(d.path)) files.set(d.path, d.before);
+				if (d.note) notes.push(d.note);
+			}
+			for (const p of judged.planEdits) {
+				// Live D6+D7 over the sub's own session as soon as it reports into the plan (P6).
+				if (c.kind === "sub") subActionDetectors(cfg, ctx, p.path, p.before, p.after, subBriefs.get(c.id ?? "main") ?? "");
+				if ((!c.hasAgent || c.kind === "main") && q.doneCount(p.after) > q.doneCount(p.before) && q.planAt(p.path, q.activePlans(cfg.paths))) {
+					const note = trimProgress(p.path);
 					if (note) notes.push(note);
 				}
-				// Live D6+D7 over the sub's own session as soon as it reports into the plan (P6).
-				if (d.allow && c.kind === "sub") subActionDetectors(cfg, ctx, file, before, after, subBriefs.get(c.id ?? "main") ?? "");
 			}
-		}
-		// Write-time checks (plan 20261028_1228): a lint finding the call added is undone here, file by file.
-		if (wsnap && !e.isError) {
-			const refusals: string[] = [];
-			for (const [file, before] of wsnap) {
-				let after: string | null = null;
-				try {
-					after = readFileSync(file, "utf8");
-				} catch {}
-				const r = checkWrite(file, before, after, cfg.write_check);
-				if (r.allow) {
-					if (r.note) adapterLog(cfg, r.note);
-					// Per session (Main's review): the turn-end follow-up judges this session's files from
-					// the state before the first deferred addition, and the note rides the result so the
-					// agent that made the edit learns of the deferral in-band.
-					if (r.deferred) {
-						const key = c.id ?? "main";
-						let files = deferredWrite.get(key);
-						if (!files) deferredWrite.set(key, files = new Map());
-						if (!files.has(file)) files.set(file, before);
-						if (r.note) notes.push(r.note);
-					}
-					// Parallel calls on one file: their "before" becomes this allowed result, so a later refusal restores to it.
-					for (const other of pendingWrite.values()) if (other.has(file)) other.set(file, after);
-					continue;
+			if (c.kind !== "sub") {
+				for (const ch of judged.allowed) {
+					const repo = q.repoRoot(ch.path);
+					if (repo) pendingRules.add(repo);
 				}
-				try {
-					if (before === null) rmSync(file, { force: true });
-					else writeFileSync(file, before);
-				} catch {}
-				adapterLog(cfg, `WRITE-CHECK refused ${file}`);
-				refusals.push(r.reason);
 			}
-			if (refusals.length > 0) return { isError: true, content: [{ type: "text", text: refusals.join("\n\n") }] };
 		}
 		if ((!c.hasAgent || c.kind === "main") && asString(e.toolName) === "bash" && !e.isError) {
 			if (PUSH_MERGE.test(asString(asRecord(e.input).command))) autoClose(cfg);

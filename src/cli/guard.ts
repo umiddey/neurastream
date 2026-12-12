@@ -2,13 +2,12 @@
 // can run a hook command. Stdin is the event JSON, stdout one Decision JSON, exit 0 when allowed
 // and 2 when refused (same code a blocker uses).
 
-import type { Decision, InjectEvent, PlanEditEvent, SpawnEvent, StopEvent, ToolEvent } from "../core/adapter.ts";
+import { GUARD_EVENTS, type Decision, type InjectEvent, type PlanEditEvent, type SpawnEvent, type StopEvent, type ToolEvent } from "../core/adapter.ts";
 import { plannerPin, verifyPlannerMode } from "../core/autonomy.ts";
 import { ConfigError, loadConfig } from "../core/config.ts";
 import { checkPlanEdit, checkSpawn, checkStop, checkTool, checkInject } from "../core/guards.ts";
 import type { Config } from "../core/config.ts";
-
-export const GUARD_EVENTS = ["pre-tool", "prompt", "inject", "spawn", "plan-edit", "stop"] as const;
+import { postTool } from "../core/guards/changes.ts";
 
 export const GUARD_USAGE =
 	`usage: neurastream guard <event> --json  (events: ${GUARD_EVENTS.join(", ")}; event JSON on stdin)`;
@@ -52,6 +51,11 @@ function decide(event: string, p: Record<string, unknown>, cfg: Config): Decisio
 	switch (event) {
 		case "pre-tool":
 			return checkTool(toolEvent(p), cfg);
+		case "post-tool": {
+			const j = postTool(cfg.paths.queue_state, { agent: asAgent(p.agent), agentId: asString(p.agentId, "main") }, asString(p.callId) || undefined, asString(p.tool), asObject(p.input), asString(p.cwd), cfg);
+			if (j && j.reasons.length > 0) return { allow: false, reason: j.reasons.join("\n\n") };
+			return { allow: true, reason: j ? "post-tool: allowed" : "post-tool: no saved state for this call" };
+		}
 		case "prompt":
 		case "inject": {
 			// Core calls the message text "inject" (the protocol word "prompt" is a reserved token

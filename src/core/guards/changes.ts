@@ -5,9 +5,15 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, type Stats } from "node:fs";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { homedir } from "node:os";
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import type { Config } from "../config.ts";
 import { withFileLock, writeAtomicSync } from "../file-lock.ts";
-import { globMatch } from "../trace-actions.ts";
+import { activePlans, guardCodePaths, planAt } from "../queue/lib.ts";
+import { BUILTIN_SECRET_GLOBS, globMatch } from "../trace-actions.ts";
+import { checkWrite } from "../write-check.ts";
+import { checkPlanEdit } from "./plan-edit.ts";
+import { helperPlan, MAIN_PLAN_FILE, readStaffingEntries } from "./state.ts";
 
 /** Per file: a larger file keeps its stat key only ("not restorable"). */
 export const CAP_FILE = 1 << 20;
@@ -29,7 +35,7 @@ export interface Scope {
 	roots: string[];
 	copy: string[];
 	stat: string[];
-	secretGlobs: string[];
+	secretGlobs: readonly string[];
 	home: string;
 }
 
@@ -233,9 +239,10 @@ function walkFiles(dir: string, out: string[] = []): string[] {
 	return out;
 }
 
-/** A named entry: a dir ("/" suffix) stands for its files. */
+/** A named entry: a dir ("/" suffix) stands for its files; an absent dir has none. */
 function expand(entry: string): string[] {
-	return entry.endsWith("/") ? walkFiles(entry) : [entry];
+	if (!entry.endsWith("/")) return [entry];
+	return existsSync(entry) ? walkFiles(entry) : [];
 }
 
 interface Status {
@@ -453,6 +460,12 @@ function restoreOf(before: Fact, path: string, snap: Taken): { bytes: Buffer; mo
 	return root ? headFile(root.top, before.head, relative(root.top, path)) : null;
 }
 
+/** A change's before bytes: null when the path was absent, undefined when its before cannot be restored (a stat-only fact). */
+export function beforeOf(snap: Taken, c: Change): Buffer | null | undefined {
+	if (c.before.t === "absent") return null;
+	return restoreOf(c.before, c.path, snap)?.bytes;
+}
+
 /** Removes empty dirs bottom-up; a dir with a file another writer added stays. Symlinks are not followed. */
 function removeEmptyDirs(dir: string): void {
 	for (const ent of readdirSync(dir, { withFileTypes: true })) if (ent.isDirectory()) removeEmptyDirs(join(dir, ent.name));
@@ -537,4 +550,113 @@ export function rebasePending(stateDir: string, agent: string, allowed: Change[]
 			if (touched) writeCall(file, list);
 		}
 	});
+}
+
+export interface Who {
+	agent: "main" | "sub";
+	agentId: string;
+}
+
+export interface Judgement {
+	reasons: string[];
+	planRefused: boolean;
+	rewrites: { path: string; text: string }[];
+	notes: string[];
+	planEdits: { path: string; before: string; after: string }[];
+	deferred: { path: string; before: string | null; note?: string }[];
+	logs: string[];
+	allowed: Change[];
+}
+
+/** The file a write or edit call names (`path` or `file_path`), resolved against cwd: named, so its before bytes are in the snapshot. */
+function namedTarget(input: Record<string, unknown>, cwd: string): string[] {
+	const raw = input.path ?? input.file_path;
+	return typeof raw === "string" && raw !== "" && !raw.includes("://") ? [resolve(cwd, raw)] : [];
+}
+
+/** The roots and copy set of one call: the cwd and the bound plans' `Worktree:` dirs; bound plans first, then guard code, then the other indexed plans, then the call's own target. */
+function scopeOf(who: Who, cwd: string, cfg: Config, input: Record<string, unknown>): Scope {
+	const bound = helperPlan(who.agentId, readStaffingEntries(cfg.paths))?.plans ?? [];
+	const worktrees = bound.map((f) => /^Worktree:\s*(\S+)/m.exec(textOf(f) ?? "")?.[1]).filter((w): w is string => !!w);
+	const indexed = activePlans(cfg.paths).map((p) => p.file);
+	return {
+		roots: [...new Set([cwd, ...worktrees])],
+		copy: [...new Set([...bound, ...guardCodePaths(cfg.paths), ...indexed, ...namedTarget(input, cwd)])],
+		stat: [],
+		secretGlobs: BUILTIN_SECRET_GLOBS,
+		home: homedir(),
+	};
+}
+
+/** Saves the pre-call state of a call that can change files; the matching postTool call diffs against it. */
+export function saveCall(stateDir: string, who: Who, callId: string | undefined, tool: string, input: Record<string, unknown>, cwd: string, cfg: Config, now = Date.now()): void {
+	if (tool === "task" || cfg.guards.skip_tools.includes(tool) || cfg.guards.read_tools.includes(tool)) return;
+	const key = callKey(tool, callId, input);
+	saveSnapshot(stateDir, takeSnapshot(who.agentId, key, scopeOf(who, cwd, cfg, input), now), now);
+}
+
+function textOf(path: string): string | null {
+	try {
+		return readFileSync(path, "utf8");
+	} catch {
+		return null;
+	}
+}
+
+/** Judges one saved call after it ran. Null when no state was saved for it. */
+export function postTool(stateDir: string, who: Who, callId: string | undefined, tool: string, input: Record<string, unknown>, cwd: string, cfg: Config): Judgement | null {
+	const key = callKey(tool, callId, input);
+	const snap = takeSaved(stateDir, who.agentId, key);
+	if (!snap) return null;
+	const scope = scopeOf(who, cwd, cfg, input);
+	const changes = diffSnapshot(snap, scope);
+	const { refused, out } = judge(changes, snap, cfg, who);
+	const applied = applyChangeDecision(snap, scope, refused);
+	for (const a of applied) if (a.action === "not restored") out.reasons.push(`${a.path} could not be put back; the change stays`);
+	dropSaved(stateDir, who.agentId, key, snap.id);
+	const allowed = changes.filter((c) => !refused.includes(c));
+	rebasePending(stateDir, who.agentId, allowed);
+	return { ...out, allowed };
+}
+
+type Verdict = Omit<Judgement, "allowed">;
+
+function judge(changes: Change[], snap: Taken, cfg: Config, who: Who): { refused: Change[]; out: Verdict } {
+	const out: Verdict = { reasons: [], planRefused: false, rewrites: [], notes: [], planEdits: [], deferred: [], logs: [] };
+	const refused: Change[] = [];
+	const plans = activePlans(cfg.paths);
+	const wc = cfg.write_check;
+	const lintOn = wc.enabled && (wc.applies_to === "all" || who.agent === "sub");
+	const refuse = (c: Change, reason: string, plan = false): void => {
+		out.reasons.push(reason);
+		if (plan) out.planRefused = true;
+		if (!refused.includes(c)) refused.push(c);
+	};
+	const judgePath = (c: Change, path: string, before: Buffer | null | undefined): void => {
+		const isPlan = planAt(path, plans) !== null || MAIN_PLAN_FILE.test(path);
+		const lint = lintOn && wc.linters.some((l) => l.ext.includes(extname(path)));
+		// A stat-only before (an untracked file) is not restorable: a plan is refused; a lint file is judged as all-new content.
+		if (before === undefined && isPlan) return refuse(c, `cannot restore ${path}: its before state is not in the snapshot; the call is refused`, true);
+		if (before === undefined && !lint) return;
+		const was = before ? before.toString("utf8") : null;
+		const after = textOf(path);
+		if (isPlan) {
+			const d = checkPlanEdit({ path, before: was ?? "", after: after ?? "", agent: who.agent, agentId: who.agentId }, cfg);
+			if (!d.allow) return refuse(c, d.reason, true);
+			if (d.rewrite) out.rewrites.push(d.rewrite);
+			if (d.note) out.notes.push(d.note);
+			out.planEdits.push({ path, before: was ?? "", after: after ?? "" });
+			return;
+		}
+		if (!lintOn) return;
+		const r = checkWrite(path, was, after, wc);
+		if (!r.allow) return refuse(c, r.reason ?? `write-check: ${path} refused`);
+		if (r.note) out.logs.push(r.note);
+		if (r.deferred) out.deferred.push({ path, before: was, note: r.note });
+	};
+	for (const c of changes) {
+		if (c.walked) for (const w of c.walked) judgePath(c, w.path, null);
+		else judgePath(c, c.path, beforeOf(snap, c));
+	}
+	return { refused, out };
 }
