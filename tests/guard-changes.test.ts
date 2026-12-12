@@ -575,6 +575,37 @@ describe("store", () => {
 	});
 });
 
+function planAtWorktree(worktree: string): string {
+	return `# P4b deny-text ground
+
+Worktree: ${worktree}
+Branch: feat/p4b
+
+## Goal
+- Judge post-tool deny-text.
+
+## Forbidden
+- Never skip tests.
+
+## Blockers
+- deny-text FORBIDDEN_PHRASE
+
+## Phases
+- [ ] P1 do the thing — verify: \`test -f notes.txt\`
+
+## Done check
+\`test -f notes.txt\`
+
+## Code read by Main
+- \`notes.txt\`
+
+## Progress
+Status: open
+
+- Started.
+`;
+}
+
 // Post-tool judgement of writes whose command text hides the target (plan 20261212_0634 P4b): the real change decides.
 describe("post-tool judged writes", () => {
 	const main = { agent: "main" as const, agentId: "main" };
@@ -657,4 +688,90 @@ guards:
 		expect(j?.reasons.join("\n")).toContain("[rule main.edit-window]");
 		expect(readFileSync(tracked, "utf8")).toBe("export const a = 2;\n");
 	});
+
+	test("a relative write to a file named like a plan is refused as relative and removed, in any Main window", () => {
+		const { state, repo, cfg } = setup();
+		const input = { path: "20261212_0634_guard.md" };
+		saveCall(state, main, "p4b-rel", "write", input, repo, cfg, 0);
+		writeFileSync(join(repo, "20261212_0634_guard.md"), "# copy\n");
+		const j = postTool(state, main, "p4b-rel", "write", input, repo, cfg, false);
+		expect(j?.reasons.join("\n")).toContain("[rule tool.relative-plan]");
+		expect(existsSync(join(repo, "20261212_0634_guard.md"))).toBe(false);
+	});
+
+	test("a relative write to a differently named file is judged normally and kept", () => {
+		const { state, repo, cfg } = setup();
+		writeWindow({ used: [], windowStart: Date.now(), mainCalls: 0 }, cfg.paths);
+		const input = { path: "notes.ts" };
+		saveCall(state, main, "p4b-rel-ok", "write", input, repo, cfg, 0);
+		writeFileSync(join(repo, "notes.ts"), "export const n = 1;\n");
+		const j = postTool(state, main, "p4b-rel-ok", "write", input, repo, cfg, false);
+		expect(j?.reasons).toEqual([]);
+		expect(existsSync(join(repo, "notes.ts"))).toBe(true);
+	});
+
+	const sub = { agent: "sub" as const, agentId: "w1" };
+
+	test("a sub's edit adding a deny-text match to a clean tracked file is refused and the file restored", () => {
+		const { state, repo, cfg } = blockerSetup();
+		const file = join(repo, "notes.txt");
+		const input = { path: "notes.txt" };
+		saveCall(state, sub, "p4b-dt-tracked", "write", input, repo, cfg, 0);
+		writeFileSync(file, "hello\nFORBIDDEN_PHRASE\n");
+		const j = postTool(state, sub, "p4b-dt-tracked", "write", input, repo, cfg, false);
+		expect(j?.reasons.join("\n")).toContain("deny-text");
+		expect(readFileSync(file, "utf8")).toBe("hello\n");
+	});
+
+	test("a sub's edit adding a deny-text match to a brand-new file is refused and the file removed", () => {
+		const { state, repo, cfg } = blockerSetup();
+		const file = join(repo, "fresh.txt");
+		const input = { path: "fresh.txt" };
+		saveCall(state, sub, "p4b-dt-new", "write", input, repo, cfg, 0);
+		writeFileSync(file, "FORBIDDEN_PHRASE\n");
+		const j = postTool(state, sub, "p4b-dt-new", "write", input, repo, cfg, false);
+		expect(j?.reasons.join("\n")).toContain("deny-text");
+		expect(existsSync(file)).toBe(false);
+	});
+
+	test("a sub's edit whose added lines match no deny-text is allowed and kept", () => {
+		const { state, repo, cfg } = blockerSetup();
+		const file = join(repo, "notes.txt");
+		const input = { path: "notes.txt" };
+		saveCall(state, sub, "p4b-dt-ok", "write", input, repo, cfg, 0);
+		writeFileSync(file, "hello\nall clear\n");
+		const j = postTool(state, sub, "p4b-dt-ok", "write", input, repo, cfg, false);
+		expect(j?.reasons).toEqual([]);
+		expect(readFileSync(file, "utf8")).toBe("hello\nall clear\n");
+	});
+
+	test("an eval whose backtick command writes a file is judged by the change: refused in a full Main window and removed", () => {
+		const { state, repo, cfg } = setup();
+		const file = join(repo, "u/x.ts");
+		mkdirSync(join(repo, "u"));
+		const input = { code: `Bun.$\`printf q > ${file}\`` };
+		saveCall(state, main, "p4b-eval", "eval", input, repo, cfg, 0);
+		execFileSync("sh", ["-c", `printf q > ${file}`]);
+		const j = postTool(state, main, "p4b-eval", "eval", input, repo, cfg, false);
+		expect(j?.reasons.join("\n")).toContain("[rule main.edit-window]");
+		expect(existsSync(file)).toBe(false);
+	});
+
+	function blockerSetup() {
+		const made = setup();
+		const { cfg, repo } = made;
+		mkdirSync(cfg.paths.blockers, { recursive: true });
+		const script = readFileSync(join(import.meta.dir, "../blockers/deny-text"), "utf8").replace("../src/core/blockers.ts", join(import.meta.dir, "../src/core/blockers.ts"));
+		writeFileSync(join(cfg.paths.blockers, "deny-text"), script);
+		chmodSync(join(cfg.paths.blockers, "deny-text"), 0o755);
+		const plans = join(cfg.paths.agent_dir, "plans");
+		mkdirSync(plans, { recursive: true });
+		const plan = join(plans, "20261212_0634_p4b_ground.md");
+		writeFileSync(plan, planAtWorktree(repo));
+		writeFileSync(cfg.paths.queue_index, `${plan}\n`);
+		writeFileSync(join(repo, "notes.txt"), "hello\n");
+		execFileSync("git", ["-C", repo, "add", "-A"]);
+		execFileSync("git", ["-C", repo, ...commit, "commit", "-qm", "notes"]);
+		return made;
+	}
 });
