@@ -493,7 +493,7 @@ test("E2E flow 3: neurastream adapter install agy, doctor, and MultiRunSource me
 	// 1. Install agy hooks via real CLI (twice for idempotency)
 	const install1 = runCli(["adapter", "install", "agy"], sb.env);
 	expect(install1.status).toBe(0);
-	expect(install1.stdout).toContain("wired SessionStart + UserPromptSubmit + PreToolUse + Stop hooks");
+	expect(install1.stdout).toContain("wired SessionStart + UserPromptSubmit + PreToolUse + PostToolUse + Stop hooks");
 
 	const install2 = runCli(["adapter", "install", "agy"], sb.env);
 	expect(install2.status).toBe(0);
@@ -507,6 +507,7 @@ test("E2E flow 3: neurastream adapter install agy, doctor, and MultiRunSource me
 			SessionStart: { type: string; command: string }[];
 			PreInvocation: { type: string; command: string }[];
 			PreToolUse: { matcher: string; hooks: { type: string; command: string }[] }[];
+			PostToolUse: { matcher: string; hooks: { type: string; command: string }[] }[];
 			Stop: { type: string; command: string }[];
 		};
 	};
@@ -521,6 +522,7 @@ test("E2E flow 3: neurastream adapter install agy, doctor, and MultiRunSource me
 		SessionStart: [{ type: "command", command: "neurastream adapter hook agy session-start" }],
 		PreInvocation: [{ type: "command", command: "neurastream adapter hook agy user-prompt" }],
 		PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command: "neurastream adapter hook agy pre-tool" }] }],
+		PostToolUse: [{ matcher: "*", hooks: [{ type: "command", command: "neurastream adapter hook agy post-tool" }] }],
 		Stop: [{ type: "command", command: "neurastream adapter hook agy stop" }],
 	});
 
@@ -758,7 +760,7 @@ test("E2E flow 5: adapter install claude|codex, doctor, and 4-adapter MultiRunSo
 	const claudeSb = createSandbox("flow5-claude", { harness: "claude" });
 	const cInstall = runCli(["adapter", "install", "claude"], claudeSb.env);
 	expect(cInstall.status).toBe(0);
-	expect(cInstall.stdout).toContain("wired SessionStart + UserPromptSubmit + PreToolUse + Stop hooks");
+	expect(cInstall.stdout).toContain("wired SessionStart + UserPromptSubmit + PreToolUse + PostToolUse + Stop hooks");
 	const cInstall2 = runCli(["adapter", "install", "claude"], claudeSb.env);
 	expect(cInstall2.status).toBe(0);
 	expect(cInstall2.stdout).toContain("already wired");
@@ -771,7 +773,7 @@ test("E2E flow 5: adapter install claude|codex, doctor, and 4-adapter MultiRunSo
 	const codexSb = createSandbox("flow5-codex", { harness: "codex" });
 	const xInstall = runCli(["adapter", "install", "codex"], codexSb.env);
 	expect(xInstall.status).toBe(0);
-	expect(xInstall.stdout).toContain("wired SessionStart + UserPromptSubmit + PreToolUse + Stop hooks");
+	expect(xInstall.stdout).toContain("wired SessionStart + UserPromptSubmit + PreToolUse + PostToolUse + Stop hooks");
 	const xInstall2 = runCli(["adapter", "install", "codex"], codexSb.env);
 	expect(xInstall2.status).toBe(0);
 	expect(xInstall2.stdout).toContain("already wired");
