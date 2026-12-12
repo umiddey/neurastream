@@ -8,7 +8,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync,
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ToolEvent } from "../adapter.ts";
-import { currentPlanner } from "../autonomy.ts";
+import { currentPlanner, currentTier } from "../autonomy.ts";
 import type { Config } from "../config.ts";
 import { withFileLock, writeAtomicSync } from "../file-lock.ts";
 import { notifyProtectedPaths } from "../notify.ts";
@@ -17,7 +17,7 @@ import { PLACEHOLDER } from "../secret-redact.ts";
 import { BUILTIN_SECRET_GLOBS, globMatch } from "../trace-actions.ts";
 import { checkWrite } from "../write-check.ts";
 import { checkPlanEdit } from "./plan-edit.ts";
-import { helperPlan, type HelperPlan, MAIN_PLAN_FILE, mainStateDir, readStaffingEntries, subCallCap, unlockUntilMs } from "./state.ts";
+import { editWindowEndMs, freeExt, helperPlan, type HelperPlan, isProjectPath, log, MAIN_PLAN_FILE, mainEditLimit, mainStateDir, readStaffingEntries, subCallCap, unlockUntilMs, updateWindow } from "./state.ts";
 
 /** Per file: a larger file keeps its stat key only ("not restorable"). */
 export const CAP_FILE = 1 << 20;
@@ -565,7 +565,6 @@ export interface Who {
 
 export interface Judgement {
 	reasons: string[];
-	planRefused: boolean;
 	rewrites: { path: string; text: string }[];
 	notes: string[];
 	planEdits: { path: string; before: string; after: string }[];
@@ -610,13 +609,13 @@ function textOf(path: string): string | null {
 }
 
 /** Judges one saved call after it ran. Null when no state was saved for it. */
-export function postTool(stateDir: string, who: Who, callId: string | undefined, tool: string, input: Record<string, unknown>, cwd: string, cfg: Config): Judgement | null {
+export function postTool(stateDir: string, who: Who, callId: string | undefined, tool: string, input: Record<string, unknown>, cwd: string, cfg: Config, failed: boolean): Judgement | null {
 	const key = callKey(tool, callId, input);
 	const snap = takeSaved(stateDir, who.agentId, key);
 	if (!snap) return null;
 	const scope = scopeOf(who, cwd, cfg, input);
 	const changes = diffSnapshot(snap, scope);
-	const { refused, out } = judge(changes, snap, cfg, who, { tool, input, cwd });
+	const { refused, out } = judge(changes, snap, cfg, who, { tool, input, cwd }, failed);
 	const applied = applyChangeDecision(snap, scope, refused);
 	for (const a of applied) if (a.action === "not restored") out.reasons.push(`${a.path} could not be put back; the change stays`);
 	dropSaved(stateDir, who.agentId, key, snap.id);
@@ -625,19 +624,53 @@ export function postTool(stateDir: string, who: Who, callId: string | undefined,
 	return { ...out, allowed };
 }
 
+/** The paths one change covers: its walked paths for a directory, else its own path. */
+function pathsOf(c: Change): string[] {
+	return c.walked ? c.walked.map((w) => w.path) : [c.path];
+}
+
+/**
+ * Counts one call's real project-file changes in Main's edit window (plan 20261212_0634 P3). Returns
+ * the refusal once the window is full (the call is then restored), or a note when two or fewer
+ * changes are left. The window itself is the edit-window.json state: main_window_min minutes from the
+ * first counted change, cleared at every owner message; the limit follows the autonomy tier.
+ */
+function countEdit(tool: string, files: string[], cfg: Config): { why: string | null; note: string | null } {
+	const tier = currentTier(cfg);
+	const limit = mainEditLimit(cfg, tier);
+	if (limit === Infinity) return { why: null, note: null }; // tier full: no cap, Main works unattended
+	const now = Date.now();
+	return updateWindow<{ why: string | null; note: string | null }>(cfg.paths, (w) => {
+		if (w.used.length && now >= editWindowEndMs(w, cfg)) w.used = [];
+		if (w.used.length >= limit) {
+			const mins = Math.ceil((editWindowEndMs(w, cfg) - now) / 60_000);
+			log(cfg.paths.guard_log, `BLOCK tool=${tool} after ${w.used.length} edits (tier ${tier}): ${files.join(",")} rule=main.edit-window`);
+			const why =
+				`main-guard: tier ${tier} — Main already changed project files ${w.used.length} times in this ${cfg.guards.main_window_min}-minute window ` +
+				`(${tier === "strict" ? "autonomy.strict_edit_limit" : "owner limit"} ${limit}; resets in ${mins} min or on an owner chat message). Main writes plans, not code: put the work in a plan ` +
+				`(listed in ${cfg.paths.queue_index}, phase-0 blockers first) and spawn an implementer. Changes so far: ${w.used.join(", ")} [rule main.edit-window]`;
+			return { write: false, result: { why, note: null } };
+		}
+		if (!w.used.length) w.windowStart = now;
+		w.used.push(`${tool}:${files[0]!}`);
+		const left = limit - w.used.length;
+		const note = left <= 2 ? `main-guard: tier ${tier} — ${left} project-file change(s) left in this ${cfg.guards.main_window_min}-minute window; then delegate.` : null;
+		return { write: true, result: { why: null, note } };
+	});
+}
+
 type Verdict = Omit<Judgement, "allowed">;
 
-function judge(changes: Change[], snap: Taken, cfg: Config, who: Who, call: Pick<CallCtx, "tool" | "input" | "cwd">): { refused: Change[]; out: Verdict } {
-	const out: Verdict = { reasons: [], planRefused: false, rewrites: [], notes: [], planEdits: [], deferred: [], logs: [] };
+function judge(changes: Change[], snap: Taken, cfg: Config, who: Who, call: Pick<CallCtx, "tool" | "input" | "cwd">, failed: boolean): { refused: Change[]; out: Verdict } {
+	const out: Verdict = { reasons: [], rewrites: [], notes: [], planEdits: [], deferred: [], logs: [] };
 	const refused: Change[] = [];
 	const plans = activePlans(cfg.paths);
 	const sub = who.agent === "sub";
 	const ctx: CallCtx = { agent: who.agent, agentId: who.agentId, ...call, calls: snap.calls, cap: sub ? subCallCap(who.agentId, cfg) : 0, bound: sub ? helperPlan(who.agentId, readStaffingEntries(cfg.paths, true)) : null, plans };
 	const wc = cfg.write_check;
 	const lintOn = wc.enabled && (wc.applies_to === "all" || who.agent === "sub");
-	const refuse = (c: Change, reason: string, plan = false): void => {
+	const refuse = (c: Change, reason: string): void => {
 		out.reasons.push(reason);
-		if (plan) out.planRefused = true;
 		if (!refused.includes(c)) refused.push(c);
 	};
 	const judgePath = (c: Change, path: string, before: Buffer | null | undefined): void => {
@@ -650,11 +683,11 @@ function judge(changes: Change[], snap: Taken, cfg: Config, who: Who, call: Pick
 		const why = changeRefusal(path, was, after, ctx, cfg);
 		if (why) return refuse(c, why);
 		// A stat-only before (an untracked file) is not restorable: a plan is refused; a lint file is judged as all-new content.
-		if (before === undefined && isPlan) return refuse(c, `cannot restore ${path}: its before state is not in the snapshot; the call is refused`, true);
+		if (before === undefined && isPlan) return refuse(c, `cannot restore ${path}: its before state is not in the snapshot; the call is refused`);
 		if (before === undefined && !lint) return;
 		if (isPlan) {
 			const d = checkPlanEdit({ path, before: was ?? "", after: after ?? "", agent: who.agent, agentId: who.agentId }, cfg);
-			if (!d.allow) return refuse(c, d.reason, true);
+			if (!d.allow) return refuse(c, d.reason);
 			if (d.rewrite) out.rewrites.push(d.rewrite);
 			if (d.note) out.notes.push(d.note);
 			out.planEdits.push({ path, before: was ?? "", after: after ?? "" });
@@ -672,13 +705,25 @@ function judge(changes: Change[], snap: Taken, cfg: Config, who: Who, call: Pick
 	}
 	// A sub's plan blockers judge the changed paths each plan covers, as the pre-tool check judged the paths a call named.
 	if (sub) {
-		const pathsOf = (c: Change): string[] => (c.walked ? c.walked.map((w) => w.path) : [c.path]);
 		const all = changes.flatMap(pathsOf);
 		for (const plan of plans) {
 			const hit = all.filter((p) => !isOrchestrationPath(p, plans, cfg.paths.queue_index) && planCovers(plan, p, plans));
 			if (!hit.length) continue;
 			const why = coveredRefusal(plan, hit, all, ctx, cfg);
 			if (why) for (const c of changes) if (pathsOf(c).some((p) => hit.includes(p))) refuse(c, why);
+		}
+	}
+	// Main's edit window (plan 20261212_0634 P3): a call that really changed project files counts once,
+	// and a call past the limit is refused and restored. A failed call, or one another rule refused, counts nothing.
+	if (who.agent === "main" && !failed && out.reasons.length === 0) {
+		const files = changes.flatMap(pathsOf).filter((p) => !freeExt(cfg).test(p) && isProjectPath(p, cfg));
+		if (files.length) {
+			const { why, note } = countEdit(call.tool, files, cfg);
+			if (note) out.notes.push(note);
+			if (why) {
+				out.reasons.push(why);
+				for (const c of changes) if (!refused.includes(c) && pathsOf(c).some((p) => files.includes(p))) refused.push(c);
+			}
 		}
 	}
 	return { refused, out };

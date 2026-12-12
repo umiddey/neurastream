@@ -16,9 +16,7 @@ import { bypassLaunch, taskLaunch } from "./spawn.ts";
 import {
 	ALLOW,
 	bypassRegExp,
-	changedProjectFiles,
 	deny,
-	editWindowEndMs,
 	helperPlan,
 	type HelperPlan,
 	log,
@@ -26,7 +24,6 @@ import {
 	MAIN_PLAN_FILE,
 	mainCallsCapOn,
 	mainCallsExpired,
-	mainEditLimit,
 	mainStateDir,
 	readStaffingEntries,
 	readWindow,
@@ -334,51 +331,6 @@ function subShellHides(command: string, dynamic: string[]): boolean {
 	});
 }
 
-// Main's edit limit (20261025_1940 P2): the cap follows the autonomy tier — autonomy.strict_edit_limit
-// in strict, guards.main_edit_limit in opinionated, none in full. Window starts at the first counted
-// change, resets after main_window_min minutes and at every owner message. State lives in the queue
-// state dir so one-shot CLI processes share the window (the original kept it in extension memory for
-// one session).
-function editWindow(e: ToolEvent, input: Record<string, unknown>, cfg: Config): Decision {
-	const files = changedProjectFiles(e.tool, input, e.cwd, cfg);
-	if (!files.length) return ALLOW;
-	const tier = currentTier(cfg);
-	if (tier === "full") return ALLOW; // no cap: Main works unattended
-	const limit = mainEditLimit(cfg, tier);
-	const limitName = tier === "strict" ? "autonomy.strict_edit_limit" : "owner limit";
-	const now = Date.now();
-	return updateWindow(cfg.paths, (w) => {
-		if (w.used.length && now >= editWindowEndMs(w, cfg)) w.used = [];
-		if (w.used.length >= limit) {
-			const mins = Math.ceil((editWindowEndMs(w, cfg) - now) / 60_000);
-			log(cfg.paths.guard_log, `BLOCK tool=${e.tool} after ${w.used.length} edits (tier ${tier}): ${files.join(",")} rule=main.edit-window`);
-			return {
-				write: false,
-				result: deny(
-					`main-guard: tier ${tier} — Main already changed project files ${w.used.length} times in this ${cfg.guards.main_window_min}-minute window ` +
-						`(${limitName} ${limit}; resets in ${mins} min or on an owner chat message). Main writes plans, not code: put the work in a plan ` +
-						`(listed in ${cfg.paths.queue_index}, phase-0 blockers first) and spawn an implementer. Changes so far: ${w.used.join(", ")}`,
-					"main.edit-window",
-				),
-			};
-		}
-		if (!w.used.length) w.windowStart = now;
-		w.used.push(`${e.tool}:${files[0]!}`);
-		const left = limit - w.used.length;
-		if (left <= 2) {
-			return {
-				write: true,
-				result: {
-					allow: true,
-					reason: "",
-					inject: `main-guard: tier ${tier} — ${left} project-file change(s) left in this ${cfg.guards.main_window_min}-minute window; then delegate.`,
-				},
-			};
-		}
-		return { write: true, result: ALLOW };
-	});
-}
-
 function mainTool(e: ToolEvent, input: Record<string, unknown>, cfg: Config, runs?: RunSource): Decision {
 	if (e.tool === "task") {
 		const why = taskLaunch(input, cfg, e.runningJobs, "main", runs);
@@ -402,7 +354,7 @@ function mainTool(e: ToolEvent, input: Record<string, unknown>, cfg: Config, run
 		log(cfg.paths.guard_log, `BLOCK stale-resume tool=${e.tool} rule=tool.stale-resume`);
 		return deny(stale, "tool.stale-resume");
 	}
-	return editWindow(e, input, cfg);
+	return ALLOW;
 }
 
 // --- stale-helper resume refusal (plan 20261208_1550, I-20261208-7): after spawn.cache_window_min
@@ -503,7 +455,7 @@ export function freshResumeRefusal(e: ToolEvent, input: Record<string, unknown>,
 // since the last real owner prompt or Main's terminal hand-back. The file, not the adapter's
 // session memory, is the counter: one-shot CLI calls and a reloaded plugin must see the same
 // count, and the reset points (checkInject here, the adapter's terminal agent_end) already write
-// this file. Off in tier full (same gate as editWindow) and at main_max_calls 0.
+// this file. Off in tier full (same gate as the Main edit window in changes.ts) and at main_max_calls 0.
 
 /** The per-turn call cap applies to this call: on, not tier full, and the tool is not exempt. */
 function mainCallApplies(e: ToolEvent, cfg: Config): boolean {

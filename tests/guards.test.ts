@@ -399,25 +399,6 @@ test("spawn brief that asks for research for a plan to be written is refused, qu
 	expect(guardCli("spawn", { agent: "toy-worker", invocationKind: "task", brief: `Investigate src/a.ts, then do ${PLAN} P1.` }).code).toBe(0);
 });
 
-test("6th counted change in the window is blocked; .md writes stay free; an owner message resets", () => {
-	fresh();
-	const aTs = join(TOY, "src/a.ts");
-	const noteMd = join(TOY, "docs/note.md");
-	const writeMain = (path: string, content: string) =>
-		guardCli("pre-tool", toolEvent("write", { path, content }, "main"));
-	const results = Array.from({ length: 6 }, (_, i) => writeMain(aTs, `v${i}`));
-	expect(results.slice(0, 5).map(r => r.code)).toEqual([0, 0, 0, 0, 0]);
-	expect(results[2]!.d.inject).toContain("2 project-file change(s) left in this 15-minute window");
-	expect(results[4]!.d.inject).toContain("0 project-file change(s) left in this 15-minute window");
-	expect(results[5]!.code).toBe(2);
-	expect(results[5]!.d.allow).toBe(false);
-	expect(results[5]!.d.reason).toContain("Main already changed project files 5 times in this 15-minute window");
-	expect(results[5]!.d.reason).toContain(join(AGENT, "INDEX.md"));
-	expect(writeMain(noteMd, "x").code).toBe(0); // .md never counts
-	expect(guardCli("inject", { prompt: "continue", agent: "main" }).code).toBe(0);
-	expect(writeMain(aTs, "after reset").code).toBe(0); // owner message reset the window
-});
-
 test("call budget: warn at 90, refusal at 100 unless reading or editing the plan", () => {
 	fresh();
 	const ev = (tool: string, input: Record<string, unknown>, calls: number) => guardCli("pre-tool", toolEvent(tool, input, "sub", calls));

@@ -52,7 +52,7 @@ function decide(event: string, p: Record<string, unknown>, cfg: Config): Decisio
 		case "pre-tool":
 			return checkTool(toolEvent(p), cfg);
 		case "post-tool": {
-			const j = postTool(cfg.paths.queue_state, { agent: asAgent(p.agent), agentId: asString(p.agentId, "main") }, asString(p.callId) || undefined, asString(p.tool), asObject(p.input), asString(p.cwd), cfg);
+			const j = postTool(cfg.paths.queue_state, { agent: asAgent(p.agent), agentId: asString(p.agentId, "main") }, asString(p.callId) || undefined, asString(p.tool), asObject(p.input), asString(p.cwd), cfg, p.failed === true);
 			if (j && j.reasons.length > 0) return { allow: false, reason: j.reasons.join("\n\n") };
 			return { allow: true, reason: j ? "post-tool: allowed" : "post-tool: no saved state for this call" };
 		}

@@ -26,7 +26,7 @@ import { fileClaimStore, type ClaimStore } from "../../core/claims.ts";
 import { nowSec } from "../../core/clock.ts";
 import { configFile, loadConfig, reloadingConfig, type Config } from "../../core/config.ts";
 import { tryLock, type HeldLock } from "../../core/file-lock.ts";
-import { checkInject, checkStop, checkTool, findingsValue, mainId, mainStateDir, newProgressEntries, planReadNote, recordMainResult, rekeySpawnFile, resetMainCalls, revertMainEdit, reviewSpawnEnd, STOP_PLAN_OFFER_REFUSAL } from "../../core/guards.ts";
+import { checkInject, checkStop, checkTool, findingsValue, mainId, mainStateDir, newProgressEntries, planReadNote, recordMainResult, rekeySpawnFile, resetMainCalls, reviewSpawnEnd, STOP_PLAN_OFFER_REFUSAL } from "../../core/guards.ts";
 import { runDetectors, type DetectorInput } from "../../core/incident-detectors.ts";
 import { appendOwnerAnswer } from "../../core/incidents.ts";
 import { mainDetectors } from "../../core/main-start.ts";
@@ -647,10 +647,9 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 			adapterLog(cfg, `PROVIDER-OUT record failed: ${err instanceof Error ? err.message : String(err)}`);
 		}
 		// Judges the call's real changes (plan-guard, write-check), puts refused ones back, rebases the rest.
-		const judged = postTool(cfg.paths.queue_state, { agent: c.kind === "sub" ? "sub" : "main", agentId: c.id ?? "main" }, id || undefined, asString(e.toolName), asRecord(e.input), c.cwd ?? process.cwd(), cfg);
+		const judged = postTool(cfg.paths.queue_state, { agent: c.kind === "sub" ? "sub" : "main", agentId: c.id ?? "main" }, id || undefined, asString(e.toolName), asRecord(e.input), c.cwd ?? process.cwd(), cfg, e.isError === true);
 		if (judged) {
 			if (judged.reasons.length > 0) {
-				if (judged.planRefused) revertMainEdit(asString(e.toolName), asRecord(e.input), c.cwd ?? process.cwd(), cfg);
 				return { isError: true, content: [{ type: "text", text: judged.reasons.join("\n\n") }] };
 			}
 			for (const r of judged.rewrites) {
@@ -694,9 +693,6 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 			// before Main drafts an edit the plan-read guard would refuse (I-20261025-208 P3).
 			const readNote = planReadNote(asString(e.toolName), asRecord(e.input), c.cwd ?? process.cwd(), text, cfg);
 			if (readNote) notes.push(readNote);
-		}
-		if ((!c.hasAgent || c.kind === "main") && e.isError) {
-			revertMainEdit(asString(e.toolName), asRecord(e.input), c.cwd ?? process.cwd(), cfg);
 		}
 		// Real-time detectors after each Main bash result, crashes included (D2 wants the stack).
 		if ((!c.hasAgent || c.kind === "main") && asString(e.toolName) === "bash") {

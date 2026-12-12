@@ -532,7 +532,7 @@ export function unlockLine(cfg: Config): string {
 }
 
 // Text files never count: only files apart from .md or .txt do.
-function freeExt(cfg: Config): RegExp {
+export function freeExt(cfg: Config): RegExp {
 	return new RegExp(cfg.guards.free_ext, "i");
 }
 
@@ -544,31 +544,6 @@ export function isProjectPath(p: string, cfg: Config): boolean {
 		!free.some(f => p.startsWith(f) || `${p}/` === f) &&
 		!q.isOrchestrationPath(p, q.activePlans(cfg.paths), cfg.paths.queue_index)
 	);
-}
-
-// Project files this call would change; empty = the call does not count toward the limit.
-// Only real write targets count: reads, git landing commands (commit, push, merge, pull, rebase,
-// cherry-pick, worktree) and paths merely mentioned in a body or command are free.
-export function changedProjectFiles(toolName: string, input: Record<string, unknown>, cwd: string, cfg: Config): string[] {
-	return q
-		.writeTargets(toolName, input ?? {}, cwd, cfg.paths)
-		.filter(p => !freeExt(cfg).test(p) && isProjectPath(p, cfg));
-}
-
-/**
- * Main's tool result: each `path:line:` at a line start (grep -n / grep -rn output) names a file
- * Main read. Paths resolve against the directory the call ran in (its `cwd`, then any `cd`).
- */
-export function revertMainEdit(tool: string, input: Record<string, unknown>, cwd: string, cfg: Config): void {
-	const files = changedProjectFiles(tool, input, cwd, cfg);
-	if (!files.length) return;
-	const entry = `${tool}:${files[0]!}`;
-	updateWindow(cfg.paths, (w) => {
-		const idx = w.used.lastIndexOf(entry);
-		if (idx < 0) return { write: false, result: undefined };
-		w.used.splice(idx, 1);
-		return { write: true, result: undefined };
-	});
 }
 
 // A bypass launch goes around the harness guards (today's config entry names a CLI runner), so it
