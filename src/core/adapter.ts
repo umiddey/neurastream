@@ -165,7 +165,6 @@ export interface ToolEvent {
 	agentId: string;
 	calls: number;
 	paths: string[];
-	writes: string[];
 	command: string;
 	/** Labels of the harness's own running background jobs at call time; undefined when the caller has no job info (CLI without it). */
 	runningJobs?: string[];
@@ -208,7 +207,7 @@ export interface StopEvent {
 	reply?: string;
 }
 
-export const GUARD_EVENTS = ["pre-tool", "inject", "spawn", "plan-edit", "stop"] as const;
+export const GUARD_EVENTS = ["pre-tool", "post-tool", "prompt", "inject", "spawn", "plan-edit", "stop"] as const;
 export type GuardEvent = (typeof GUARD_EVENTS)[number];
 
 // Shapes the registry (src/adapters/index.ts) and the CLI share. No harness names — only

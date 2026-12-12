@@ -29,7 +29,7 @@ const NOW = 1_760_000_000;
 const T1 = NOW - 10 * DAY;
 const iso = (t: number): string => new Date(t * 1000).toISOString().slice(0, 10);
 const TODAY = iso(NOW);
-const RELATIVE = "tool.relative-plan";
+const RELATIVE = "tool.shell-plan";
 
 function cfg(guards: boolean): Config {
 	const dir = mkdtempSync(join(tmpdir(), "guard-tuning-step-"));
@@ -72,17 +72,16 @@ function bypass(c: Config, n: number, at: number, rule: string): void {
 	}
 }
 
-// A main write to a plan by a relative path: refused under tool.relative-plan, a non-pinned id.
-function relativePlanWrite(c: Config): ToolEvent {
+// A main sed -i on a plan through bash: refused under tool.shell-plan, a non-pinned id.
+function shellPlanWrite(c: Config): ToolEvent {
 	return {
-		tool: "write",
-		input: { path: "docs/plans/20261110_1746_scratch.md", content: "" },
+		tool: "bash",
+		input: { command: "sed -i 's/a/b/' docs/plans/20261110_1746_scratch.md" },
 		cwd: c.paths.home,
 		agent: "main",
 		agentId: "MAIN",
 		calls: 0,
 		paths: [],
-		writes: [],
 		command: "",
 		runningJobs: [],
 	};
@@ -127,7 +126,7 @@ test("tuning.guards on: after the step, a refusal of that id is allowed with its
 	blocks(c, RELATIVE, 4, NOW - DAY);
 	bypass(c, 4, NOW - DAY, RELATIVE);
 	tuneRules(c, NOW, () => {});
-	const d = checkTool(relativePlanWrite(c), c);
+	const d = checkTool(shellPlanWrite(c), c);
 	expect(d.allow).toBe(true);
 	expect(d.reason).toContain(`[rule ${RELATIVE}]`);
 });

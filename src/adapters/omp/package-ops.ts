@@ -1,5 +1,5 @@
 // Adapter-owned package-operation shapes for the P8 guard parity: core's
-// writeTargets never names a harness, so the plugin-command matcher lives here
+// shellWriteTargets never names a harness, so the plugin-command matcher lives here
 // and registers itself into core at module load. Every plugin command writes
 // under the plugin directory, which src/adapters/omp/install.ts lists in the
 // config's guards.protected — so mapping the commands onto that directory puts

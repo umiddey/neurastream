@@ -270,7 +270,7 @@ test("doctorClaude checks claude binary on PATH and PreToolUse + Stop hooks", ()
 	installClaude(home);
 	const healthy = doctorClaude(home, { PATH: binDir });
 	expect(healthy.problems).toEqual([]);
-	expect(healthy.ok).toHaveLength(5);
+	expect(healthy.ok).toHaveLength(7);
 });
 
 test("claudeRunSource and claudeTraceSource parse recursive project JSONL files", () => {

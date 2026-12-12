@@ -23,6 +23,8 @@ const QUEUE_ENV_BEFORE = Object.fromEntries(Object.entries(process.env).filter((
 beforeAll(() => {
 	mkdirSync(HOME, { recursive: true });
 	cfg = loadConfig({ home: HOME, env: {} });
+	// log() drops a line whose directory is missing; the BLOCK-line assertions need the file to exist.
+	mkdirSync(dirname(cfg.paths.plan_guard_log), { recursive: true });
 });
 
 afterAll(() => {
@@ -42,7 +44,6 @@ function protectedWrite(): ToolEvent {
 		agentId: "MAIN",
 		calls: 0,
 		paths: [],
-		writes: [path],
 		command: "",
 		runningJobs: [],
 	};

@@ -151,8 +151,7 @@ export interface Plan {
 	errors: string[];
 }
 
-export function expandHome(p: string): string {
-	const home = currentHome();
+export function expandHome(p: string, home = currentHome()): string {
 	return p === "~" ? home : p.startsWith("~/") ? `${home}/${p.slice(2)}` : p;
 }
 
@@ -681,20 +680,26 @@ export function shellCwd(command: string, base: string): string {
 	}
 	return dir;
 }
-export function touchedPaths(toolName: string, input: Record<string, unknown>, cwd: string): string[] {
+// Only a tool call's path arguments — the paths it names as targets, not its prose fields.
+export function pathArgs(input: Record<string, unknown>): Record<string, unknown> {
+	const out: Record<string, unknown> = {};
+	for (const key of ["path", "file", "file_path"]) if (typeof input[key] === "string") out[key] = input[key];
+	return out;
+}
+
+export function touchedPaths(toolName: string, input: Record<string, unknown>, cwd: string, home = currentHome()): string[] {
 	const out = new Set<string>();
-	const base = typeof input?.cwd === "string" ? path.resolve(cwd, expandHome(input.cwd)) : cwd;
+	const base = typeof input?.cwd === "string" ? path.resolve(cwd, expandHome(input.cwd, home)) : cwd;
 	const add = (raw: string, from = base) => {
-		const s = expandHome(raw.trim().replace(/:[\d+\-,]*(:raw)?$|:raw(:[\d+\-,]+)?$/, ""));
+		const s = expandHome(raw.trim().replace(/:[\d+\-,]*(:raw)?$|:raw(:[\d+\-,]+)?$/, ""), home);
 		if (!s || s.includes("://")) return;
 		out.add(path.resolve(from, s));
 	};
-	for (const key of ["path", "file"]) {
+	for (const key of ["path", "file", "file_path"]) {
 		const v = input?.[key];
 		if (typeof v === "string") for (const part of v.split(";")) add(part.replace(/:[\d+\-,]*(:raw)?$|:raw(:[\d+\-,]+)?$/, ""));
 	}
 	const text = JSON.stringify(input ?? {});
-	for (const m of text.matchAll(/\[([^\]\s#]+)#[0-9A-Fa-f]{4}\]/g)) add(m[1] ?? "");
 	for (const m of text.matchAll(/(?:^|[\s"'=:([])((?:~|\/)[^\s"'`;|&)\]\\]+)/g)) {
 		const tok = (m[1] ?? "").replace(/#[0-9A-Fa-f]{4}$/, "");
 		if (tok.startsWith("~") || tok.split("/").length > 2) add(tok);
@@ -716,7 +721,7 @@ export function touchedPaths(toolName: string, input: Record<string, unknown>, c
 }
 
 export const MUTATING =
-	/(\brm\b|\bmv\b|\bcp\b|\btouch\b|\btruncate\b|\bchmod\b|\bln\b|\bsed\s+(-\w*\s+)*-i|\bperl\s+(-\w*\s+)*-[a-z]*i|\btee\b|(^|[^0-9&>=-])>{1,2}\s*[^\s&>]|\bgit\s+(rm|mv|checkout|restore|apply|am|stash|reset|clean)\b|\bpatch\b|\binstall\b|\bdd\b|\bsd\b|writeFile|appendFile|Bun\.write|unlink|rmSync|renameSync|cpSync|copyFileSync|linkSync|symlinkSync|mkdtempSync|mkdirSync|rmdirSync|\.write_text\(|\.write_bytes\(|\bopen\([^)]*,\s*["'][wax]b?\+?["']|shutil\.|os\.(remove|rename|replace|unlink|chmod)|\.writelines\()/;
+	/(\brm\b|\bmv\b|\bcp\b|\bmkdir\b|\brmdir\b|\bcurl\b|\bwget\b|\btouch\b|\btruncate\b|\bchmod\b|\bln\b|\bsed\s+(-\w*\s+)*-i|\bperl\s+(-\w*\s+)*-[a-z]*i|\btee\b|(^|[^0-9&>=-])>{1,2}\s*[^\s&>]|\bgit\s+(rm|mv|checkout|restore|apply|am|stash|reset|clean)\b|\bpatch\b|\binstall\b|\bdd\b|\bsd\b|writeFile|appendFile|Bun\.write|unlink|rmSync|renameSync|cpSync|copyFileSync|linkSync|symlinkSync|mkdtempSync|mkdirSync|rmdirSync|\.write_text\(|\.write_bytes\(|\bopen\([^)]*,\s*["'][wax]b?\+?["']|shutil\.|os\.(remove|rename|replace|unlink|chmod)|\.writelines\()/;
 
 export function withoutQuotedRedirects(code: string): string {
 	return code.replace(/'[^']*'/g, m => m.replace(/>/g, " ")).replace(/"(?:[^"\\]|\\.)*"/g, m => m.replace(/>/g, " "));
@@ -822,40 +827,15 @@ function subagentsOpWrites(code: string): boolean {
 	return false;
 }
 
-export function writeTargets(toolName: string, input: Record<string, unknown>, cwd: string, paths?: Pick<QueuePaths, "agent_dir" | "subagents">, relative?: string[], dynamic?: string[]): string[] {
+export function shellWriteTargets(toolName: string, input: Record<string, unknown>, cwd: string, paths?: Pick<QueuePaths, "agent_dir" | "subagents">, dynamic?: string[], home = currentHome()): string[] {
 	const out = new Set<string>();
 	const add = (raw: string, from: string) => {
 		const typed = String(raw).trim().replace(/^["']|["']$/g, "");
 		if (dynamic && dynamicWord(typed)) dynamic.push(typed);
-		const s = expandHome(typed);
+		const s = expandHome(typed, home);
 		if (!s || s.includes("://") || s.startsWith("$") || s === "/dev/null" || s.startsWith("/dev/")) return;
-		if (relative && !typed.startsWith("/")) relative.push(typed);
 		out.add(path.resolve(from, s));
 	};
-	if (toolName === "write") {
-		const target = String(input?.path ?? "");
-		if (target === "xd://ast_edit") {
-			let spec: Record<string, unknown> = {};
-			try {
-				spec = JSON.parse(String(input?.content ?? "{}"));
-			} catch {}
-			if (typeof spec.path === "string") add(spec.path, cwd);
-		} else if (!target.startsWith("xd://")) add(target.replace(/:raw$/, ""), cwd);
-		return [...out];
-	}
-	if (toolName === "edit") {
-		const target = typeof input?.path === "string" ? input.path : typeof input?.file === "string" ? input.file : "";
-		if (target) add(target, cwd);
-		const text = String(input?.input ?? "");
-		for (const m of text.matchAll(/^\[([^\]\n]+?)#[0-9A-Fa-f]{4}\]/gm)) add(m[1] ?? "", cwd);
-		// A patch-mode edit names its file as `@@:open <path>` instead of a `[PATH#TAG]` header.
-		for (const m of text.matchAll(/^@@:open[ \t]+(\S[^\n]*?)[ \t]*$/gm)) add(m[1] ?? "", cwd);
-		return [...out];
-	}
-	if (toolName === "ast_edit") {
-		if (typeof input?.path === "string") add(input.path, cwd);
-		return [...out];
-	}
 	if (!SHELL_TOOLS.has(toolName)) return [];
 	const code = String(input?.command ?? input?.code ?? "");
 	// A package/plugin/cutover command is a write even though none of the
@@ -863,12 +843,12 @@ export function writeTargets(toolName: string, input: Record<string, unknown>, c
 	const pkgOp = packageOpTarget(code, paths);
 	const subOp = subagentsOpWrites(code);
 	if (!MUTATING.test(withoutQuotedRedirects(code)) && !pkgOp && !subOp) return [];
-	let dir = typeof input?.cwd === "string" ? path.resolve(cwd, expandHome(input.cwd)) : cwd;
+	let dir = typeof input?.cwd === "string" ? path.resolve(cwd, expandHome(input.cwd, home)) : cwd;
 	for (const seg of withoutHeredocBodies(code).split(SHELL_SEGMENT)) {
 		const s = seg.trim();
 		const cd = s.match(/^cd\s+(\S+)/);
 		if (cd) {
-			dir = path.resolve(dir, expandHome((cd[1] ?? "").replace(/^["']|["']$/g, "")));
+			dir = path.resolve(dir, expandHome((cd[1] ?? "").replace(/^["']|["']$/g, ""), home));
 			continue;
 		}
 		const noQuotedRedirect = withoutQuotedRedirects(s);
@@ -880,9 +860,16 @@ export function writeTargets(toolName: string, input: Record<string, unknown>, c
 		const words = s.split(/\s+/).filter(Boolean);
 		const cmd = words[0]?.replace(/^.*\//, "") ?? "";
 		const args = words.slice(1).filter(w => !w.startsWith("-"));
-		if (["rm", "mv", "touch", "truncate", "chmod", "ln", "tee", "unlink", "rmdir", "mkdir"].includes(cmd))
+		for (const w of words) if (w.startsWith("of=")) add(w.slice(3), dir);
+		const outFlag = cmd === "curl" ? /^-[A-Za-z]*o$/ : cmd === "wget" ? /^-[A-Za-z]*O$/ : undefined;
+		if (outFlag) for (let i = 0; i < words.length; i++) {
+			const w = words[i]!;
+			if (w === "--output" || w === "--output-document" || outFlag.test(w)) add(words[i + 1] ?? "", dir);
+			else if (w.startsWith("--output=") || w.startsWith("--output-document=")) add(w.slice(w.indexOf("=") + 1), dir);
+		}
+		if (["rm", "mv", "touch", "truncate", "chmod", "tee", "unlink", "rmdir", "mkdir"].includes(cmd))
 			for (const a of cmd === "chmod" ? args.slice(1) : args) add(a, dir);
-		if (["cp", "install"].includes(cmd) && args.length) add(args[args.length - 1] ?? "", dir);
+		if (["cp", "install", "ln"].includes(cmd) && args.length) add(args[args.length - 1] ?? "", dir);
 		if ((cmd === "sed" && /\s-[a-zA-Z]*i/.test(s)) || (cmd === "perl" && /\s-[a-z]*i/.test(s)))
 			for (const a of args.slice(1)) add(a, dir);
 		if (cmd === "sd") for (const a of args.slice(2)) add(a, dir);
@@ -924,10 +911,11 @@ function bunGlobalRoot(): string {
 	return process.env.BUN_INSTALL ? path.resolve(expandHome(process.env.BUN_INSTALL)) : `${currentHome()}/.bun`;
 }
 
-export function protectedPaths(paths: QueuePaths): string[] {
+/** The guard code surface: the files and dirs whose change a refused tool call is undone for (plan 20261212_0634 P1). Split out of protectedPaths so the snapshot engine can name it. */
+export function guardCodePaths(paths: QueuePaths): string[] {
 	const agent = paths.agent_dir;
 	const home = currentHome();
-	const out = [
+	return [
 		`${agent}/extensions/`,
 		`${agent}/queue/`,
 		`${agent}/blockers/`,
@@ -936,6 +924,25 @@ export function protectedPaths(paths: QueuePaths): string[] {
 		`${agent}/AGENTS.md`,
 		`${agent}/CANCELLED.md`,
 		paths.cancelled,
+		`${agent}/notes/subagents.md`,
+		paths.subagents,
+		`${path.dirname(agent)}/git-no-verify-guard.mjs`,
+		`${home}/.local/bin/queue-check`,
+		`${home}/.local/bin/queue-close`,
+		`${home}/.local/bin/queue-cancel`,
+		`${home}/.local/bin/agent-ledger`,
+		`${home}/.local/bin/brief-lint`,
+		`${home}/.local/bin/main-start`,
+		`${home}/.local/bin/git`,
+		`${home}/.local/bin/git-secret-gate`,
+	];
+}
+
+export function protectedPaths(paths: QueuePaths): string[] {
+	const agent = paths.agent_dir;
+	const home = currentHome();
+	const out = [
+		...guardCodePaths(paths),
 		// The plan index (plan 20261031_0911 P2): append-only and 0444 on disk. Agents add or
 		// reorder through `neurastream queue add` / `queue move`; only the owner writes directly.
 		paths.queue_index,
@@ -948,26 +955,17 @@ export function protectedPaths(paths: QueuePaths): string[] {
 		// owner-only anchor of the mode facts. A write that could plant or edit it would make the
 		// writer's own dirt the truth, so no tool may touch it.
 		`${home}/.config/neurastream/guard-baseline`,
-		`${agent}/notes/subagents.md`,
-		paths.subagents,
 		`${agent}/.guard-unlock`,
 		paths.unlock,
-		`${path.dirname(agent)}/git-no-verify-guard.mjs`,
-		`${home}/.local/bin/queue-check`,
-		`${home}/.local/bin/queue-close`,
-		`${home}/.local/bin/queue-cancel`,
-		`${home}/.local/bin/agent-ledger`,
-		`${home}/.local/bin/brief-lint`,
-		`${home}/.local/bin/main-start`,
-		`${home}/.local/bin/git`,
-		`${home}/.local/bin/git-secret-gate`,
 		`${home}/.config/git-secret-gate/`,
-		// Where `bun add -g neurastream` lands; writeTargets points package
-		// operations here so they need the owner's unlock like any guard edit.
-		// The plugin dir is adapter surface: the installer lists it in the
-		// config's guards.protected (core never names a harness path).
-		`${bunGlobalRoot()}/install/global/node_modules/neurastream/`,
 	];
+	return [...out, ...packagePaths()];
+}
+
+/** The installed package surface: where `bun add -g neurastream` lands and its bins. shellWriteTargets points package operations here so they need the owner's unlock like any guard edit. The plugin dir is adapter surface: the installer lists it in the config's guards.protected (core never names a harness path). */
+export function packagePaths(): string[] {
+	const home = currentHome();
+	const out = [`${bunGlobalRoot()}/install/global/node_modules/neurastream/`];
 	const pkg = packageManifest();
 	if (pkg) {
 		out.push(`${pkg.root}/`);

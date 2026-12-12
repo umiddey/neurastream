@@ -147,7 +147,6 @@ function taskEv(): ToolEvent {
 		agentId: "s1",
 		calls: 0,
 		paths: [],
-		writes: [],
 		command: "",
 		runningJobs: [],
 	};
@@ -318,7 +317,7 @@ function spawnBoth(): SpawnEvent {
 }
 
 function bashEv(command: string): ToolEvent {
-	return { tool: "bash", input: { command }, cwd: TOY, agent: "main", agentId: "m", calls: 0, paths: [], writes: [], command, runningJobs: [] };
+	return { tool: "bash", input: { command }, cwd: TOY, agent: "main", agentId: "m", calls: 0, paths: [], command, runningJobs: [] };
 }
 
 test("checkSpawn's preferProblem refusal keeps the wrapper: main-guard: <agent>: <pick> (I-20261031-277/-278/-279)", () => {

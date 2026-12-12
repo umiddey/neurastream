@@ -72,7 +72,7 @@ interface Decision {
 }
 
 function guard(tool: string, input: Record<string, unknown>, agent: "main" | "sub" = "sub"): Decision {
-	const payload = { tool, input, cwd: TOY, agent, agentId: agent === "main" ? "main" : "w1", calls: 0, paths: [], writes: [] };
+	const payload = { tool, input, cwd: TOY, agent, agentId: agent === "main" ? "main" : "w1", calls: 0, paths: [] };
 	const r = spawnSync("bun", [CLI, "guard", "pre-tool", "--json"], {
 		input: JSON.stringify(payload),
 		encoding: "utf8",

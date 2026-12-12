@@ -150,7 +150,7 @@ review:
 }
 
 function toolEvent(tool: string, input: Record<string, unknown>, agentId = "w1"): ToolEvent {
-	return { tool, input, cwd: TOY, agent: "sub", agentId, calls: 0, paths: [], writes: [], command: String(input.command ?? "") };
+	return { tool, input, cwd: TOY, agent: "sub", agentId, calls: 0, paths: [], command: String(input.command ?? "") };
 }
 
 /** A review spawn's shell call under the sandbox guard (five call sites share the lockstep setup). */

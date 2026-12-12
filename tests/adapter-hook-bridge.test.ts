@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+	AGY_POST_TOOL_CMD,
 	AGY_PRE_TOOL_CMD,
 	AGY_SESSION_START_CMD,
 	AGY_STOP_CMD,
@@ -450,8 +451,8 @@ test("codex hook translates PreToolUse and Stop using Codex CLI hook JSON", () =
 	expect(pushOut.decision).toBe("deny");
 	expect(pushOut.reason).toContain("blocked by plan");
 
-	// Subagent apply_patch targeting denied path -> decision: deny
-	const denyPatch = codexAdapter.handleHook?.(
+	// Subagent apply_patch targeting a protected path -> no pre-tool deny (protected paths are judged post-tool only)
+	const allowPatch = codexAdapter.handleHook?.(
 		"pre-tool",
 		JSON.stringify({
 			tool_name: "apply_patch",
@@ -461,10 +462,8 @@ test("codex hook translates PreToolUse and Stop using Codex CLI hook JSON", () =
 		sb.cfg,
 		sb.subEnv,
 	);
-	expect(denyPatch?.code).toBe(0);
-	const patchOut = JSON.parse(denyPatch?.stdout ?? "") as { decision: string; reason: string };
-	expect(patchOut.decision).toBe("deny");
-	expect(patchOut.reason).toContain("blocked by plan");
+	expect(allowPatch?.code).toBe(0);
+	expect(allowPatch?.stdout ?? "").not.toContain('"deny"');
 
 	// Stop under Main with open plan -> decision: block
 	const stopBlock = runHookCli(["codex", "stop"], sb.mainEnv, "{}");
@@ -531,6 +530,7 @@ test("installAgy upgrades legacy PreToolUse hook, wires flat Stop hook, and doct
 			UserPromptSubmit?: { type: string; command: string }[];
 			PreInvocation: { type: string; command: string }[];
 			PreToolUse: { matcher: string; hooks: { type: string; command: string }[] }[];
+			PostToolUse: { matcher: string; hooks: { type: string; command: string }[] }[];
 			Stop: { type: string; command: string }[];
 		};
 	};
@@ -546,12 +546,13 @@ test("installAgy upgrades legacy PreToolUse hook, wires flat Stop hook, and doct
 		UserPromptSubmit: [{ type: "command", command: "echo custom-user-prompt" }],
 		PreInvocation: [{ type: "command", command: AGY_USER_PROMPT_CMD }],
 		PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command: AGY_PRE_TOOL_CMD }] }],
+		PostToolUse: [{ matcher: "*", hooks: [{ type: "command", command: AGY_POST_TOOL_CMD }] }],
 		Stop: [{ type: "command", command: AGY_STOP_CMD }],
-	});
+		});
 
 	const afterDoc = doctorAgy(home, { PATH: binDir });
 	expect(afterDoc.problems).toEqual([]);
-	expect(afterDoc.ok).toHaveLength(5);
+	expect(afterDoc.ok).toHaveLength(6);
 });
 
 test("SessionStart hooks inject Main rules/queue summary and subagent repo rules across agy, claude, and codex", () => {

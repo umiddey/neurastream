@@ -188,7 +188,6 @@ function toolEvent(tool: string, input: Record<string, unknown>, agent: "main" |
 		agentId: agent === "main" ? "main" : "w1",
 		calls,
 		paths: [],
-		writes: [],
 		command: String(input.command ?? ""),
 	};
 }
@@ -335,12 +334,20 @@ console.log(JSON.stringify(out));
 	expect(reasonOf(out[3])).toBe("plan-guard: only Main may spawn subagents.");
 });
 
-test("6th counted change in the window: adapter blocks like the CLI; .md stays free; owner message resets", () => {
+test("6th counted change in the window: tool_result refuses and restores; .md stays free; owner message resets", () => {
 	fresh();
 	const aTs = join(TOY, "src/a.ts");
 	const script = `${REGISTER}
+const fs = await import("node:fs"); // dynamic here: this line runs inside the runtime-built bun -e child script, static imports cannot reach it
 const ctx = ${MAIN_CTX};
-const w = (i, p, c) => h["tool_call"]({ toolName: "write", input: { path: p, content: c }, toolCallId: "w" + i }, ctx);
+// One Main write as the adapter runs it: tool_call, the real write, then tool_result judges the change.
+const w = async (i, p, c) => {
+  const input = { path: p, content: c };
+  const pre = await h["tool_call"]({ toolName: "write", input, toolCallId: "w" + i }, ctx);
+  fs.writeFileSync(p, c);
+  const post = await h["tool_result"]({ toolName: "write", input, toolCallId: "w" + i, isError: false, content: [] }, ctx);
+  return { pre, post, onDisk: fs.readFileSync(p, "utf8") };
+};
 const out = [];
 for (let i = 0; i < 6; i++) out.push(await w(i, ${JSON.stringify(aTs)}, "v" + i));
 out.push(await w(99, ${JSON.stringify(join(TOY, "docs/note.md"))}, "x"));
@@ -349,23 +356,27 @@ out.push(await w(100, ${JSON.stringify(aTs)}, "after reset"));
 console.log(JSON.stringify(out));
 `;
 	const out = adapterRun(script);
-	// The edit window lives in the shared queue state, so the CLI comparison needs its own fresh
-	// sandbox (same fixture, same texts) to produce the same 0,0,0,0,0,block sequence.
-	fresh();
-	const writeMain = (path: string, content: string) => guardCli("pre-tool", toolEvent("write", { path, content }, "main"));
-	const results = Array.from({ length: 6 }, (_, i) => writeMain(aTs, `v${i}`));
-	expect(results.slice(0, 5).map(r => r.code)).toEqual([0, 0, 0, 0, 0]);
-	expect(fieldOf(out[2], "additionalContext")).toBe(results[2]!.d.inject);
-	expect(fieldOf(out[4], "additionalContext")).toBe(results[4]!.d.inject);
-	expect(isBlocked(out[5])).toBe(true);
-	expect(reasonOf(out[5])).toBe(results[5]!.d.reason);
-	expect(results[5]!.d.reason).toContain("Main already changed project files 5 times in this 15-minute window");
-	expect(out[6]).toBeUndefined(); // .md never counts
+	const texts = (x: unknown): string => ((fieldOf(x, "content") as { text?: string }[] | undefined) ?? []).map((p) => p.text ?? "").join("\n");
+	// Writes 0-4 count; the 3rd to 5th leave 2, 1 and 0 changes and carry a note on tool_result. Write 5 is the 6th counted change: refused and restored.
+	for (let i = 0; i < 6; i++) expect(fieldOf(out[i], "pre")).toBeUndefined();
+	expect(texts(fieldOf(out[0], "post"))).toBe("");
+	expect(texts(fieldOf(out[1], "post"))).toBe("");
+	expect(texts(fieldOf(out[2], "post"))).toContain("2 project-file change(s) left");
+	expect(texts(fieldOf(out[3], "post"))).toContain("1 project-file change(s) left");
+	expect(texts(fieldOf(out[4], "post"))).toContain("0 project-file change(s) left");
+	expect(fieldOf(out[5], "post")).toMatchObject({ isError: true });
+	expect(texts(fieldOf(out[5], "post"))).toContain("Main already changed project files 5 times in this 15-minute window");
+	expect(texts(fieldOf(out[5], "post"))).toContain("[rule main.edit-window]");
+	expect(fieldOf(out[5], "onDisk")).toBe("v4"); // the refused write is restored before the next call
+	expect(fieldOf(out[6], "pre")).toBeUndefined(); // .md never counts
+	expect(texts(fieldOf(out[6], "post"))).toBe("");
 	const injected = fieldOf(out[7], "message") as { customType?: unknown; display?: unknown; content?: unknown } | undefined;
 	expect(injected && typeof injected === "object" ? injected.customType : undefined).toBe("main-guard.queue");
 	expect(injected && typeof injected === "object" ? injected.display : undefined).toBe(false);
 	expect(typeof injected?.content === "string" && injected.content.includes(join(AGENT, "INDEX.md"))).toBe(true);
-	expect(out[8]).toBeUndefined(); // owner message reset the window
+	expect(fieldOf(out[8], "pre")).toBeUndefined();
+	expect(texts(fieldOf(out[8], "post"))).toBe(""); // owner message reset the window: 1 of 5 used
+	expect(fieldOf(out[8], "onDisk")).toBe("after reset");
 });
 
 test("call budget: warn at 90, refusal at 100, all counted in adapter memory", () => {

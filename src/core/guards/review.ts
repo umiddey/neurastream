@@ -289,18 +289,14 @@ function reviewShellProblem(command: string, cfg: Config): string | null {
 	return null;
 }
 
-/** P4f: a named review spawn may read, use todo, and edit only its own plan. Shell, spawn, cancel and MCP tools are denied; so are secret reads. */
+/** P4f: a named review spawn may read, use todo, and use the shell allow list. Its write and edit changes are judged after the call (changes.ts). Spawn, cancel and MCP tools are denied; so are secret reads. */
 export function reviewLockProblem(e: ToolEvent, cfg: Config, bound: HelperPlan | null): string | null {
 	if (bound?.role === "ambiguous") return `review lock: ${e.agentId} is bound to ${bound.plans.join(", ")} with a planner or review role; one role per name — Main stops this pane.`;
 	if (bound?.role !== "review") return null;
 	const plan = bound.plans[0];
 	if (!plan) return null;
 	const input = e.input ?? {};
-	if (cfg.guards.write_tools.includes(e.tool)) {
-		const writes = [...(e.writes ?? []), ...q.writeTargets(e.tool, input, e.cwd, cfg.paths, [])];
-		if (writes.length && writes.every(w => path.resolve(e.cwd, w) === path.resolve(plan))) return null;
-		return `review spawn ${e.agentId} may edit only its plan ${plan}.`;
-	}
+	if (cfg.guards.write_tools.includes(e.tool)) return null;
 	if (cfg.guards.read_tools.includes(e.tool) || e.tool === "todo") {
 		const reads = [...(e.paths ?? []), ...q.touchedPaths(e.tool, input, e.cwd)];
 		return reads.some(p => secretPath(p, cfg, e.cwd)) ? `review spawn ${e.agentId} may not read credentials or env files.` : null;

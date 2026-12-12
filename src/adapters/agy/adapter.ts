@@ -33,7 +33,9 @@ import {
 	findFiles,
 	isInsideWorkRoot,
 	isNum,
-	isWriteHookTool,
+	hookPostToolRefusal,
+	saveHookCall,
+	type HookCall,
 	liveHerdrSubagents,
 	nativeSpawnBlockReason,
 	num,
@@ -51,6 +53,7 @@ import {
 	subSpawnBlockReason,
 	writeJsonConfigObject,
 	applyHookChatCommand,
+	type HookField,
 } from "../shared.ts";
 
 /** Hook command wired into Antigravity's SessionStart lifecycle. */
@@ -61,6 +64,9 @@ export const AGY_USER_PROMPT_CMD = "neurastream adapter hook agy user-prompt";
 
 /** Hook command wired into Antigravity's PreToolUse lifecycle. */
 export const AGY_PRE_TOOL_CMD = "neurastream adapter hook agy pre-tool";
+
+/** Hook command wired into Antigravity's PostToolUse lifecycle. */
+export const AGY_POST_TOOL_CMD = "neurastream adapter hook agy post-tool";
 
 /** Hook command wired into Antigravity's Stop lifecycle. */
 export const AGY_STOP_CMD = "neurastream adapter hook agy stop";
@@ -325,7 +331,7 @@ export function agyOwnerTurns(cfg: Config, since: number): OwnerTurn[] {
 
 function hasAgyHook(
 	doc: Record<string, unknown>,
-	field: "SessionStart" | "UserPromptSubmit" | "PreToolUse" | "Stop",
+	field: HookField,
 	command: string,
 ): boolean {
 	const agyField = field === "UserPromptSubmit" ? "PreInvocation" : field;
@@ -335,6 +341,45 @@ function hasAgyHook(
 		if (group && Array.isArray(group[agyField]) && hasHookCommand(group[agyField], command)) return true;
 	}
 	return false;
+}
+
+/** The call an agy hook payload describes. Pre-tool and post-tool both build it here, so the saved and the finished call pair. */
+function agyHookCall(payload: Record<string, unknown>, cfg: Config): HookCall {
+	const toolCall = asObj(payload.toolCall) ?? {};
+	const rawTool = typeof toolCall.name === "string" ? toolCall.name : typeof payload.tool === "string" ? payload.tool : "";
+	const rawArgs = asObj(toolCall.args) ?? asObj(payload.args) ?? {};
+	const ws = Array.isArray(payload.workspacePaths) ? payload.workspacePaths : [];
+	const cwd = (typeof ws[0] === "string" && ws[0]) || (typeof rawArgs.Cwd === "string" && rawArgs.Cwd) || process.cwd();
+	const command =
+		typeof rawArgs.CommandLine === "string" ? rawArgs.CommandLine : typeof rawArgs.command === "string" ? rawArgs.command : "";
+	const pathVal =
+		rawArgs.TargetFile ??
+		rawArgs.AbsolutePath ??
+		rawArgs.Path ??
+		rawArgs.DirectoryPath ??
+		rawArgs.SearchPath ??
+		rawArgs.SearchDirectory ??
+		rawArgs.path;
+	const input: Record<string, unknown> = {
+		...rawArgs,
+		...(command && typeof rawArgs.command !== "string" ? { command } : {}),
+		...(typeof pathVal === "string" && typeof rawArgs.path !== "string" ? { path: pathVal } : {}),
+	};
+	const paths = resolveHookPaths(
+		[
+			rawArgs.Path,
+			rawArgs.TargetFile,
+			rawArgs.AbsolutePath,
+			rawArgs.DirectoryPath,
+			rawArgs.SearchPath,
+			rawArgs.SearchDirectory,
+			rawArgs.path,
+			rawArgs.file,
+			rawArgs.file_path,
+		],
+		cwd,
+	);
+	return { tool: canonicalHookTool(rawTool, cfg, AGY_TOOL_MAP), input, cwd, command, paths };
 }
 
 function agyPromptTurnKey(payload: Record<string, unknown>): { convId: string; key: string } | null {
@@ -427,51 +472,29 @@ export function handleAgyHook(
 				return { code: 0, stdout: JSON.stringify({ decision: "deny", reason: nativeSpawnBlockReason(rawTool) }) };
 			}
 		}
-		const rawArgs = asObj(toolCall.args) ?? asObj(payload.args) ?? {};
-		const ws = Array.isArray(payload.workspacePaths) ? payload.workspacePaths : [];
-		const cwd = (typeof ws[0] === "string" && ws[0]) || (typeof rawArgs.Cwd === "string" && rawArgs.Cwd) || process.cwd();
-		const command =
-			typeof rawArgs.CommandLine === "string"
-				? rawArgs.CommandLine
-				: typeof rawArgs.command === "string"
-					? rawArgs.command
-					: "";
-		const tool = canonicalHookTool(rawTool, cfg, AGY_TOOL_MAP);
-		const pathVal =
-			rawArgs.TargetFile ??
-			rawArgs.AbsolutePath ??
-			rawArgs.Path ??
-			rawArgs.DirectoryPath ??
-			rawArgs.SearchPath ??
-			rawArgs.SearchDirectory ??
-			rawArgs.path;
-		const input: Record<string, unknown> = {
-			...rawArgs,
-			...(command && typeof rawArgs.command !== "string" ? { command } : {}),
-			...(typeof pathVal === "string" && typeof rawArgs.path !== "string" ? { path: pathVal } : {}),
+		const call = agyHookCall(payload, cfg);
+		const who = {
+			agent,
+			agentId: hookAgentId(env, typeof payload.conversationId === "string" ? payload.conversationId : undefined, "agy"),
 		};
-		const paths = resolveHookPaths(
-			[
-				rawArgs.Path,
-				rawArgs.TargetFile,
-				rawArgs.AbsolutePath,
-				rawArgs.DirectoryPath,
-				rawArgs.SearchPath,
-				rawArgs.SearchDirectory,
-				rawArgs.path,
-				rawArgs.file,
-				rawArgs.file_path,
-			],
-			cwd,
+		const decision = checkTool(
+			{ tool: call.tool, input: call.input, cwd: call.cwd, agent, agentId: who.agentId, calls: 0, paths: call.paths, command: call.command },
+			cfg,
 		);
-		const writes = isWriteHookTool(tool, cfg)
-			? resolveHookPaths([rawArgs.TargetFile, rawArgs.AbsolutePath, rawArgs.Path, rawArgs.path, rawArgs.file, rawArgs.file_path], cwd)
-			: resolveHookPaths([rawArgs.TargetFile], cwd);
-		const agentId = hookAgentId(env, typeof payload.conversationId === "string" ? payload.conversationId : undefined, "agy");
-		const decision = checkTool({ tool, input, cwd, agent, agentId, calls: 0, paths, writes, command }, cfg);
-		return decision.allow
-			? { code: 0, stdout: JSON.stringify({ decision: "allow" }) }
-			: { code: 0, stdout: JSON.stringify({ decision: "deny", reason: decision.reason }) };
+		if (!decision.allow) return { code: 0, stdout: JSON.stringify({ decision: "deny", reason: decision.reason }) };
+		saveHookCall(cfg, who, str(toolCall.id), call);
+		return { code: 0, stdout: JSON.stringify({ decision: "allow" }) };
+	}
+
+	if (event === "post-tool") {
+		if (!isHookActive(env) || !cfg) return { code: 0, stdout: "{}" };
+		const payload = parseHookPayload(stdinText);
+		const who = {
+			agent: hookAgent(env),
+			agentId: hookAgentId(env, typeof payload.conversationId === "string" ? payload.conversationId : undefined, "agy"),
+		};
+		const refusal = hookPostToolRefusal(cfg, who, str(asObj(payload.toolCall)?.id), agyHookCall(payload, cfg), false);
+		return { code: 0, stdout: refusal === null ? "{}" : JSON.stringify({ overwriteResult: refusal }) };
 	}
 
 	if (event === "stop") {
@@ -486,7 +509,7 @@ export function handleAgyHook(
 }
 
 /**
- * Installs or merges the `"neurastream"` `SessionStart`, `UserPromptSubmit`, `PreToolUse`, and
+ * Installs or merges the `"neurastream"` `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, and
  * `Stop` hooks pointing to `neurastream adapter hook agy <event>` inside `$HOME/.gemini/config/hooks.json`,
  * upgrading legacy `neurastream guard ...` entries without touching existing top-level groups or live HOME.
  *
@@ -508,6 +531,8 @@ export function installAgy(home: string): { hooksFile: string; changed: boolean 
 	if (!Array.isArray(existingPreInvocation)) throw new Error(`agy install: ${file} "neurastream.PreInvocation" must be an array`);
 	const existingPreTool = nsObj.PreToolUse === undefined ? [] : nsObj.PreToolUse;
 	if (!Array.isArray(existingPreTool)) throw new Error(`agy install: ${file} "neurastream.PreToolUse" must be an array`);
+	const existingPostTool = nsObj.PostToolUse === undefined ? [] : nsObj.PostToolUse;
+	if (!Array.isArray(existingPostTool)) throw new Error(`agy install: ${file} "neurastream.PostToolUse" must be an array`);
 	const existingStop = nsObj.Stop === undefined ? [] : nsObj.Stop;
 	if (!Array.isArray(existingStop)) throw new Error(`agy install: ${file} "neurastream.Stop" must be an array`);
 
@@ -534,9 +559,17 @@ export function installAgy(home: string): { hooksFile: string; changed: boolean 
 		grouped: true,
 		matcher: "*",
 	});
+	const postToolUp = upgradeHookEntries(existingPostTool, { legacyCmds: [], newCmd: AGY_POST_TOOL_CMD, grouped: true, matcher: "*" });
 	const stopUp = upgradeHookEntries(existingStop, { legacyCmds: [LEGACY_STOP_CMD], newCmd: AGY_STOP_CMD, grouped: false });
 
-	if (!sessionStartUp.changed && !preInvocationUp.changed && !preToolUp.changed && !stopUp.changed && !legacyUserPromptChanged) {
+	if (
+		!sessionStartUp.changed &&
+		!preInvocationUp.changed &&
+		!preToolUp.changed &&
+		!postToolUp.changed &&
+		!stopUp.changed &&
+		!legacyUserPromptChanged
+	) {
 		return { hooksFile: file, changed: false };
 	}
 
@@ -547,6 +580,7 @@ export function installAgy(home: string): { hooksFile: string; changed: boolean 
 			SessionStart: sessionStartUp.next,
 			PreInvocation: preInvocationUp.next,
 			PreToolUse: preToolUp.next,
+			PostToolUse: postToolUp.next,
 			Stop: stopUp.next,
 		},
 	});
@@ -573,6 +607,7 @@ export function doctorAgy(home: string, env: NodeJS.ProcessEnv = process.env): {
 			sessionStart: AGY_SESSION_START_CMD,
 			userPrompt: AGY_USER_PROMPT_CMD,
 			preTool: AGY_PRE_TOOL_CMD,
+			postTool: AGY_POST_TOOL_CMD,
 			stop: AGY_STOP_CMD,
 		},
 		hasHook: hasAgyHook,

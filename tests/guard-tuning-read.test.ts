@@ -31,17 +31,16 @@ afterAll(() => {
 	rmSync(ROOT, { recursive: true, force: true });
 });
 
-// A main write to a plan by a relative path: refused under tool.relative-plan, a non-pinned id.
-function relativePlanWrite(): ToolEvent {
+// A main sed -i on a plan through bash: refused under tool.shell-plan, a non-pinned id.
+function shellPlanWrite(): ToolEvent {
 	return {
-		tool: "write",
-		input: { path: "docs/plans/20261110_1746_scratch.md", content: "" },
+		tool: "bash",
+		input: { command: "sed -i 's/a/b/' docs/plans/20261110_1746_scratch.md" },
 		cwd: HOME,
 		agent: "main",
 		agentId: "MAIN",
 		calls: 0,
 		paths: [],
-		writes: [],
 		command: "",
 		runningJobs: [],
 	};
@@ -50,41 +49,41 @@ function relativePlanWrite(): ToolEvent {
 // A protected guard file write: refused under tool.protected, which is pinned.
 function protectedWrite(): ToolEvent {
 	const path = cfg.paths.unlock;
-	return { ...relativePlanWrite(), input: { path, content: "" }, cwd: HOME, paths: [path], writes: [path] };
+	return { ...shellPlanWrite(), tool: "write", input: { path, content: "" }, cwd: HOME, paths: [path] };
 }
 
 function levelsWith(rules: RuleLevels["rules"]): void {
 	writeLevels(cfg, { rules });
 }
 
-const RELATIVE = "tool.relative-plan";
+const RELATIVE = "tool.shell-plan";
 const entry = (level: "block" | "tell" | "off") => ({ level, date: "2026-11-10" });
 
 test("tuning.guards is off by default, and a refusal is unchanged even when its id is at tell", () => {
 	expect(cfg.tuning.guards).toBe(false);
 	levelsWith({ [RELATIVE]: entry("tell") });
-	const d = checkTool(relativePlanWrite(), cfg);
+	const d = checkTool(shellPlanWrite(), cfg);
 	expect(d.allow).toBe(false);
 	expect(d.reason.endsWith(` [rule ${RELATIVE}]`)).toBe(true);
 });
 
 test("tuning.guards on, id at tell: allowed, and the refusal reason is kept", () => {
 	levelsWith({ [RELATIVE]: entry("tell") });
-	const d = checkTool(relativePlanWrite(), on);
+	const d = checkTool(shellPlanWrite(), on);
 	expect(d.allow).toBe(true);
-	expect(d.reason).toContain("use the absolute plan path");
+	expect(d.reason).toContain("is a plan file");
 });
 
 test("tuning.guards on, id at off: allowed with an empty reason", () => {
 	levelsWith({ [RELATIVE]: entry("off") });
-	const d = checkTool(relativePlanWrite(), on);
+	const d = checkTool(shellPlanWrite(), on);
 	expect(d.allow).toBe(true);
 	expect(d.reason).toBe("");
 });
 
 test("tuning.guards on, id unset: still blocked", () => {
 	levelsWith({});
-	const d = checkTool(relativePlanWrite(), on);
+	const d = checkTool(shellPlanWrite(), on);
 	expect(d.allow).toBe(false);
 });
 
@@ -97,6 +96,6 @@ test("tuning.guards on, pinned id at tell: still blocked", () => {
 test("tuning.guards on, corrupt levels file: every id blocks", () => {
 	mkdirSync(cfg.paths.queue_state, { recursive: true });
 	writeFileSync(join(cfg.paths.queue_state, "rule-levels.json"), "{ not json");
-	const d = checkTool(relativePlanWrite(), on);
+	const d = checkTool(shellPlanWrite(), on);
 	expect(d.allow).toBe(false);
 });

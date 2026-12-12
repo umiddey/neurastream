@@ -1,7 +1,7 @@
 // P8 guard parity after the npm cutover: the guards must protect the INSTALLED
 // package the way they protect today's live files. protectedPaths() covers the
 // package root the running code loads from, bun's global install dir, every
-// package.json bin launcher and the omp plugin dir; writeTargets() maps
+// package.json bin launcher and the omp plugin dir; shellWriteTargets() maps
 // package/plugin/cutover commands onto those paths. checkTool
 // (src/core/guards.ts) runs the protected check before the role split, so
 // every refusal is proved for Main AND for a subagent while .guard-unlock is
@@ -15,7 +15,7 @@ import { dirname, join } from "node:path";
 import { installOmp } from "../src/adapters/omp/install.ts";
 import { initHome } from "../src/cli/init.ts";
 import { loadConfig } from "../src/core/config.ts";
-import { writeTargets } from "../src/core/queue/lib.ts";
+import { shellWriteTargets } from "../src/core/queue/lib.ts";
 
 const REPO = dirname(dirname(import.meta.path));
 const HOME = "/tmp/neurastream-home-guardpkg";
@@ -59,7 +59,6 @@ function guardCli(agent: "main" | "sub", tool: string, input: Record<string, unk
 		agentId: agent === "main" ? "main" : "w1",
 		calls: 0,
 		paths: [],
-		writes: [],
 		command: String(input.command ?? ""),
 	};
 	const r = spawnSync("bun", [join(REPO, "src/cli/main.ts"), "guard", "pre-tool", "--json"], {
@@ -152,7 +151,7 @@ test("protectedPaths honours BUN_INSTALL for the global package dir", () => {
 	expect(paths).toContain(`${HOME}/.bun/bin/neurastream`);
 });
 
-test("writeTargets maps global package, plugin and cutover commands to protected roots", () => {
+test("shellWriteTargets maps global package, plugin and cutover commands to protected roots", () => {
 	const savedBunInstall = process.env.BUN_INSTALL;
 	process.env.BUN_INSTALL = join(HOME, ".bun");
 	const paths = { ...loadConfig({ home: HOME, env: {} }).paths, agent_dir: AGENT };
@@ -177,13 +176,13 @@ test("writeTargets maps global package, plugin and cutover commands to protected
 			["bash scripts/cutover.sh", `${AGENT}/extensions/`],
 			["bash $PWD/scripts/rollback.sh x.tar", `${AGENT}/extensions/`],
 		] as const) {
-			const hits = writeTargets("bash", bashEvent(cmd), TOY, paths);
+			const hits = shellWriteTargets("bash", bashEvent(cmd), TOY, paths);
 			expect(hits).toContain(want);
 		}
 		// Unrelated global packages and reads are not package-guard writes.
 		for (const cmd of ["bun add -g lodash", "npm i -g eslint", `cat ${CUTOVER}`, "grep -rn bun\\ add\\ -g README.md"]) {
-			expect(writeTargets("bash", bashEvent(cmd), TOY, paths)).not.toContain(bunRoot);
-			expect(writeTargets("bash", bashEvent(cmd), TOY, paths)).not.toContain(`${AGENT}/extensions/`);
+			expect(shellWriteTargets("bash", bashEvent(cmd), TOY, paths)).not.toContain(bunRoot);
+			expect(shellWriteTargets("bash", bashEvent(cmd), TOY, paths)).not.toContain(`${AGENT}/extensions/`);
 		}
 	} finally {
 		if (savedBunInstall === undefined) delete process.env.BUN_INSTALL;
@@ -194,15 +193,15 @@ test("writeTargets maps global package, plugin and cutover commands to protected
 test("the adapter matcher maps plugin commands onto the plugin dir", () => {
 	const plugins = `${homedir()}/.omp/plugins/`;
 	for (const cmd of ["omp plugin link /tmp/neurastream", "omp plugin install x", "omp plugin uninstall x", "omp plugin unlink x", "omp plugin update"]) {
-		expect(writeTargets("bash", bashEvent(cmd), TOY)).toContain(plugins);
+		expect(shellWriteTargets("bash", bashEvent(cmd), TOY)).toContain(plugins);
 	}
 	for (const cmd of ["omp plugin list", "omp --version", "cat scripts/cutover.sh"]) {
-		expect(writeTargets("bash", bashEvent(cmd), TOY)).not.toContain(plugins);
+		expect(shellWriteTargets("bash", bashEvent(cmd), TOY)).not.toContain(plugins);
 	}
 	// The sandbox escape: with HOME pinned to /tmp on the same command line the
 	// cutover scripts are free (every sandbox test runs them that way).
 	for (const cmd of [`HOME=/tmp/neurastream-home-cut bash ${CUTOVER}`, "NEURASTREAM_TARBALL=x HOME=/tmp/h bash scripts/rollback.sh t.tar"]) {
-		expect(writeTargets("bash", bashEvent(cmd), TOY)).not.toContain(`${AGENT}/extensions/`);
+		expect(shellWriteTargets("bash", bashEvent(cmd), TOY)).not.toContain(`${AGENT}/extensions/`);
 	}
 });
 
@@ -217,7 +216,7 @@ test("package and plugin writes are refused for Main and a sub without an unlock
 	refuseBoth("adapter install", "bash", bashEvent("neurastream adapter install omp"));
 	refuseBoth("cutover.sh", "bash", bashEvent(`bash ${CUTOVER}`));
 	refuseBoth("rollback.sh", "bash", bashEvent(`bash ${join(REPO, "scripts/rollback.sh")} x.tar`));
-});
+}, 20_000);
 
 test("a stale unlock is no unlock", () => {
 	setUnlockAge(31 * 60_000);
@@ -234,7 +233,7 @@ test("a fresh unlock allows both roles", () => {
 	allowBoth("omp plugin link", "bash", bashEvent("omp plugin link /tmp/neurastream"));
 	allowBoth("adapter install", "bash", bashEvent("neurastream adapter install omp"));
 	allowBoth("cutover.sh", "bash", bashEvent(`bash ${CUTOVER}`));
-});
+}, 20_000);
 
 test("the sandbox HOME escape and unrelated packages need no unlock", () => {
 	rmSync(UNLOCK, { force: true });

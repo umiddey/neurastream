@@ -220,7 +220,7 @@ test("delegated: the planner sub's brief-named NEW plan with its Planner header 
 	// The approved spawn binds the role; the create then passes the pre-tool seam (a new plan file
 	// is invisible to the indexed gates) and the plan-edit seam (header + no Main-only lines).
 	expect(bindPlanner("PlannerGlm", plan)).toBeNull();
-	const pre = checkTool({ tool: "write", input: { path: plan, content }, cwd: root, agent: "sub", agentId: "PlannerGlm", calls: 0, paths: [], writes: [], command: "" }, cfg);
+	const pre = checkTool({ tool: "write", input: { path: plan, content }, cwd: root, agent: "sub", agentId: "PlannerGlm", calls: 0, paths: [], command: "" }, cfg);
 	expect(pre.allow).toBe(true);
 	const d = checkPlanEdit({ path: plan, before: "", after: content, agent: "sub", agentId: "PlannerGlm" }, cfg);
 	expect(d.allow).toBe(true);
@@ -234,12 +234,12 @@ test("delegated: the named review spawn may write its own plan's verdict, anyone
 	writeFileSync(join(cfg.paths.queue_state, "review-spawns.json"), JSON.stringify({ revPunch: { plan, text: "", hash: "x", verdicts: 0, at: nowSec() } }));
 	writeFileSync(join(cfg.paths.queue_state, "staffing.json"), JSON.stringify({ [plan]: { names: ["revPunch"], at: 1, roles: { revPunch: "review" } } }));
 	const line = "- 2026-11-02 23:40 revPunch: PLAN REVIEW: PASS — redundant: none — inefficient: none — insecure: none\n";
-	const pre = checkTool({ tool: "edit", input: { path: plan, old_string: "## Progress\n", new_string: `## Progress\n${line}` }, cwd: root, agent: "sub", agentId: "revPunch", calls: 0, paths: [], writes: [], command: "" }, cfg);
+	const pre = checkTool({ tool: "edit", input: { path: plan, old_string: "## Progress\n", new_string: `## Progress\n${line}` }, cwd: root, agent: "sub", agentId: "revPunch", calls: 0, paths: [], command: "" }, cfg);
 	expect(pre.allow).toBe(true);
 	// The exemption is that one spawn on that one plan: a different reviewer is still refused.
-	const other = checkTool({ tool: "write", input: { path: plan, content: "# Other\n" }, cwd: root, agent: "sub", agentId: "revOther", calls: 0, paths: [], writes: [], command: "" }, cfg);
+	const other = checkPlanEdit({ path: plan, before: "## Progress\n", after: "# Other\n", agent: "sub", agentId: "revOther" }, cfg);
 	expect(other.allow).toBe(false);
-	expect(other.reason).toContain("planner is delegated");
+	expect(other.reason).toContain("outside your progress entries");
 });
 
 // Punch list (plan 20261102_2315): Main keeps two zones of the plan text in delegated mode — a
@@ -294,10 +294,9 @@ test("delegated: the planner sub writing a DIFFERENT plan path is refused", () =
 	const named = planPath("immediate/20261102_1801_planner_work.md");
 	const other = planPath("20261102_1802_someone_elses.md");
 	expect(bindPlanner("PlannerGlm", named)).toBeNull();
-	const pre = checkTool({ tool: "write", input: { path: other, content: "# Other\n" }, cwd: root, agent: "sub", agentId: "PlannerGlm", calls: 0, paths: [], writes: [], command: "" }, cfg);
+	const pre = checkPlanEdit({ path: other, before: "", after: "# Other\n", agent: "sub", agentId: "PlannerGlm" }, cfg);
 	expect(pre.allow).toBe(false);
-	expect(pre.reason).toContain("planner is delegated");
-	expect(pre.reason).toContain(named);
+	expect(pre.reason).toContain("outside your progress entries");
 });
 
 test("delegated: the planner sub editing a Main-only line is refused", () => {
@@ -314,10 +313,9 @@ test("delegated: the planner sub editing a Main-only line is refused", () => {
 test("delegated: a sub WITHOUT a Planner-role brief writing any new plan file is refused", () => {
 	writePlannerFile("delegated");
 	const plan = planPath("20261102_1803_smuggled.md");
-	const pre = checkTool({ tool: "write", input: { path: plan, content: "# Smuggled\n" }, cwd: root, agent: "sub", agentId: "HelperOne", calls: 0, paths: [], writes: [], command: "" }, cfg);
+	const pre = checkPlanEdit({ path: plan, before: "", after: "# Smuggled\n", agent: "sub", agentId: "HelperOne" }, cfg);
 	expect(pre.allow).toBe(false);
-	expect(pre.reason).toContain("planner is delegated");
-	expect(pre.reason).toContain("yours: none");
+	expect(pre.reason).toContain("outside your progress entries");
 });
 
 test("mode main: a task brief with a Planner-role line is refused at spawn", () => {
@@ -479,9 +477,6 @@ test("(j) delegated: a suffixed spawn name bound to nothing is refused at the to
 	const after = before.replace("P1 research", "P1 research and more");
 	mkdirSync(cfg.paths.queue_state, { recursive: true });
 	writeFileSync(join(cfg.paths.queue_state, "staffing.json"), JSON.stringify({ [plan]: { names: ["gfr"], at: 1, roles: { gfr: "planner" } } }));
-	const pre = checkTool({ tool: "edit", input: { path: plan, old_string: "P1 research", new_string: "P1 research and more" }, cwd: root, agent: "sub", agentId: "gfr-7", calls: 0, paths: [], writes: [], command: "" }, cfg);
-	expect(pre.allow).toBe(false);
-	expect(pre.reason).toContain("yours: none");
 	const d = checkPlanEdit({ path: plan, before, after, agent: "sub", agentId: "gfr-7" }, cfg);
 	expect(d.allow).toBe(false);
 	expect(d.restore?.text).toBe(before);
@@ -500,7 +495,6 @@ const editOf = (plan: string, agentId: string, oldString: string, newString: str
 	agentId,
 	calls: 0,
 	paths: [],
-	writes: [],
 	command: "",
 });
 function staff(plan: string, roles: Record<string, string>): void {

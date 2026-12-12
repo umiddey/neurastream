@@ -93,7 +93,6 @@ function subToolEvent(tool: string, input: Record<string, unknown>): ToolEvent {
 		agentId: "worker-1",
 		calls: 0,
 		paths: [],
-		writes: [],
 		command: typeof input.command === "string" ? input.command : "",
 	};
 }

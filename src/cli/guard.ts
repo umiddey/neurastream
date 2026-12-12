@@ -2,13 +2,12 @@
 // can run a hook command. Stdin is the event JSON, stdout one Decision JSON, exit 0 when allowed
 // and 2 when refused (same code a blocker uses).
 
-import type { Decision, InjectEvent, PlanEditEvent, SpawnEvent, StopEvent, ToolEvent } from "../core/adapter.ts";
+import { GUARD_EVENTS, type Decision, type InjectEvent, type PlanEditEvent, type SpawnEvent, type StopEvent, type ToolEvent } from "../core/adapter.ts";
 import { plannerPin, verifyPlannerMode } from "../core/autonomy.ts";
 import { ConfigError, loadConfig } from "../core/config.ts";
 import { checkPlanEdit, checkSpawn, checkStop, checkTool, checkInject } from "../core/guards.ts";
 import type { Config } from "../core/config.ts";
-
-export const GUARD_EVENTS = ["pre-tool", "prompt", "inject", "spawn", "plan-edit", "stop"] as const;
+import { postTool, saveCall } from "../core/guards/changes.ts";
 
 export const GUARD_USAGE =
 	`usage: neurastream guard <event> --json  (events: ${GUARD_EVENTS.join(", ")}; event JSON on stdin)`;
@@ -42,7 +41,6 @@ function toolEvent(p: Record<string, unknown>): ToolEvent {
 		agentId: asString(p.agentId, "main"),
 		calls: asNumber(p.calls),
 		paths: asStringList(p.paths),
-		writes: asStringList(p.writes),
 		command: asString(p.command),
 		...(p.runningJobs === undefined ? {} : { runningJobs: asStringList(p.runningJobs) }),
 	};
@@ -50,8 +48,19 @@ function toolEvent(p: Record<string, unknown>): ToolEvent {
 
 function decide(event: string, p: Record<string, unknown>, cfg: Config): Decision {
 	switch (event) {
-		case "pre-tool":
-			return checkTool(toolEvent(p), cfg);
+		case "pre-tool": {
+			const e = toolEvent(p);
+			const d = checkTool(e, cfg);
+			// Saved before the call runs, as the omp adapter does, so post-tool judges a CLI-paired call.
+			if (d.allow) saveCall(cfg.paths.queue_state, { agent: e.agent, agentId: e.agentId }, asString(p.callId) || undefined, e.tool, e.input, e.cwd, cfg, e.calls);
+			return d;
+		}
+		case "post-tool": {
+			const j = postTool(cfg.paths.queue_state, { agent: asAgent(p.agent), agentId: asString(p.agentId, "main") }, asString(p.callId) || undefined, asString(p.tool), asObject(p.input), asString(p.cwd), cfg, p.failed === true);
+			if (j && j.reasons.length > 0) return { allow: false, reason: j.reasons.join("\n\n") };
+			if (j && j.notes.length > 0) return { allow: true, reason: j.notes.join("\n\n") };
+			return { allow: true, reason: j ? "post-tool: allowed" : "post-tool: no saved state for this call" };
+		}
 		case "prompt":
 		case "inject": {
 			// Core calls the message text "inject" (the protocol word "prompt" is a reserved token

@@ -4,12 +4,14 @@
 // it; the caller's QUEUE_* env is restored afterAll).
 
 import { afterAll, beforeEach, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Config } from "../src/core/config.ts";
 import { ConfigError, loadConfig } from "../src/core/config.ts";
 import { chatGo, chatTier, currentTier, goFile, takeGo, tierFile } from "../src/core/autonomy.ts";
+import { postTool, saveCall } from "../src/core/guards.ts";
 
 const roots: string[] = [];
 const queueEnvBefore = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith("QUEUE_")));
@@ -220,7 +222,7 @@ import type { Plan } from "../src/core/queue/lib.ts";
 const NOW = 1760000000;
 
 function mainEvent(tool: string, input: Record<string, unknown>): ToolEvent {
-	return { tool, input, cwd: repo, agent: "main", agentId: "main", calls: 0, paths: [], writes: [], command: String(input?.command ?? "") };
+	return { tool, input, cwd: repo, agent: "main", agentId: "main", calls: 0, paths: [], command: String(input?.command ?? "") };
 }
 
 /** A change Main is allowed to make (a scratch file in the repo), counted by the edit window. */
@@ -261,22 +263,39 @@ function planAt(file: string, status: "open" | "complete" = "open"): Plan {
 const HIGH = () => join(repo, "docs/plans/20261020_0100_high.md");
 const LOW = () => join(repo, "docs/plans/20261020_0102_low.md");
 
+/** The edit window is judged after the change lands: a real git worktree with one commit, so changes are seen. */
+function initGitRepo(): void {
+	execFileSync("git", ["init", "-q", repo]);
+	execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "init"]);
+}
+
+const main = { agent: "main" as const, agentId: "main" };
+
+/** One Main edit as the adapter runs it: save before, write the file, judge after. Returns the judgement's reasons. */
+function postEdit(n: number): string[] {
+	const f = join(repo, `scratch-${n}.ts`);
+	const input = { path: f, content: "export const a = 2;\n" };
+	saveCall(cfg.paths.queue_state, main, `edit-${n}`, "write", input, repo, cfg, 0);
+	writeFileSync(f, "export const a = 2;\n");
+	return postTool(cfg.paths.queue_state, main, `edit-${n}`, "write", input, repo, cfg, false)?.reasons ?? [];
+}
+
 test("tier strict caps Main's changes at autonomy.strict_edit_limit and names the tier", () => {
+	initGitRepo();
 	setTier("strict");
-	for (let i = 1; i <= 2; i++) expect(checkTool(editCall(i), cfg).allow).toBe(true);
-	const d = checkTool(editCall(3), cfg);
-	expect(d.allow).toBe(false);
-	expect(d.reason).toContain("tier strict");
-	expect(d.reason).toContain("autonomy.strict_edit_limit 2");
+	for (let i = 1; i <= 2; i++) expect(postEdit(i)).toEqual([]);
+	const why = postEdit(3).join("\n");
+	expect(why).toContain("tier strict");
+	expect(why).toContain("autonomy.strict_edit_limit 2");
 });
 
 test("tier opinionated keeps today's cap of guards.main_edit_limit", () => {
+	initGitRepo();
 	setTier("opinionated");
-	for (let i = 1; i <= 5; i++) expect(checkTool(editCall(i), cfg).allow).toBe(true);
-	const d = checkTool(editCall(6), cfg);
-	expect(d.allow).toBe(false);
-	expect(d.reason).toContain("tier opinionated");
-	expect(d.reason).toContain("owner limit 5");
+	for (let i = 1; i <= 5; i++) expect(postEdit(i)).toEqual([]);
+	const why = postEdit(6).join("\n");
+	expect(why).toContain("tier opinionated");
+	expect(why).toContain("owner limit 5");
 });
 
 test("tier full has no edit cap and no warning inject", () => {

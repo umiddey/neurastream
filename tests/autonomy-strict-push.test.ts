@@ -60,7 +60,7 @@ guards:
 });
 
 function mainEvent(tool: string, input: Record<string, unknown>): ToolEvent {
-	return { tool, input, cwd: repo, agent: "main", agentId: "main", calls: 0, paths: [], writes: [], command: String(input?.command ?? "") };
+	return { tool, input, cwd: repo, agent: "main", agentId: "main", calls: 0, paths: [], command: String(input?.command ?? "") };
 }
 
 test("tier strict refuses Main's git push without the approve phrase", () => {

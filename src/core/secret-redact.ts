@@ -68,6 +68,9 @@ const GENERIC_RULE: Rule = {
 	keep: 3,
 };
 
+/** What the read tool prints for a hidden value; its prefix is what a guard looks for (changes.ts). */
+export const PLACEHOLDER = "[REDACTED:";
+
 /** The external proxy that can sit on the wire as a second net (plan 20261025_2204, P3). */
 export const PROXY_BIN = "secretgate";
 
@@ -131,7 +134,7 @@ function applyRule(text: string, rule: Rule, counts: Map<string, number>): strin
 			.map(g => (typeof g === "string" ? g : ""))
 			.join("");
 		bump(counts, rule.type);
-		return `${prefix}[REDACTED:${rule.type}]`;
+		return `${prefix}${PLACEHOLDER}${rule.type}]`;
 	});
 }
 

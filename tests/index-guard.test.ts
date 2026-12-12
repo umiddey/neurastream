@@ -143,7 +143,7 @@ test("(c) after any writeIndex the file is 0444 and a plain writeFileSync throws
 });
 
 function toolEvent(s: Sandbox, tool: string, input: Record<string, unknown>, writes: string[]): ToolEvent {
-	return { tool, input, cwd: s.toy, agent: "main", agentId: "main", calls: 1, paths: writes, writes, command: "" };
+	return { tool, input, cwd: s.toy, agent: "main", agentId: "main", calls: 1, paths: writes, command: "" };
 }
 
 test("(d) checkTool refuses Main's write/edit/bash on the index path; the owner unlock allows it", () => {

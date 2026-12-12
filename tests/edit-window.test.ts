@@ -1,8 +1,9 @@
+import { execFileSync } from "node:child_process";
 import { afterAll, beforeEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkTool, readWindow, revertMainEdit, writeWindow } from "../src/core/guards.ts";
+import { checkTool, postTool, readWindow, saveCall, writeWindow } from "../src/core/guards.ts";
 import type { Config } from "../src/core/config.ts";
 import { loadConfig } from "../src/core/config.ts";
 import { changesFiles } from "../src/core/queue/lib.ts";
@@ -30,7 +31,11 @@ beforeEach(() => {
   mkdirSync(agent, { recursive: true });
   mkdirSync(state, { recursive: true });
   mkdirSync(join(repo, "src"), { recursive: true });
+  execFileSync("git", ["init", "-q", repo]);
   writeFileSync(join(repo, "src/code.ts"), "export const a = 1;\n");
+  // A real worktree has a commit: with no commit, a bash-created file in an untracked dir is never seen.
+  execFileSync("git", ["-C", repo, "add", "-A"]);
+  execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "init"]);
   writeFileSync(join(agent, "INDEX.md"), "");
   const configFile = join(root, ".config/neurastream/config.yml");
   mkdirSync(join(root, ".config/neurastream"), { recursive: true });
@@ -61,6 +66,8 @@ guards:
   writeWindow({ used: [], windowStart: 0, mainCalls: 0 }, cfg.paths);
 });
 
+const main = { agent: "main" as const, agentId: "main" };
+
 const mainEvent = (tool: string, input: Record<string, unknown>) => ({
   tool,
   input,
@@ -69,9 +76,15 @@ const mainEvent = (tool: string, input: Record<string, unknown>) => ({
   agentId: "main",
   calls: 0,
   paths: [],
-  writes: [],
   command: String(input?.command ?? ""),
 });
+
+/** One Main call as the adapter runs it: save before, change files, judge after. */
+function runMainCall(id: string, tool: string, input: Record<string, unknown>, change: () => void, failed = false) {
+  saveCall(state, main, id, tool, input, repo, cfg, 0);
+  change();
+  return postTool(state, main, id, tool, input, repo, cfg, failed);
+}
 
 test("(a) a guard-denied call does not count", () => {
   // A shell write to a plan file is refused for Main by checkTool (must use edit or write tool)
@@ -86,19 +99,16 @@ test("(a) a guard-denied call does not count", () => {
 test("(b) a failed edit (tool result is an error) does not count", () => {
   const target = join(repo, "src/code.ts");
   const editInput = { path: target, input: `[${target}#1234]\nPUT 1:=1:\n+broken\n` };
-  const d = checkTool(mainEvent("edit", editInput), cfg);
-  expect(d.allow).toBe(true);
-  expect(readWindow(cfg.paths).used.length).toBe(1);
-  // Tool failed (isError: true), so adapter reverts the edit
-  revertMainEdit("edit", editInput, repo, cfg);
+  const j = runMainCall("b", "edit", editInput, () => writeFileSync(target, "export const a = 2;\n"), true);
+  expect(j).not.toBeNull();
   expect(readWindow(cfg.paths).used.length).toBe(0);
 });
 
 test("(c) echo '{\"input\":\"PUT >50:\"}' | bun x counts nothing", () => {
   const cmd = `echo '{"input":"PUT >50:"}' | bun x`;
   expect(changesFiles("bash", { command: cmd })).toBe(false);
-  const d = checkTool(mainEvent("bash", { command: cmd }), cfg);
-  expect(d.allow).toBe(true);
+  const j = runMainCall("c", "bash", { command: cmd }, () => {});
+  expect(j).not.toBeNull();
   expect(readWindow(cfg.paths).used.length).toBe(0);
 });
 
@@ -106,13 +116,36 @@ test("(d) a real echo x > file and a successful edit still count once each", () 
   const f1 = join(repo, "src/out1.ts");
   const echoCmd = `echo "export const x = 1;" > ${f1}`;
   expect(changesFiles("bash", { command: echoCmd })).toBe(true);
-  const d1 = checkTool(mainEvent("bash", { command: echoCmd }), cfg);
-  expect(d1.allow).toBe(true);
+  const j1 = runMainCall("d1", "bash", { command: echoCmd }, () => writeFileSync(f1, "export const x = 1;\n"));
+  expect(j1?.reasons).toEqual([]);
   expect(readWindow(cfg.paths).used.length).toBe(1);
 
   const f2 = join(repo, "src/code.ts");
   const editInput = { path: f2, input: `[${f2}#1234]\nPUT 1:=1:\n+export const a = 2;\n` };
-  const d2 = checkTool(mainEvent("edit", editInput), cfg);
-  expect(d2.allow).toBe(true);
+  const j2 = runMainCall("d2", "edit", editInput, () => writeFileSync(f2, "export const a = 2;\n"));
+  expect(j2?.reasons).toEqual([]);
+  expect(readWindow(cfg.paths).used.length).toBe(2);
+});
+
+test("(e) a change past the window limit is refused with main.edit-window and restored", () => {
+  writeWindow({ used: ["edit:/x/0.ts", "edit:/x/1.ts", "edit:/x/2.ts", "edit:/x/3.ts", "edit:/x/4.ts"], windowStart: Date.now(), mainCalls: 0 }, cfg.paths);
+  const target = join(repo, "src/code.ts");
+  const j = runMainCall("e", "edit", { path: target, input: "" }, () => writeFileSync(target, "export const a = 9;\n"));
+  expect(j?.reasons.join("\n")).toContain("[rule main.edit-window]");
+  expect(readFileSync(target, "utf8")).toBe("export const a = 1;\n");
+  expect(readWindow(cfg.paths).used.length).toBe(5);
+});
+
+test("(f) a file a call adds to a dir an earlier call left untracked counts toward the window", () => {
+  const n = join(repo, "n");
+  const j1 = runMainCall("f1", "bash", { command: `echo a > ${n}/a.ts` }, () => {
+    mkdirSync(n);
+    writeFileSync(join(n, "a.ts"), "a\n");
+  });
+  expect(j1?.reasons).toEqual([]);
+  expect(readWindow(cfg.paths).used.length).toBe(1);
+
+  const j2 = runMainCall("f2", "bash", { command: `echo b > ${n}/b.ts` }, () => writeFileSync(join(n, "b.ts"), "b\n"));
+  expect(j2?.reasons).toEqual([]);
   expect(readWindow(cfg.paths).used.length).toBe(2);
 });

@@ -152,7 +152,7 @@ test("installCodex wires SessionStart, PreToolUse, and Stop idempotently while p
 			},
 		}),
 	);
-	expect(installCodex(flatHome)).toEqual({ hooksFile: codexHooksFile(flatHome), changed: false });
+	expect(installCodex(flatHome)).toEqual({ hooksFile: codexHooksFile(flatHome), changed: true });
 
 	// Legacy `neurastream guard ... --json` entries (grouped or flat) are cleanly upgraded
 	const legacyHome = join(TMP, "install-legacy");
@@ -218,7 +218,7 @@ test("doctorCodex checks codex binary on PATH and PreToolUse + Stop hooks", () =
 	installCodex(home);
 	const healthy = doctorCodex(home, { PATH: binDir });
 	expect(healthy.problems).toEqual([]);
-	expect(healthy.ok).toHaveLength(5);
+	expect(healthy.ok).toHaveLength(6);
 });
 
 test("codexRunSource and codexTraceSource parse recursive rollout JSONL files", () => {

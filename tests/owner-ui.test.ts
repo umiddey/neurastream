@@ -983,7 +983,7 @@ test("Main's session start arms a 15 s inbox poll; a subagent session arms none"
 });
 
 test("an agent write to the owner inbox is refused like any protected state file", () => {
-	const ev: ToolEvent = { tool: "write", input: { path: inboxPath(CFG.paths) }, cwd: TMP, agent: "sub", agentId: "regress", calls: 0, paths: [], writes: [], command: "" };
+	const ev: ToolEvent = { tool: "write", input: { path: inboxPath(CFG.paths) }, cwd: TMP, agent: "sub", agentId: "regress", calls: 0, paths: [], command: "" };
 	const d = checkTool(ev, CFG);
 	expect(d.allow).toBe(false);
 	expect(d.reason).toContain("protected");
@@ -996,7 +996,7 @@ test("an agent write to the owner inbox is refused like any protected state file
 test("guards refuse agent shell commands that start the owner page", () => {
 	const cfg: Config = { ...CFG, guards: { ...CFG.guards, shell_tools: ["bash"] } };
 	const denies = (command: string, agent: "main" | "sub" = "sub"): boolean =>
-		!checkTool({ tool: "bash", input: { command }, cwd: TMP, agent, agentId: "uistart", calls: 0, paths: [], writes: [], command: "" }, cfg).allow;
+		!checkTool({ tool: "bash", input: { command }, cwd: TMP, agent, agentId: "uistart", calls: 0, paths: [], command: "" }, cfg).allow;
 	expect(denies("neurastream workspace")).toBe(true);
 	expect(denies("neurastream workspace --port 1234")).toBe(true);
 	// workspace on/off are the one-command setup of the page itself (plan 20261025_0300): refused
@@ -1020,7 +1020,7 @@ test("guards refuse agent shell commands that start the owner page", () => {
 
 test("P5g: eval prose that only carries the page's words is not a page start; the real exits still are", () => {
 	const cfg: Config = { ...CFG, guards: { ...CFG.guards, shell_tools: ["bash", "eval"] } };
-	const ev = (code: string): ToolEvent => ({ tool: "eval", input: { code }, cwd: TMP, agent: "sub", agentId: "p5g-eval", calls: 0, paths: [], writes: [], command: "" });
+	const ev = (code: string): ToolEvent => ({ tool: "eval", input: { code }, cwd: TMP, agent: "sub", agentId: "p5g-eval", calls: 0, paths: [], command: "" });
 	// An eval cell whose string data only mentions the page command runs nothing: a backticked
 	// mention in a plan-file edit and a plan-quote template literal are prose, not shell.
 	expect(checkTool(ev('edit(plan, { old: "x", new: "the card runs `neurastream workspace` to serve the page" })'), cfg).allow).toBe(true);
@@ -1031,7 +1031,7 @@ test("P5g: eval prose that only carries the page's words is not a page start; th
 	expect(checkTool(ev('Bun.spawn(["neurastream", "workspace"])'), cfg).allow).toBe(false);
 	expect(checkTool(ev("Bun.spawnSync(['neurastream', 'workspace'])"), cfg).allow).toBe(false);
 	// bash keeps its whole command line.
-	expect(checkTool({ tool: "bash", input: { command: "systemctl --user start neurastream-workspace" }, cwd: TMP, agent: "sub", agentId: "p5g-bash", calls: 0, paths: [], writes: [], command: "" }, cfg).allow).toBe(false);
+	expect(checkTool({ tool: "bash", input: { command: "systemctl --user start neurastream-workspace" }, cwd: TMP, agent: "sub", agentId: "p5g-bash", calls: 0, paths: [], command: "" }, cfg).allow).toBe(false);
 });
 
 // --- CLI: `neurastream workspace` keeps serving (the 0.2.8 unit exited 0 after 90 ms) ---

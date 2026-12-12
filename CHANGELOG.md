@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.60
+
+### Changed
+
+- The built-in secret globs are wider (`BUILTIN_SECRET_GLOBS` in `src/core/trace-actions.ts`). A read of `.pem`, `.key`, `.p12`, `.pfx`, `.kdbx`, `id_rsa*`, `credentials*`, `secrets.*`, `*.secret`, `.git-credentials`, `.pgpass`, `.npmrc`, `.netrc` or `.docker/config.json`, or of anything under `.ssh/`, `.aws/`, `.gnupg/`, `secrets/` or `.secrets/`, now flags high in traces.
+- `traces.actions.secret_globs` only adds globs; it cannot remove a built-in.
+- The change snapshot store never copies a file matching a secret glob, built-in or from `traces.actions.secret_globs`; `~` in a glob follows `paths.home`.
+
+### Fixed
+
+- `init` lists only regular files as installed bins, so a directory named like a bin (a checkout named `neurastream`) is no longer put in `guards.protected`.
+- A project file reached through a symlink, or named by its link spelling, counts toward Main's edit window and is judged as a project path.
+
 ## 0.3.59
 
 ### Fixed

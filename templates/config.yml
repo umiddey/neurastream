@@ -385,14 +385,7 @@ traces:
     tool_group: '^_?mcp__([A-Za-z0-9]+)_'   # regex that names a tool's group
   owned_repos: []      # product names another product's run may not read quietly; the intended list lives in docs/config.md
   actions:
-    secret_globs:       # a read matching any glob is a high finding; evidence is masked either way
-      - "~/.ssh/**"
-      - "**/*.env*"
-      - "**/*keys*.txt"
-      - "**/mcp.json"
-      - "**/keyring*/**"
-      - "**/.gnupg/**"
-      - "**/.password-store/**"
+    secret_globs: []   # extras only: a read matching a glob is a high finding and the change snapshot never copies it; the built-in list (BUILTIN_SECRET_GLOBS in src/core/trace-actions.ts) always applies, and an empty list here never turns it off
     net_tools: [curl, wget, nc, ssh, scp]   # commands that reach a host (word match inside shell tools)
     shell_patterns: ['| sh', '| bash', 'eval "$(']   # a command containing one feeds a shell from a pipe
     write_roots: []     # prefixes a run may write (plan Worktree: roots); empty falls back to paths.work_roots; both empty = the scope check is off

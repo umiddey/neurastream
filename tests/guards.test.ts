@@ -186,7 +186,7 @@ function origRun(body: string, blockers = ORIG_BLOCKERS): unknown {
 // the extension at runtime — a genuinely runtime-selected module, not a hidden static dependency.
 
 function toolEvent(tool: string, input: Record<string, unknown>, agent: "main" | "sub", calls = 0) {
-	return { tool, input, cwd: TOY, agent, agentId: agent === "main" ? "main" : "w1", calls, paths: [], writes: [], command: String(input.command ?? "") };
+	return { tool, input, cwd: TOY, agent, agentId: agent === "main" ? "main" : "w1", calls, paths: [], command: String(input.command ?? "") };
 }
 
 test("help names the guard command", () => {
@@ -399,25 +399,6 @@ test("spawn brief that asks for research for a plan to be written is refused, qu
 	expect(guardCli("spawn", { agent: "toy-worker", invocationKind: "task", brief: `Investigate src/a.ts, then do ${PLAN} P1.` }).code).toBe(0);
 });
 
-test("6th counted change in the window is blocked; .md writes stay free; an owner message resets", () => {
-	fresh();
-	const aTs = join(TOY, "src/a.ts");
-	const noteMd = join(TOY, "docs/note.md");
-	const writeMain = (path: string, content: string) =>
-		guardCli("pre-tool", toolEvent("write", { path, content }, "main"));
-	const results = Array.from({ length: 6 }, (_, i) => writeMain(aTs, `v${i}`));
-	expect(results.slice(0, 5).map(r => r.code)).toEqual([0, 0, 0, 0, 0]);
-	expect(results[2]!.d.inject).toContain("2 project-file change(s) left in this 15-minute window");
-	expect(results[4]!.d.inject).toContain("0 project-file change(s) left in this 15-minute window");
-	expect(results[5]!.code).toBe(2);
-	expect(results[5]!.d.allow).toBe(false);
-	expect(results[5]!.d.reason).toContain("Main already changed project files 5 times in this 15-minute window");
-	expect(results[5]!.d.reason).toContain(join(AGENT, "INDEX.md"));
-	expect(writeMain(noteMd, "x").code).toBe(0); // .md never counts
-	expect(guardCli("inject", { prompt: "continue", agent: "main" }).code).toBe(0);
-	expect(writeMain(aTs, "after reset").code).toBe(0); // owner message reset the window
-});
-
 test("call budget: warn at 90, refusal at 100 unless reading or editing the plan", () => {
 	fresh();
 	const ev = (tool: string, input: Record<string, unknown>, calls: number) => guardCli("pre-tool", toolEvent(tool, input, "sub", calls));
@@ -457,26 +438,25 @@ console.log(JSON.stringify(mod.checkCall("write", { path: ${JSON.stringify(targe
 // I-20261027-158/160: an agent copied the read tool's stand-in for a hidden value into
 // templates/config.yml and the shipped template stopped loading. The text is built here rather
 // than written out, so this test file itself stays writable under the rule it tests.
-test("redaction placeholder: copying the read tool's stand-in into a file is refused; its producer and tests may hold one", () => {
+test("pre-tool saves the call after an allow, so a post-tool with the same callId judges it", () => {
 	fresh();
-	const mark = "[" + "REDACTED:" + "known-value]";
-	const shipped = join(TOY, "templates/config.yml");
-	const refusal = "plan-guard: this is the read tool's redaction placeholder, not the real value; re-read the file raw or keep the original line";
-	const edit = guardCli("pre-tool", toolEvent("edit", { path: shipped, old_string: "a: 1", new_string: `a: ${mark}` }, "sub"));
-	expect(edit.code).toBe(2);
-	expect(edit.d.allow).toBe(false);
-	expect(edit.d.reason).toBe(`${refusal} [rule sub.rule]`);
-	for (const call of [
-		toolEvent("write", { path: shipped, content: `a: ${mark}\n` }, "sub"),
-		toolEvent("ast_edit", { path: shipped, instructions: `set a to ${mark}` }, "sub"),
-	]) {
-		expect(guardCli("pre-tool", call).d.reason).toBe(`${refusal} [rule sub.rule]`);
-	}
-	// Removing one (the replaced text only) is the fix, not a copy.
-	expect(guardCli("pre-tool", toolEvent("edit", { path: shipped, old_string: mark, new_string: "a: 1" }, "sub")).code).toBe(0);
-	expect(guardCli("pre-tool", toolEvent("edit", { path: join(TOY, "src/core/secret-redact.ts"), old_string: "x", new_string: mark }, "sub")).code).toBe(0);
-	expect(guardCli("pre-tool", toolEvent("write", { path: join(TOY, "tests/secret-redact-proxy.test.ts"), content: mark }, "sub")).code).toBe(0);
-	expect(guardCli("pre-tool", toolEvent("write", { path: join(TOY, "tests/guards.test.ts"), content: mark }, "sub")).code).toBe(2);
+	const tag = "REDACTED";
+	const mark = `[${tag}:known-value]`;
+	const file = join(TOY, "notes.ts");
+	const call = toolEvent("write", { path: file, content: `x = ${mark}\n` }, "sub");
+	expect(guardCli("pre-tool", { ...call, callId: "paired" }).code).toBe(0);
+	writeFileSync(file, `x = ${mark}\n`);
+	const r = guardCli("post-tool", { ...call, callId: "paired" });
+	expect(r.d.allow).toBe(false);
+	expect(r.d.reason).toMatch(/redaction placeholder/);
+});
+
+test("post-tool: a call with no saved pre-call state is allowed, not judged", () => {
+	fresh();
+	const r = guardCli("post-tool", { ...toolEvent("edit", { path: join(TOY, "src/x.ts"), old_string: "a", new_string: "b" }, "sub"), callId: "never-saved" });
+	expect(r.code).toBe(0);
+	expect(r.d.allow).toBe(true);
+	expect(r.d.reason).toBe("post-tool: no saved state for this call");
 });
 
 test("subagent shell: a commit that names a queue-close path is allowed; a shell that runs the tool is refused", () => {
@@ -680,7 +660,7 @@ describe("foreign deny-path (20261028_1228 P6, I-20261028-111)", () => {
 	const PLAN_WITH_BIN = TOY_PLAN.replace("- deny-path secret/**", `- deny-path secret/** ${join(HOME, ".local/bin")}/**`);
 
 	function sub(): ToolEvent {
-		return { tool: "bash", input: { command: CMD }, cwd: TOY, agent: "sub", agentId: "toy-worker", calls: 0, paths: [], writes: [], command: CMD };
+		return { tool: "bash", input: { command: CMD }, cwd: TOY, agent: "sub", agentId: "toy-worker", calls: 0, paths: [], command: CMD };
 	}
 
 	test("an agent staffed on another plan may run a command whose other targets this plan does not cover", () => {

@@ -64,6 +64,13 @@ test("writeAtomicSync applies mode before rename and leaves no temp file; withFi
   expect(statSync(target).mode & 0o777).toBe(0o444);
   expect(readdirSync(dir).filter(n => n.endsWith(".tmp"))).toEqual([]);
 
+  // Raw bytes are written as-is (no UTF-8 round trip), with the requested mode.
+  const bin = join(dir, "blob.bin");
+  const raw = new Uint8Array([0x00, 0xff, 0x80, 0x0a, 0xc3]);
+  writeAtomicSync(bin, raw, 0o600);
+  expect(new Uint8Array(readFileSync(bin))).toEqual(raw);
+  expect(statSync(bin).mode & 0o777).toBe(0o600);
+
   const lockPath = join(dir, "err.lock");
   expect(() =>
     withFileLock(lockPath, () => {

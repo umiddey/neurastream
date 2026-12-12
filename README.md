@@ -47,7 +47,7 @@ To try it without touching your real home directory, set `HOME=/tmp/neurastream-
 
 ### Running Main vs. plain `omp`
 
-`neurastream` hooks only activate under `neurastream main` (which sets `NEURASTREAM_MAIN_LAUNCHER=1`). Plain `omp` runs untouched with no guards, queue summary, or rollover.
+`neurastream` hooks only activate under `neurastream main` (which sets `NEURASTREAM_MAIN_LAUNCHER=1`). Plain `omp` runs untouched with no guards, queue summary, or rollover. The `claude`, `codex` and `agy` adapters wire `PreToolUse` and `PostToolUse` hooks (`neurastream adapter hook <name> pre-tool` / `post-tool`, matcher `*`); Claude Code also wires `PostToolUseFailure`.
 
 ```sh
 neurastream main         # Main: guards, queue, rules, rollover

@@ -1,4 +1,4 @@
-// Heredoc bodies are data, not shell commands: writeTargets must not read the
+// Heredoc bodies are data, not shell commands: shellWriteTargets must not read the
 // text of a `<<WORD` body as redirects or as command words (incident
 // I-20261023-13, where prose inside `python3 - <<'EOF'` bodies was resolved as
 // write targets such as `/home/ukd/projects/,`). A redirect target made only of
@@ -6,12 +6,12 @@
 
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { writeTargets } from "../src/core/queue/lib.ts";
+import { shellWriteTargets } from "../src/core/queue/lib.ts";
 
 const CWD = "/tmp/neurastream-home-heredoc/projects";
 
 function targets(command: string): string[] {
-	return writeTargets("bash", { command }, CWD);
+	return shellWriteTargets("bash", { command }, CWD);
 }
 
 test("a python heredoc whose prose holds <a>.<b> and `x > , y` writes nothing", () => {

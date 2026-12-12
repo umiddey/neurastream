@@ -1,25 +1,22 @@
 // Pre-tool guard checks: protected files, subagent rules/blockers/budgets, Main edit window, and Main call budget.
 
-import { execFileSync } from "node:child_process";
 import path from "node:path";
 import type { Decision, RunSource, ToolEvent } from "../adapter.ts";
 import { currentPlanner, currentTier, takeGo } from "../autonomy.ts";
 import { nowSec } from "../clock.ts";
 import type { Config } from "../config.ts";
 import { removalFlags, stagedDiff, type RemovalFlag } from "../diff-check.ts";
-import { notifyProtectedPaths, notifySecretReadHit } from "../notify.ts";
+import { notifySecretReadHit } from "../notify.ts";
 import { providerOfModel } from "../provider-state.ts";
 import * as q from "../queue/lib.ts";
-import type { Plan } from "../queue/lib.ts";
 import { readSweepPanes, recordSweepPane } from "../spawn-panes.ts";
+import { isRolloverNote, protectedHit, protectedText, rawProtectedHit, runBlockers } from "./changes.ts";
 import { reviewLockProblem } from "./review.ts";
 import { bypassLaunch, taskLaunch } from "./spawn.ts";
 import {
 	ALLOW,
 	bypassRegExp,
-	changedProjectFiles,
 	deny,
-	editWindowEndMs,
 	helperPlan,
 	type HelperPlan,
 	log,
@@ -27,8 +24,6 @@ import {
 	MAIN_PLAN_FILE,
 	mainCallsCapOn,
 	mainCallsExpired,
-	mainEditLimit,
-	mainStateDir,
 	readStaffingEntries,
 	readWindow,
 	recordMainReads,
@@ -38,54 +33,6 @@ import {
 	updateWindow,
 } from "./state.ts";
 
-/** A raw target that names a plan: under a docs/plans/ directory, or a plan file name (YYYYMMDD_HHMM_*.md). */
-function isPlanName(raw: string): boolean {
-	return /(^|\/)docs\/plans\//.test(raw) || /^\d{8}_\d{4}_[^/]*\.md$/.test(raw.split("/").pop() ?? "");
-}
-const PLAN_WRITE_TOOLS: Record<string, true> = { edit: true, write: true, ast_edit: true };
-
-function protectedHit(paths: string[], cfg: Config): string | null {
-	const hit = q.protectedHit(paths, cfg.paths);
-	if (hit) return hit;
-	for (const p of paths) {
-		for (const raw of cfg.guards.protected) {
-			const g = q.expandHome(raw);
-			if (g.endsWith("/") ? p.startsWith(g) || `${p}/` === g : p === g) return p;
-		}
-		// The user's config file and the configured notify secret files are guard surface too:
-		// an agent that could rewrite them could point notify at its own webhook.
-		if (notifyProtectedPaths(cfg).includes(p)) return p;
-	}
-	return null;
-}
-
-function runBlockers(plan: Plan, hit: string[], e: ToolEvent, cfg: Config, bound: HelperPlan | null): string | null {
-	// A caller staffed on a different plan (staffing.json holds the task names, keyed by agentId)
-	// only grazes this plan (I-20261028-111): its path blockers must judge the covered paths,
-	// not every path the command names.
-	const foreign = bound !== null && bound.role !== "ambiguous" && !bound.plans.includes(plan.file);
-	for (const b of plan.blockers) {
-		try {
-			execFileSync(b.script, b.args, {
-				input: JSON.stringify({ tool: e.tool, input: e.input, cwd: e.cwd, agent: e.agent, repo: plan.repo, plan: plan.file, paths: hit, ...(foreign ? { foreign: true } : {}) }),
-				encoding: "utf8",
-				timeout: cfg.guards.blocker_timeout_ms,
-				stdio: ["pipe", "pipe", "pipe"],
-			});
-		} catch (err) {
-			// P5c (plan 20261031_1207): the deny names the hit paths and the script's own output
-			// (stdout+stderr, first 300 chars) so the worker can fix the named file instead of
-			// retrying blind; the Error message is the last resort for a script with no output.
-			const stdout = typeof err === "object" && err !== null && "stdout" in err && typeof err.stdout === "string" ? err.stdout.trim() : "";
-			const stderr = typeof err === "object" && err !== null && "stderr" in err && typeof err.stderr === "string" ? err.stderr.trim() : "";
-			const message = err instanceof Error ? err.message : String(err);
-			const detail = `${stdout}\n${stderr}`.trim().slice(0, 300);
-			const why = detail || `${path.basename(b.script)} failed (${message})`;
-			return `blocked by plan ${path.basename(plan.file)} (${hit.join(", ")}): ${why}`;
-		}
-	}
-	return null;
-}
 
 // Words a shell line may put before the tool: launchers, shells with -c, VAR=value, and a script path ending in main.ts.
 const LAUNCHERS: Record<string, true> = { bun: true, run: true, neurastream: true, node: true, npx: true, bunx: true, env: true, sudo: true, nohup: true, exec: true, bash: true, sh: true, zsh: true, "-c": true };
@@ -209,7 +156,7 @@ function landingCommand(input: Record<string, unknown>): boolean {
 // P5/P5c (plan 20261031_1207): the shell text a read-only fast path may never carry — a landing
 // command (push / MR merge), git add or commit, npm publish, a bypass_spawn launch, or a MUTATING
 // write. Landing and commit commands produce no write targets, so this text filter — not
-// writeTargets — is what keeps them out of the review lock's shell allow and the blocker skip.
+// shellWriteTargets — is what keeps them out of the review lock's shell allow and the blocker skip.
 // One predicate for both callers; reviewLockProblem denies it, subRules keeps the blockers on it.
 // The removal check uses the commit alternative only: `git add` stages; the check judges at commit.
 const GIT_ADD_OR_COMMIT = /\bgit\s+(add|commit)\b/;
@@ -221,33 +168,13 @@ function writesShellText(input: Record<string, unknown>, cfg: Config): boolean {
 	return q.MUTATING.test(text);
 }
 
-// The read tool's stand-in for a value it hid. A file may hold one only where it is produced
-// (secret-redact.ts) or exercised (its tests).
-const PLACEHOLDER = "[REDACTED:";
-const PLACEHOLDER_FILES = [/\/src\/core\/secret-redact\.ts$/, /\/tests\/secret-redact[^/]*\.test\.ts$/];
-/** What a write/edit/ast_edit call would add: every text argument but the targets and the replaced text. */
-function addedText(input: Record<string, unknown>): string {
-	const skip = new Set(["path", "file", "cwd", "old_string", "old", "oldText", "i"]);
-	return Object.entries(input)
-		.filter(([key, value]) => typeof value === "string" && !skip.has(key))
-		.map(([, value]) => value as string)
-		.join("\n");
-}
-
 // P5g: tools whose string fields are content — a task brief, the text a write or edit adds — are
 // prose, never reads; the notify-secret check scans only their path argument.
 const PROSE_TOOLS: Record<string, true> = { task: true, write: true, edit: true, ast_edit: true };
 
-// Only a tool call's path arguments — the paths it names as targets, not its prose fields.
-function pathArgs(input: Record<string, unknown>): Record<string, unknown> {
-	const out: Record<string, unknown> = {};
-	for (const key of ["path", "file"]) if (typeof input[key] === "string") out[key] = input[key];
-	return out;
-}
-
 /**
- * Evaluates subagent-specific tool rules (commit diff-check, closer/spawner CLI blocks, redaction
- * placeholder protection, delegated planner scope, call budget, and phase-0 blockers).
+ * Evaluates subagent-specific tool rules (commit diff-check, closer/spawner CLI blocks, shell write
+ * shape, call budget, and phase-0 blockers). Write and edit changes are judged after the call (changes.ts).
  *
  * Args:
  *     e (ToolEvent): Incoming pre-tool event for a subagent
@@ -292,39 +219,13 @@ function subRules(e: ToolEvent, input: Record<string, unknown>, paths: string[],
 	// Spawning or stopping subagents is Main's responsibility only: subs cannot run `neurastream spawn` (except read-only list/read).
 	if (cfg.guards.shell_tools.includes(e.tool) && runsSpawner(input))
 		return 'only Main may spawn or stop subagents; report what is needed in your plan\'s "## Progress" instead.';
-	// The read tool prints a placeholder for a value it hid, never the value (I-20261027-158,
-	// I-20261027-160: one copy silently broke the shipped config template). Writing that text back
-	// is refused; the file that produces one and the tests that exercise it are the exceptions.
-	if ((e.tool === "write" || e.tool === "edit" || e.tool === "ast_edit") && addedText(input).includes(PLACEHOLDER)) {
-		const keeper = writes.length > 0 && writes.every(p => PLACEHOLDER_FILES.some(rx => rx.test(p)));
-		if (!keeper)
-			return "this is the read tool's redaction placeholder, not the real value; re-read the file raw or keep the original line";
-	}
-	// planner mode P2: while delegated, a bound name writes its own plans only. Binding is
-	// staffing.json alone (planner, review or implementer); a name bound on two roles is refused.
-	// A NEW plan file is invisible to the indexed-plan gate below (isOrchestrationPath + planAt
-	// both false), so the refusal fires here — never by accident of indexing — and covers shell
-	// redirects through writeTargets too. What a bound name may write inside its plan is
-	// checkPlanEdit's call.
+	// Planner mode P2: a bound name's writes (delegated scope, placeholder, at-cap, review spawn)
+	// are judged on the real changed paths after the call (changes.ts), so a write or edit passes here.
 	const yours = bound && bound.role !== "ambiguous" ? bound.plans.map(p => path.resolve(p)) : [];
-	if (currentPlanner(cfg) === "delegated") {
-		for (const p of writes) {
-			if (!MAIN_PLAN_FILE.test(p)) continue;
-			if (bound?.role === "ambiguous")
-				return `planner is delegated — ${e.agentId} is bound to ${bound.plans.join(", ")} with a planner or review role; one role per name.`;
-			if (yours.includes(path.resolve(e.cwd, p))) continue;
-			return `planner is delegated — ${p} is not your plan (yours: ${yours.join(", ") || "none"}); report what you need in your own plan's ## Progress.`;
-		}
-	}
 	const plans = q.activePlans(cfg.paths);
-	if (e.calls >= cap) {
-		// Plan edit targets come from writeTargets (write and structured/hashline edit)
-		// with touchedPaths as fallback; plan reads match any read tool.
-		const planEdit =
-			(e.tool === "write" || e.tool === "edit") &&
-			(writes.length > 0 ? writes.every(p => q.planAt(p, plans)) : paths.length > 0 && paths.every(p => q.planAt(p, plans)));
+	if (e.calls >= cap && !cfg.guards.write_tools.includes(e.tool)) {
 		const planRead = cfg.guards.read_tools.includes(e.tool) && paths.length > 0 && paths.every(p => q.planAt(p, plans));
-		if (!planEdit && !planRead)
+		if (!planRead)
 			return `call budget spent (${e.calls}/${cap}). Only reading and editing your plan's "## Progress" is allowed now: write what you did, what is verified, what is next, then end your run.`;
 	}
 	if (!plans.length || !paths.length) return null;
@@ -352,7 +253,7 @@ function subRules(e: ToolEvent, input: Record<string, unknown>, paths: string[],
 		// failing blocker used to deny every read of a covered path and send the worker back blind.
 		// The shell filter is the review lock's (writesShellText), so landing text keeps its blocker.
 		if (!readOnly && !planRepair) {
-			const why = runBlockers(plan, hit, e, cfg, bound);
+			const why = runBlockers(plan, hit, { ...e, writes }, cfg, bound);
 			if (why) return why;
 		}
 	}
@@ -417,51 +318,6 @@ function subShellHides(command: string, dynamic: string[]): boolean {
 	});
 }
 
-// Main's edit limit (20261025_1940 P2): the cap follows the autonomy tier — autonomy.strict_edit_limit
-// in strict, guards.main_edit_limit in opinionated, none in full. Window starts at the first counted
-// change, resets after main_window_min minutes and at every owner message. State lives in the queue
-// state dir so one-shot CLI processes share the window (the original kept it in extension memory for
-// one session).
-function editWindow(e: ToolEvent, input: Record<string, unknown>, cfg: Config): Decision {
-	const files = changedProjectFiles(e.tool, input, e.cwd, cfg);
-	if (!files.length) return ALLOW;
-	const tier = currentTier(cfg);
-	if (tier === "full") return ALLOW; // no cap: Main works unattended
-	const limit = mainEditLimit(cfg, tier);
-	const limitName = tier === "strict" ? "autonomy.strict_edit_limit" : "owner limit";
-	const now = Date.now();
-	return updateWindow(cfg.paths, (w) => {
-		if (w.used.length && now >= editWindowEndMs(w, cfg)) w.used = [];
-		if (w.used.length >= limit) {
-			const mins = Math.ceil((editWindowEndMs(w, cfg) - now) / 60_000);
-			log(cfg.paths.guard_log, `BLOCK tool=${e.tool} after ${w.used.length} edits (tier ${tier}): ${files.join(",")} rule=main.edit-window`);
-			return {
-				write: false,
-				result: deny(
-					`main-guard: tier ${tier} — Main already changed project files ${w.used.length} times in this ${cfg.guards.main_window_min}-minute window ` +
-						`(${limitName} ${limit}; resets in ${mins} min or on an owner chat message). Main writes plans, not code: put the work in a plan ` +
-						`(listed in ${cfg.paths.queue_index}, phase-0 blockers first) and spawn an implementer. Changes so far: ${w.used.join(", ")}`,
-					"main.edit-window",
-				),
-			};
-		}
-		if (!w.used.length) w.windowStart = now;
-		w.used.push(`${e.tool}:${files[0]!}`);
-		const left = limit - w.used.length;
-		if (left <= 2) {
-			return {
-				write: true,
-				result: {
-					allow: true,
-					reason: "",
-					inject: `main-guard: tier ${tier} — ${left} project-file change(s) left in this ${cfg.guards.main_window_min}-minute window; then delegate.`,
-				},
-			};
-		}
-		return { write: true, result: ALLOW };
-	});
-}
-
 function mainTool(e: ToolEvent, input: Record<string, unknown>, cfg: Config, runs?: RunSource): Decision {
 	if (e.tool === "task") {
 		const why = taskLaunch(input, cfg, e.runningJobs, "main", runs);
@@ -485,7 +341,7 @@ function mainTool(e: ToolEvent, input: Record<string, unknown>, cfg: Config, run
 		log(cfg.paths.guard_log, `BLOCK stale-resume tool=${e.tool} rule=tool.stale-resume`);
 		return deny(stale, "tool.stale-resume");
 	}
-	return editWindow(e, input, cfg);
+	return ALLOW;
 }
 
 // --- stale-helper resume refusal (plan 20261208_1550, I-20261208-7): after spawn.cache_window_min
@@ -553,7 +409,7 @@ function targetVerdict(target: string, cfg: Config, runs: RunSource | undefined,
  * Main's stale-resume refusal, or null. A shell tool is judged on its command text: a
  * `resume_commands` hit refuses outright (a resumed session's cache state is unknowable), a
  * `pane_send_commands` hit resolves the send target — the first word after the entry that is not
- * a flag — and judges its idle. A write to `agent://<id>` judges the id's run: writeTargets drops
+ * a flag — and judges its idle. A write to `agent://<id>` judges the id's run: shellWriteTargets drops
  * every `://` path, so no other rule ever saw this write. `now` is unix seconds (NEURASTREAM_NOW
  * pins it in tests); run anchors use Run.lastWriteAt seconds, pane anchors the entry's ms `ts`.
  */
@@ -586,7 +442,7 @@ export function freshResumeRefusal(e: ToolEvent, input: Record<string, unknown>,
 // since the last real owner prompt or Main's terminal hand-back. The file, not the adapter's
 // session memory, is the counter: one-shot CLI calls and a reloaded plugin must see the same
 // count, and the reset points (checkInject here, the adapter's terminal agent_end) already write
-// this file. Off in tier full (same gate as editWindow) and at main_max_calls 0.
+// this file. Off in tier full (same gate as the Main edit window in changes.ts) and at main_max_calls 0.
 
 /** The per-turn call cap applies to this call: on, not tier full, and the tool is not exempt. */
 function mainCallApplies(e: ToolEvent, cfg: Config): boolean {
@@ -675,16 +531,9 @@ function checkToolRules(e: ToolEvent, cfg: Config, runs?: RunSource): Decision {
 	const paths: string[] = [];
 	for (const p of [...(e.paths ?? []), ...q.touchedPaths(e.tool, input, e.cwd)]) if (!paths.includes(p)) paths.push(p);
 	const writes: string[] = [];
-	const relative: string[] = [];
 	const dynamic: string[] = [];
-	for (const p of [...(e.writes ?? []), ...q.writeTargets(e.tool, input, e.cwd, cfg.paths, relative, dynamic)]) if (!writes.includes(p)) writes.push(p);
-	// A relative plan path resolves against cwd to a file that does not exist, so the plan gate never
-	// sees the edit (plan 20261028_1600 P4j). A plan is named by its absolute path, for every agent.
-	const relPlan = PLAN_WRITE_TOOLS[e.tool] ? relative.find(isPlanName) : undefined;
-	if (relPlan) {
-		log(cfg.paths.plan_guard_log, `BLOCK ${e.agent}:${e.agentId} tool=${e.tool} relative plan path: ${relPlan} rule=tool.relative-plan`);
-		return deny(`plan-guard: use the absolute plan path, not ${relPlan}. The plan gate cannot see a relative one.`, "tool.relative-plan");
-	}
+	const own = cfg.guards.write_tools.includes(e.tool) ? q.touchedPaths(e.tool, q.pathArgs(input), e.cwd) : q.shellWriteTargets(e.tool, input, e.cwd, cfg.paths, dynamic);
+	for (const p of own) if (!writes.includes(p)) writes.push(p);
 	// Notify secrets: no agent, main or sub, reads a webhook URL — with or without the unlock.
 	// A call that changes a secret is not a read: its target goes through the protected-write
 	// rule above, so the owner's unlock covers it like any guard file. P5g: the scan reads real
@@ -692,7 +541,7 @@ function checkToolRules(e: ToolEvent, cfg: Config, runs?: RunSource): Decision {
 	// not a read — so prose tools (task, write/edit) scan just their path argument, while every
 	// other tool keeps the whole-input scan (glob/grep patterns arrive through it).
 	const secretPaths: string[] = [];
-	for (const p of [...(e.paths ?? []), ...q.touchedPaths(e.tool, PROSE_TOOLS[e.tool] === true ? pathArgs(input) : input, e.cwd)])
+	for (const p of [...(e.paths ?? []), ...q.touchedPaths(e.tool, PROSE_TOOLS[e.tool] === true ? q.pathArgs(input) : input, e.cwd)])
 		if (!secretPaths.includes(p)) secretPaths.push(p);
 	const secretHit = notifySecretReadHit(secretPaths.filter(p => !writes.includes(p)), cfg);
 	if (secretHit) {
@@ -701,24 +550,15 @@ function checkToolRules(e: ToolEvent, cfg: Config, runs?: RunSource): Decision {
 	}
 	// Main writes its own rollover note unattended (the note turn has nobody to ask). Only a Write
 	// of a .md directly in <state>/rollover/ is exempt; shell writes, subagents and relaunch.json stay refused.
-	const rolloverDir = path.join(mainStateDir(cfg), "rollover");
-	const openWrites =
-		e.agent === "main" && e.tool === "write"
-			? writes.filter(p => !(path.extname(p) === ".md" && path.dirname(path.resolve(p)) === rolloverDir))
-			: writes;
-	const hit = protectedHit(openWrites, cfg);
+	const rollover = e.agent === "main" && e.tool === "write" && writes.length > 0 && writes.every(p => isRolloverNote(p, cfg));
+	const openWrites = e.agent === "main" && e.tool === "write" ? writes.filter(p => !isRolloverNote(p, cfg)) : writes;
+	// Raw input that names a guard file is refused too (a shell command spells its target), except for
+	// reads and Main's rollover note.
+	const named = cfg.guards.read_tools.includes(e.tool) || rollover ? null : rawProtectedHit(e.tool, input, cfg);
+	const hit = protectedHit(openWrites, cfg) ?? named;
 	if (hit && unlockUntilMs(cfg) === null) {
 		log(cfg.paths.plan_guard_log, `BLOCK ${e.agent}:${e.agentId} tool=${e.tool} protected: ${hit} rule=tool.protected`);
-		// The plan index (plan 20261031_0911 P2) is guard surface like the rest, but unlike the
-		// others an agent has a sanctioned way to change it: the queue add/move CLI through
-		// writeIndex. Name it, so the refusal says what to do instead of naming the unlock.
-		const viaQueue = hit === cfg.paths.queue_index ? ` Plans enter the index or move within it through \`neurastream queue add\` / \`neurastream queue move\`.` : "";
-		return deny(
-			`plan-guard: ${hit} is a protected guard file. Only the owner changes it (unlock: \`touch ${cfg.paths.unlock}\` in a terminal${
-				cfg.guards.chat_unlock ? `, or type \`unlock ${cfg.guards.unlock_minutes}\` in chat` : ""
-			}, valid ${cfg.guards.unlock_minutes} min).${viaQueue}`,
-			"tool.protected",
-		);
+		return deny(protectedText(hit, cfg), "tool.protected");
 	}
 	if (e.agent === "main") {
 		const stop = mainCallStop(e, cfg);

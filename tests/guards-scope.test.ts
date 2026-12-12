@@ -130,7 +130,7 @@ function guardCli(event: string, payload: unknown): { code: number; d: Decision 
 }
 
 function toolEvent(tool: string, input: Record<string, unknown>, agent: "main" | "sub", calls = 0) {
-	return { tool, input, cwd: TOY, agent, agentId: agent === "main" ? "main" : "w1", calls, paths: [], writes: [], command: String(input.command ?? "") };
+	return { tool, input, cwd: TOY, agent, agentId: agent === "main" ? "main" : "w1", calls, paths: [], command: String(input.command ?? "") };
 }
 
 afterAll(() => {
