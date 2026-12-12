@@ -104,3 +104,36 @@ test("per change: a refused untracked code edit and a refused tracked edit are b
 	expect(readFileSync(join(u, "a.ts"), "utf8")).toBe("a\n");
 	expect((j?.reasons ?? []).filter((r) => r.includes("could not be put back"))).toEqual([]);
 });
+
+test("HEAD readers: the snapshot HEAD commit's object is gone after the call committed; git cannot diff from it, so the root is unjudged and its edits stay", () => {
+	const h0 = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"]).toString().trim();
+	saveCall(state, main, "p4c-object", "bash", input, repo, cfg, 0);
+	writeFileSync(join(repo, "other.txt"), "o\n");
+	execFileSync("git", ["-C", repo, "add", "other.txt"]);
+	execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "call"]);
+	writeFileSync(join(repo, "src/code.ts"), "export const a = 2;\n");
+	writeFileSync(join(repo, "u.txt"), "u\n");
+	rmSync(join(repo, ".git/objects", h0.slice(0, 2), h0.slice(2)));
+	const j = postTool(state, main, "p4c-object", "bash", input, repo, cfg, false);
+	expect(j?.reasons.join("\n")).toContain("[rule tool.unjudged]");
+	expect(readFileSync(join(repo, "src/code.ts"), "utf8")).toBe("export const a = 2;\n");
+	expect(existsSync(join(repo, "u.txt"))).toBe(true);
+});
+
+test("plain pull: HEAD moves to a commit the call did not make (old author date); the pulled file is not a change and keeps its content", () => {
+	const env = { ...process.env, GIT_AUTHOR_DATE: "2000-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z" };
+	const git = (...args: string[]) => execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { env }).toString().trim();
+	writeFileSync(join(repo, "p.txt"), "v1\n");
+	git("add", "p.txt");
+	git("commit", "-qm", "base");
+	const h0 = git("rev-parse", "HEAD");
+	writeFileSync(join(repo, "p.txt"), "v2\n");
+	git("commit", "-qam", "upstream");
+	const h1 = git("rev-parse", "HEAD");
+	git("reset", "-q", "--hard", h0);
+	saveCall(state, main, "p4c-pull", "bash", input, repo, cfg, 0);
+	git("reset", "-q", "--hard", h1);
+	const j = postTool(state, main, "p4c-pull", "bash", input, repo, cfg, false);
+	expect(j?.reasons ?? []).toEqual([]);
+	expect(readFileSync(join(repo, "p.txt"), "utf8")).toBe("v2\n");
+});

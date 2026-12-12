@@ -362,17 +362,18 @@ export function takeSnapshot(agent: string, key: string, scope: Scope, now = Dat
 
 const ABSENT: Fact = { t: "absent" };
 
-/** Paths that differ between two commits of one worktree (names only). */
-function namesBetween(top: string, from: string, to: string): string[] {
+/** Paths that differ between two commits of one worktree (names only); null when git fails. */
+function namesBetween(top: string, from: string, to: string): string[] | null {
 	const out = gitText(top, ["diff", "--name-only", "-z", from, to]);
-	return out ? out.split("\0").filter(Boolean) : [];
+	return out === null ? null : out.split("\0").filter(Boolean);
 }
 
-/** A path the snapshot does not list was clean at snapshot time: in the snapshot HEAD tree it is HEAD, anything else absent. */
-function unlistedBefore(abs: string, snap: Taken): Fact {
+/** A path the snapshot does not list was clean at snapshot time: in the snapshot HEAD tree it is HEAD, anything else absent; null when git fails. */
+function unlistedBefore(abs: string, snap: Taken): Fact | null {
 	const root = rootFor(abs, snap.roots);
 	if (!root?.head) return ABSENT;
 	const listed = gitText(root.top, ["ls-tree", "-z", "--name-only", root.head, "--", relative(root.top, abs)]);
+	if (listed === null) return null;
 	return listed ? { t: "head", head: root.head } : ABSENT;
 }
 
@@ -385,19 +386,23 @@ export interface Change {
 	walked?: { path: string; key: string }[];
 }
 
-/** A commit by the call (author time at or after the snapshot second, merges excluded) that touches the path in from..to. */
-function committedInCall(top: string, from: string, to: string, rel: string, floor: number): boolean {
+/** A commit by the call (author time at or after the snapshot second, merges excluded) that touches the path in from..to; null when git fails. */
+function committedInCall(top: string, from: string, to: string, rel: string, floor: number): boolean | null {
 	const out = gitText(top, ["log", "--no-merges", "--format=%at", `${from}..${to}`, "--", rel]);
-	return (out ?? "").split("\n").some((t) => Number(t) >= floor);
+	if (out === null) return null;
+	return out.split("\n").some((t) => Number(t) >= floor);
 }
 
-/** Whether a path differs from its before fact. A pull, fast-forward or rebase that moved HEAD without a commit by the call is not a change. */
-function changed(abs: string, b: Fact, a: Fact, ctx: Ctx, prior: RootState | undefined, floor: number): boolean {
+/** Whether a path differs from its before fact; null when git fails on its root. A pull, fast-forward or rebase that moved HEAD without a commit by the call is not a change. */
+function changed(abs: string, b: Fact, a: Fact, ctx: Ctx, prior: RootState | undefined, floor: number): boolean | null {
 	if (b.t === "head" && ctx.dirty.has(abs)) return true;
 	const root = rootFor(abs, ctx.roots);
 	const h0 = prior?.head ?? null;
 	const h1 = root?.head ?? null;
-	if (h0 !== h1 && root && h0 && h1 && committedInCall(root.top, h0, h1, relative(root.top, abs), floor)) return true;
+	if (h0 !== h1 && root && h0 && h1) {
+		const committed = committedInCall(root.top, h0, h1, relative(root.top, abs), floor);
+		if (committed === null || committed) return committed;
+	}
 	if (b.t === "head" || a.t === "head") return h0 === h1 && a.t !== b.t;
 	if (b.t === "absent") return a.t !== "absent";
 	return a.t === "absent" || a.key !== b.key || a.mode !== b.mode;
@@ -430,7 +435,14 @@ export function diffSnapshot(snap: Taken, scope: Scope, unjudged: Unjudged[] = [
 		if (listed === "over") unjudged.push({ top: r.top, why: "untracked over cap" });
 		else for (const abs of listed) cands.add(abs);
 		const was = snapRoot?.head;
-		if (was && r.head && was !== r.head) for (const p of namesBetween(r.top, was, r.head)) cands.add(join(r.top, p));
+		if (was && r.head && was !== r.head) {
+			const names = namesBetween(r.top, was, r.head);
+			if (names === null) {
+				failed.push(r.top);
+				continue;
+			}
+			for (const p of names) cands.add(join(r.top, p));
+		}
 		for (const u of r.untracked) {
 			if (old.has(u)) continue;
 			if (u.endsWith("/")) newDirs.push(join(r.top, u));
@@ -448,15 +460,23 @@ export function diffSnapshot(snap: Taken, scope: Scope, unjudged: Unjudged[] = [
 		});
 		changes.push({ path: d, before: ABSENT, after: { t: "stat", key: statKey(st), mode: st.mode & 0o777 }, walked });
 	}
+	const late = new Set<string>();
 	for (const abs of cands) {
 		if (newDirs.some((d) => abs.startsWith(d))) continue;
+		const root = rootFor(abs, snap.roots);
 		const before = snap.files[abs] ?? unlistedBefore(abs, snap);
-		if (!changed(abs, before, factFor(abs, false, ctx), ctx, rootFor(abs, snap.roots), floor)) continue;
+		const moved = before === null ? null : changed(abs, before, factFor(abs, false, ctx), ctx, root, floor);
+		if (before === null || moved === null) {
+			if (root) late.add(root.top);
+			continue;
+		}
+		if (!moved) continue;
 		const out: Ctx = { ...ctx, bytes: new Map(), left: CAP_CALL };
 		const after = factFor(abs, copy.has(abs) || ctx.dirty.has(abs), out);
 		changes.push({ path: abs, before, after, afterBytes: after.t === "blob" ? out.bytes.get(after.id) : undefined });
 	}
-	return changes.toSorted((x, y) => x.path.localeCompare(y.path));
+	for (const top of late) unjudged.push({ top, why: "git failed" });
+	return changes.filter((c) => ![...late].some((top) => c.path.startsWith(`${top}${sep}`))).toSorted((x, y) => x.path.localeCompare(y.path));
 }
 
 /** Result of one refused change: `not restored` names a path that could not be put back. */
