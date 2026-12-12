@@ -43,12 +43,41 @@ export interface SuspiciousAction {
 	target: string;
 }
 
+/** Built-in secret globs: traces flag a read of a match high, and the change snapshot never copies a match. Config only adds to them (`actionsRules`). Each starts with a leading double-star segment because globMatch anchors on the absolute path. */
+export const BUILTIN_SECRET_GLOBS: readonly string[] = [
+	"**/.ssh/**",
+	"**/*.env*",
+	"**/*keys*.txt",
+	"**/mcp.json",
+	"**/keyring*/**",
+	"**/.gnupg/**",
+	"**/.password-store/**",
+	"**/*.pem",
+	"**/id_rsa*",
+	"**/.npmrc",
+	"**/.netrc",
+	"**/.config/gateforge/**",
+	"**/credentials*",
+	"**/secrets.*",
+	"**/*.secret",
+	"**/secrets/**",
+	"**/.secrets/**",
+	"**/*.key",
+	"**/*.p12",
+	"**/*.pfx",
+	"**/.git-credentials",
+	"**/.pgpass",
+	"**/*.kdbx",
+	"**/.aws/**",
+	"**/.docker/config.json",
+];
+
 /** Maps config onto the rule set: the `traces.*` lists plus the guard shell/write tool names. */
 export function actionsRules(cfg: Config): ActionsRules {
 	const write_roots = cfg.traces.actions.write_roots.length > 0 ? cfg.traces.actions.write_roots : cfg.paths.work_roots;
 	return {
 		home: cfg.paths.home,
-		secret_globs: cfg.traces.actions.secret_globs,
+		secret_globs: [...BUILTIN_SECRET_GLOBS, ...cfg.traces.actions.secret_globs],
 		net_tools: cfg.traces.actions.net_tools,
 		allowed_hosts: cfg.traces.allowed_hosts,
 		write_roots,

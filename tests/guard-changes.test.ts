@@ -1,0 +1,366 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { applyChangeDecision, callKey, diffSnapshot, dropSaved, gcSnapshots, rebasePending, saveSnapshot, takeSaved, takeSnapshot, type Change, type Scope } from "../src/core/guards/changes";
+import { BUILTIN_SECRET_GLOBS } from "../src/core/trace-actions";
+
+const dirs: string[] = [];
+afterAll(() => {
+	for (const d of dirs) rmSync(d, { recursive: true, force: true });
+});
+
+const HOUR = 3600_000;
+
+function git(cwd: string, args: string[], env: Record<string, string> = {}): string {
+	const r = spawnSync("git", args, {
+		cwd,
+		encoding: "utf8",
+		env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t", ...env },
+	});
+	if (r.status !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
+	return r.stdout.trim();
+}
+
+function fixture() {
+	const home = realpathSync(mkdtempSync(join(tmpdir(), "neurastream-home-")));
+	dirs.push(home);
+	const repo = join(home, "repo");
+	mkdirSync(repo);
+	git(repo, ["init", "-q", "-b", "main"]);
+	writeFileSync(join(repo, "tracked.txt"), "v1\n");
+	writeFileSync(join(repo, ".gitignore"), "*.log\n");
+	git(repo, ["add", "."]);
+	git(repo, ["commit", "-qm", "init"]);
+	const scope = (over: Partial<Scope> = {}): Scope => ({ roots: [repo], copy: [], stat: [], secretGlobs: [...BUILTIN_SECRET_GLOBS], home, ...over });
+	return { home, repo, state: join(home, "state"), scope, tracked: join(repo, "tracked.txt") };
+}
+
+const paths = (changes: Change[]): string[] => changes.map((c) => c.path);
+
+describe("diff", () => {
+	test("a dirty tracked file is a change; an untouched file is not", () => {
+		const f = fixture();
+		const snap = takeSnapshot("A", "k", f.scope());
+		writeFileSync(f.tracked, "v2\n");
+		expect(paths(diffSnapshot(snap, f.scope()))).toEqual([f.tracked]);
+	});
+
+	test("a commit made by the call is a change; a fast-forward that moves HEAD is not", () => {
+		const commit = fixture();
+		const snap = takeSnapshot("A", "k", commit.scope());
+		writeFileSync(commit.tracked, "v2\n");
+		git(commit.repo, ["commit", "-qam", "edit"]);
+		expect(paths(diffSnapshot(snap, commit.scope()))).toEqual([commit.tracked]);
+
+		const ff = fixture();
+		const old = Math.floor((Date.now() - HOUR) / 1000);
+		const oldDate = { GIT_AUTHOR_DATE: `@${old}`, GIT_COMMITTER_DATE: `@${old}` };
+		git(ff.repo, ["checkout", "-q", "-b", "side"]);
+		writeFileSync(join(ff.repo, "other.txt"), "o\n");
+		git(ff.repo, ["add", "other.txt"]);
+		git(ff.repo, ["commit", "-qm", "side"], oldDate);
+		git(ff.repo, ["checkout", "-q", "main"]);
+		const before = takeSnapshot("A", "k", ff.scope());
+		git(ff.repo, ["merge", "-q", "--ff-only", "side"]);
+		expect(diffSnapshot(before, ff.scope())).toEqual([]);
+	});
+
+	test("a rename is a delete plus an add", () => {
+		const f = fixture();
+		const snap = takeSnapshot("A", "k", f.scope());
+		git(f.repo, ["mv", "tracked.txt", "renamed.txt"]);
+		expect(paths(diffSnapshot(snap, f.scope())).toSorted()).toEqual([f.tracked, join(f.repo, "renamed.txt")].toSorted());
+	});
+
+	test("ignored files are not seen", () => {
+		const f = fixture();
+		const snap = takeSnapshot("A", "k", f.scope());
+		expect(snap.files[join(f.repo, "x.log")]).toBeUndefined();
+		writeFileSync(join(f.repo, "x.log"), "noise\n");
+		expect(diffSnapshot(snap, f.scope())).toEqual([]);
+	});
+
+	test("a new untracked dir is one change; a file added after the walk survives a refusal", () => {
+		const f = fixture();
+		const snap = takeSnapshot("A", "k", f.scope());
+		mkdirSync(join(f.repo, "n"));
+		writeFileSync(join(f.repo, "n", "a.txt"), "a\n");
+		writeFileSync(join(f.repo, "n", "b.txt"), "b\n");
+		const changes = diffSnapshot(snap, f.scope());
+		expect(paths(changes)).toEqual([`${join(f.repo, "n")}/`]);
+		writeFileSync(join(f.repo, "n", "c.txt"), "concurrent\n");
+		expect(applyChangeDecision(snap, f.scope(), changes)).toEqual([{ path: `${join(f.repo, "n")}/`, action: "removed" }]);
+		expect(existsSync(join(f.repo, "n", "a.txt"))).toBe(false);
+		expect(existsSync(join(f.repo, "n", "c.txt"))).toBe(true);
+	});
+
+	test("a tracked file committed by the call is restored from the snapshot-time HEAD", () => {
+		const f = fixture();
+		const snap = takeSnapshot("A", "k", f.scope());
+		writeFileSync(f.tracked, "v2\n");
+		git(f.repo, ["commit", "-qam", "edit"]);
+		const changes = diffSnapshot(snap, f.scope());
+		expect(applyChangeDecision(snap, f.scope(), changes)).toEqual([{ path: f.tracked, action: "restored" }]);
+		expect(readFileSync(f.tracked, "utf8")).toBe("v1\n");
+	});
+
+	test("a dirty binary tracked file is restored byte for byte from the store", () => {
+		const f = fixture();
+		const bin = join(f.repo, "bin.dat");
+		writeFileSync(bin, Buffer.from([0, 1, 2]));
+		git(f.repo, ["add", "bin.dat"]);
+		git(f.repo, ["commit", "-qm", "bin"]);
+		const dirty = Buffer.from([9, 8, 7, 0, 255]);
+		writeFileSync(bin, dirty);
+		const snap = takeSnapshot("A", "k", f.scope());
+		expect(snap.files[bin]?.t).toBe("blob");
+		writeFileSync(bin, Buffer.from([1, 1]));
+		const changes = diffSnapshot(snap, f.scope());
+		expect(applyChangeDecision(snap, f.scope(), changes)).toEqual([{ path: bin, action: "restored" }]);
+		expect(readFileSync(bin)).toEqual(dirty);
+	});
+
+	test("named untracked files are restored from their blob, in the repo and outside it", () => {
+		const f = fixture();
+		const plan = join(f.repo, "plan.md");
+		const guard = join(f.home, "agent", "guard.md");
+		mkdirSync(join(f.home, "agent"));
+		writeFileSync(plan, "P1\n");
+		writeFileSync(guard, "G1\n");
+		const scope = f.scope({ copy: [plan, guard] });
+		const snap = takeSnapshot("A", "k", scope);
+		writeFileSync(plan, "P2 changed\n");
+		writeFileSync(guard, "G2 changed\n");
+		const changes = diffSnapshot(snap, scope);
+		expect(paths(changes).toSorted()).toEqual([guard, plan].toSorted());
+		expect(applyChangeDecision(snap, scope, changes).map((a) => a.action)).toEqual(["restored", "restored"]);
+		expect(readFileSync(plan, "utf8")).toBe("P1\n");
+		expect(readFileSync(guard, "utf8")).toBe("G1\n");
+	});
+
+	test("a new untracked file is removed on refusal", () => {
+		const f = fixture();
+		const snap = takeSnapshot("A", "k", f.scope());
+		writeFileSync(join(f.repo, "new.txt"), "new\n");
+		const changes = diffSnapshot(snap, f.scope());
+		expect(applyChangeDecision(snap, f.scope(), changes)).toEqual([{ path: join(f.repo, "new.txt"), action: "removed" }]);
+		expect(existsSync(join(f.repo, "new.txt"))).toBe(false);
+	});
+
+	test("secret-glob files are never copied, even when named", () => {
+		const f = fixture();
+		const env = join(f.repo, ".env");
+		const pem = join(f.repo, "x.pem");
+		const creds = join(f.repo, "config", "credentials.json");
+		mkdirSync(join(f.repo, "config"));
+		writeFileSync(env, "S=1\n");
+		writeFileSync(pem, "PEM\n");
+		writeFileSync(creds, "{}\n");
+		const dirtyPem = join(f.repo, "key.pem");
+		writeFileSync(dirtyPem, "k1\n");
+		git(f.repo, ["add", "key.pem"]);
+		git(f.repo, ["commit", "-qm", "key"]);
+		writeFileSync(dirtyPem, "k2\n");
+		const snap = takeSnapshot("A", "k", f.scope({ copy: [env, pem, creds] }));
+		expect(snap.bytes.size).toBe(0);
+		for (const p of [env, pem, creds, dirtyPem]) expect(snap.files[p]?.t).toBe("stat");
+	});
+
+	test("an extra config secret glob adds to the built-in list", () => {
+		const f = fixture();
+		const vault = join(f.repo, "x.vault");
+		writeFileSync(vault, "V\n");
+		expect(takeSnapshot("A", "k", f.scope({ copy: [vault] })).files[vault]?.t).toBe("blob");
+		const extra = takeSnapshot("A", "k", f.scope({ copy: [vault], secretGlobs: [...BUILTIN_SECRET_GLOBS, "**/*.vault"] }));
+		expect(extra.files[vault]?.t).toBe("stat");
+	});
+
+	test("a named file over 1 MiB is stat only and not restorable", () => {
+		const f = fixture();
+		const big = join(f.repo, "big.bin");
+		writeFileSync(big, Buffer.alloc(2 << 20, 1));
+		const scope = f.scope({ copy: [big] });
+		const snap = takeSnapshot("A", "k", scope);
+		writeFileSync(big, "y");
+		const changes = diffSnapshot(snap, scope);
+		expect(snap.files[big]?.t).toBe("stat");
+		expect(applyChangeDecision(snap, scope, changes)).toEqual([{ path: big, action: "not restored" }]);
+	});
+
+	test("dirty files past the 4 MiB per-call cap are stat only", () => {
+		const f = fixture();
+		const names = ["d1.bin", "d2.bin", "d3.bin", "d4.bin", "d5.bin"].map((n) => join(f.repo, n));
+		for (const p of names) writeFileSync(p, "x\n");
+		git(f.repo, ["add", "."]);
+		git(f.repo, ["commit", "-qm", "dirs"]);
+		for (const p of names) writeFileSync(p, Buffer.alloc(900 * 1024, 2));
+		const snap = takeSnapshot("A", "k", f.scope());
+		expect(names.slice(0, 4).map((p) => snap.files[p]?.t)).toEqual(["blob", "blob", "blob", "blob"]);
+		expect(snap.files[names[4] as string]?.t).toBe("stat");
+	});
+
+	test("untracked notes and files inside an untracked dir are not copied", () => {
+		const f = fixture();
+		const notes = join(f.repo, "notes.md");
+		mkdirSync(join(f.repo, "archive"));
+		writeFileSync(notes, "n\n");
+		writeFileSync(join(f.repo, "archive", "old.txt"), "o\n");
+		const snap = takeSnapshot("A", "k", f.scope());
+		expect(snap.files[notes]?.t).toBe("stat");
+		expect(snap.files[join(f.repo, "archive", "old.txt")]).toBeUndefined();
+	});
+});
+
+const modeOf = (p: string): number => statSync(p).mode & 0o777;
+
+describe("store", () => {
+	test("store dirs and files are 0700 and 0600, even under umask 0 and a pre-existing 0755 dir", () => {
+		const f = fixture();
+		const root = join(f.state, "change-snapshots");
+		mkdirSync(root, { recursive: true });
+		chmodSync(root, 0o755);
+		writeFileSync(f.tracked, "dirty\n");
+		const old = process.umask(0);
+		try {
+			saveSnapshot(f.state, takeSnapshot("A", "k", f.scope()), Date.now());
+		} finally {
+			process.umask(old);
+		}
+		for (const n of readdirSync(root)) expect(["calls", "blobs", "gc-at"]).toContain(n);
+		expect(modeOf(root)).toBe(0o700);
+		expect(modeOf(join(root, "calls"))).toBe(0o700);
+		expect(modeOf(join(root, "blobs"))).toBe(0o700);
+		for (const b of readdirSync(join(root, "blobs"))) expect(modeOf(join(root, "blobs", b))).toBe(0o600);
+		for (const c of readdirSync(join(root, "calls"))) expect(modeOf(join(root, "calls", c))).toBe(0o600);
+	});
+
+	test("takeSaved takes the oldest untaken entry once; dropSaved removes it", () => {
+		const f = fixture();
+		const T = Date.now();
+		writeFileSync(f.tracked, "one\n");
+		const s1 = takeSnapshot("A", "k", f.scope(), T);
+		saveSnapshot(f.state, s1, T);
+		writeFileSync(f.tracked, "two\n");
+		const s2 = takeSnapshot("A", "k", f.scope(), T);
+		saveSnapshot(f.state, s2, T);
+		expect(takeSaved(f.state, "A", "k")?.id).toBe(s1.id);
+		expect(takeSaved(f.state, "A", "k")?.id).toBe(s2.id);
+		expect(takeSaved(f.state, "A", "k")).toBeNull();
+		dropSaved(f.state, "A", "k", s1.id);
+		dropSaved(f.state, "A", "k", s2.id);
+		const calls = join(f.state, "change-snapshots", "calls");
+		expect(readdirSync(calls).flatMap((n) => readFileSync(join(calls, n), "utf8"))).not.toContain(s1.id);
+	});
+
+	test("the key ignores input key order; another agent or other input finds nothing", () => {
+		const f = fixture();
+		expect(callKey("Edit", undefined, { a: 1, b: 2 })).toBe(callKey("Edit", undefined, { b: 2, a: 1 }));
+		const key = callKey("Edit", undefined, { a: 1, b: 2 });
+		saveSnapshot(f.state, takeSnapshot("A", key, f.scope()), Date.now());
+		expect(takeSaved(f.state, "B", key)).toBeNull();
+		expect(takeSaved(f.state, "A", callKey("Edit", undefined, { a: 2 }))).toBeNull();
+		expect(takeSaved(f.state, "A", callKey("Edit", undefined, { b: 2, a: 1 }))?.key).toBe(key);
+	});
+
+	test("a call id and agent never reach a store file name", () => {
+		const f = fixture();
+		const key = callKey("Edit", "../../x", {});
+		saveSnapshot(f.state, takeSnapshot("../evil", key, f.scope()), Date.now());
+		const calls = join(f.state, "change-snapshots", "calls");
+		for (const n of readdirSync(calls)) expect(n).toMatch(/^[0-9a-f]{64}\.json$/);
+	});
+
+	test("a tampered blob is not restored: nothing is written", () => {
+		const f = fixture();
+		const a = join(f.repo, "a.txt");
+		const b = join(f.repo, "b.txt");
+		writeFileSync(a, "A1\n");
+		writeFileSync(b, "B1\n");
+		const scope = f.scope({ copy: [a, b] });
+		const T = Date.now();
+		saveSnapshot(f.state, takeSnapshot("A", "k", scope, T), T);
+		writeFileSync(a, "A2 changed\n");
+		writeFileSync(b, "B2 changed\n");
+		const blobs = join(f.state, "change-snapshots", "blobs");
+		for (const n of readdirSync(blobs)) writeFileSync(join(blobs, n), "garbage");
+		const taken = takeSaved(f.state, "A", "k");
+		if (!taken) throw new Error("no entry");
+		const applied = applyChangeDecision(taken, scope, diffSnapshot(taken, scope));
+		expect(applied.map((x) => x.action)).not.toContain("restored");
+		expect(readFileSync(a, "utf8")).toBe("A2 changed\n");
+		expect(readFileSync(b, "utf8")).toBe("B2 changed\n");
+	});
+
+	test("a snapshot whose roots fall outside the scope is refused whole", () => {
+		const f = fixture();
+		writeFileSync(f.tracked, "x\n");
+		const snap = takeSnapshot("A", "k", f.scope());
+		const changes = diffSnapshot(snap, f.scope());
+		const bad = { ...snap, roots: [{ top: "/", head: null, untracked: [] }] };
+		expect(applyChangeDecision(bad, f.scope(), changes).map((x) => x.action)).not.toContain("restored");
+		expect(readFileSync(f.tracked, "utf8")).toBe("x\n");
+	});
+
+	test("a symlink left where a tracked file was is replaced; its target is never written", () => {
+		const f = fixture();
+		const snap = takeSnapshot("A", "k", f.scope());
+		writeFileSync(f.tracked, "v2\n");
+		git(f.repo, ["commit", "-qam", "edit"]);
+		const changes = diffSnapshot(snap, f.scope());
+		const outside = join(f.home, "outside.txt");
+		writeFileSync(outside, "OUT\n");
+		rmSync(f.tracked);
+		symlinkSync(outside, f.tracked);
+		expect(applyChangeDecision(snap, f.scope(), changes)).toEqual([{ path: f.tracked, action: "restored" }]);
+		expect(lstatSync(f.tracked).isFile()).toBe(true);
+		expect(readFileSync(f.tracked, "utf8")).toBe("v1\n");
+		expect(readFileSync(outside, "utf8")).toBe("OUT\n");
+	});
+
+	test("a call's post-state is rebased onto the agent's other pending entries", () => {
+		const f = fixture();
+		writeFileSync(f.tracked, "d1\n");
+		const T = Date.now();
+		const s1 = takeSnapshot("A", "k1", f.scope(), T);
+		saveSnapshot(f.state, s1, T);
+		saveSnapshot(f.state, takeSnapshot("A", "k2", f.scope(), T), T);
+		writeFileSync(f.tracked, "v2\n");
+		git(f.repo, ["commit", "-qam", "edit"]);
+		const head = git(f.repo, ["rev-parse", "HEAD"]);
+		rebasePending(f.state, "A", diffSnapshot(s1, f.scope()));
+		expect(takeSaved(f.state, "A", "k2")?.files[f.tracked]).toEqual({ t: "head", head });
+	});
+
+	test("GC prunes entries past the TTL and their blobs; a live entry keeps its blob", () => {
+		const f = fixture();
+		const old = join(f.repo, "old.txt");
+		const live = join(f.repo, "live.txt");
+		writeFileSync(old, "O1\n");
+		writeFileSync(live, "L1\n");
+		const T0 = Date.now();
+		saveSnapshot(f.state, takeSnapshot("A", "old", f.scope({ copy: [old] }), T0), T0);
+		const T1 = T0 + 2 * HOUR - 60_000;
+		saveSnapshot(f.state, takeSnapshot("A", "live", f.scope({ copy: [live] }), T1), T1);
+		gcSnapshots(f.state, T1);
+		expect(readdirSync(join(f.state, "change-snapshots", "blobs"))).toHaveLength(1);
+		expect(takeSaved(f.state, "A", "old")).toBeNull();
+		expect(takeSaved(f.state, "A", "live")?.bytes.size).toBe(1);
+	});
+
+	test("a taken entry keeps its bytes in memory across a GC", () => {
+		const f = fixture();
+		const live = join(f.repo, "live.txt");
+		writeFileSync(live, "L1\n");
+		const T = Date.now();
+		const scope = f.scope({ copy: [live] });
+		saveSnapshot(f.state, takeSnapshot("A", "k", scope, T), T);
+		const taken = takeSaved(f.state, "A", "k");
+		if (!taken) throw new Error("no entry");
+		gcSnapshots(f.state, T + 2 * HOUR);
+		writeFileSync(live, "L2 changed\n");
+		expect(applyChangeDecision(taken, scope, diffSnapshot(taken, scope)).map((x) => x.action)).toEqual(["restored"]);
+		expect(readFileSync(live, "utf8")).toBe("L1\n");
+	});
+});

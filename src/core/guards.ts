@@ -9,4 +9,5 @@ export * from "./guards/spawn.ts";
 export * from "./guards/tool.ts";
 export * from "./guards/plan-edit.ts";
 export * from "./guards/stop.ts";
+export * from "./guards/changes.ts";
 export { reviewHash } from "./plan-approval.ts";

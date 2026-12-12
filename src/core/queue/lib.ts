@@ -924,10 +924,11 @@ function bunGlobalRoot(): string {
 	return process.env.BUN_INSTALL ? path.resolve(expandHome(process.env.BUN_INSTALL)) : `${currentHome()}/.bun`;
 }
 
-export function protectedPaths(paths: QueuePaths): string[] {
+/** The guard code surface: the files and dirs whose change a refused tool call is undone for (plan 20261212_0634 P1). Split out of protectedPaths so the snapshot engine can name it. */
+export function guardCodePaths(paths: QueuePaths): string[] {
 	const agent = paths.agent_dir;
 	const home = currentHome();
-	const out = [
+	return [
 		`${agent}/extensions/`,
 		`${agent}/queue/`,
 		`${agent}/blockers/`,
@@ -936,6 +937,25 @@ export function protectedPaths(paths: QueuePaths): string[] {
 		`${agent}/AGENTS.md`,
 		`${agent}/CANCELLED.md`,
 		paths.cancelled,
+		`${agent}/notes/subagents.md`,
+		paths.subagents,
+		`${path.dirname(agent)}/git-no-verify-guard.mjs`,
+		`${home}/.local/bin/queue-check`,
+		`${home}/.local/bin/queue-close`,
+		`${home}/.local/bin/queue-cancel`,
+		`${home}/.local/bin/agent-ledger`,
+		`${home}/.local/bin/brief-lint`,
+		`${home}/.local/bin/main-start`,
+		`${home}/.local/bin/git`,
+		`${home}/.local/bin/git-secret-gate`,
+	];
+}
+
+export function protectedPaths(paths: QueuePaths): string[] {
+	const agent = paths.agent_dir;
+	const home = currentHome();
+	const out = [
+		...guardCodePaths(paths),
 		// The plan index (plan 20261031_0911 P2): append-only and 0444 on disk. Agents add or
 		// reorder through `neurastream queue add` / `queue move`; only the owner writes directly.
 		paths.queue_index,
@@ -948,26 +968,17 @@ export function protectedPaths(paths: QueuePaths): string[] {
 		// owner-only anchor of the mode facts. A write that could plant or edit it would make the
 		// writer's own dirt the truth, so no tool may touch it.
 		`${home}/.config/neurastream/guard-baseline`,
-		`${agent}/notes/subagents.md`,
-		paths.subagents,
 		`${agent}/.guard-unlock`,
 		paths.unlock,
-		`${path.dirname(agent)}/git-no-verify-guard.mjs`,
-		`${home}/.local/bin/queue-check`,
-		`${home}/.local/bin/queue-close`,
-		`${home}/.local/bin/queue-cancel`,
-		`${home}/.local/bin/agent-ledger`,
-		`${home}/.local/bin/brief-lint`,
-		`${home}/.local/bin/main-start`,
-		`${home}/.local/bin/git`,
-		`${home}/.local/bin/git-secret-gate`,
 		`${home}/.config/git-secret-gate/`,
-		// Where `bun add -g neurastream` lands; writeTargets points package
-		// operations here so they need the owner's unlock like any guard edit.
-		// The plugin dir is adapter surface: the installer lists it in the
-		// config's guards.protected (core never names a harness path).
-		`${bunGlobalRoot()}/install/global/node_modules/neurastream/`,
 	];
+	return [...out, ...packagePaths()];
+}
+
+/** The installed package surface: where `bun add -g neurastream` lands and its bins. writeTargets points package operations here so they need the owner's unlock like any guard edit. The plugin dir is adapter surface: the installer lists it in the config's guards.protected (core never names a harness path). */
+export function packagePaths(): string[] {
+	const home = currentHome();
+	const out = [`${bunGlobalRoot()}/install/global/node_modules/neurastream/`];
 	const pkg = packageManifest();
 	if (pkg) {
 		out.push(`${pkg.root}/`);

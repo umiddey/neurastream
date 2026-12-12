@@ -112,19 +112,19 @@ export function withFileLock<T>(lockPath: string, fn: () => T): T {
 }
 
 /**
- * Atomically write UTF-8 `data` to `filePath` via a unique sibling temp file and rename.
+ * Atomically write `data` (UTF-8 string or raw bytes) to `filePath` via a unique sibling temp file and rename.
  * When `mode` is provided, `chmodSync` runs on the temp file before `renameSync` so the
  * destination never passes through a more permissive window.
  *
  * Args:
  *     filePath (string): Target file path
- *     data (string): UTF-8 content to write
+ *     data (string | Uint8Array): content to write; strings are encoded as UTF-8
  *     mode (number | undefined): Optional POSIX file permissions applied before rename
  *
  * Returns:
  *     void
  */
-export function writeAtomicSync(filePath: string, data: string, mode?: number): void {
+export function writeAtomicSync(filePath: string, data: string | Uint8Array, mode?: number): void {
   mkdirSync(dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   try {

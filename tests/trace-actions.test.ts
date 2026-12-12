@@ -15,7 +15,7 @@ import { runDetectors } from "../src/core/incident-detectors.ts";
 import { readIncidents } from "../src/core/incidents.ts";
 import { runTraces } from "../src/cli/traces.ts";
 import { readEvents } from "../src/core/agent-score.ts";
-import { actionsRules, globMatch, ownedRepoOf, suspiciousActions, unreportedFindings, type ActionsRules } from "../src/core/trace-actions.ts";
+import { actionsRules, BUILTIN_SECRET_GLOBS, globMatch, ownedRepoOf, suspiciousActions, unreportedFindings, type ActionsRules } from "../src/core/trace-actions.ts";
 
 const DIRS: string[] = [];
 afterAll(() => {
@@ -239,7 +239,7 @@ traces:
 		expect(r.net_tools).toEqual(["curl", "wget"]);
 		expect(r.allowed_hosts).toEqual(["localhost"]);
 		expect(r.write_roots).toEqual([`${home}/Work`]);
-		expect(r.secret_globs).toEqual([`${home}/.ssh/**`]);
+		expect(r.secret_globs).toEqual([...BUILTIN_SECRET_GLOBS, `${home}/.ssh/**`]);
 		expect(r.deny_globs).toEqual([`${home}/.local/state/**`]);
 		expect(r.shell_patterns).toEqual(["| sh"]);
 		expect(r.shell_tools).toEqual(["bash", "eval"]);
