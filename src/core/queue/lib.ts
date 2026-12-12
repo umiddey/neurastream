@@ -848,7 +848,7 @@ export function writeTargets(toolName: string, input: Record<string, unknown>, c
 		if (target) add(target, cwd);
 		const text = String(input?.input ?? "");
 		for (const m of text.matchAll(/^\[([^\]\n]+?)#[0-9A-Fa-f]{4}\]/gm)) add(m[1] ?? "", cwd);
-		// omp's patch edit mode names its file as `@@:open <path>` instead of a `[PATH#TAG]` header.
+		// A patch-mode edit names its file as `@@:open <path>` instead of a `[PATH#TAG]` header.
 		for (const m of text.matchAll(/^@@:open[ \t]+(\S[^\n]*?)[ \t]*$/gm)) add(m[1] ?? "", cwd);
 		return [...out];
 	}
