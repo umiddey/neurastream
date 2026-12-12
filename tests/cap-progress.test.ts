@@ -37,7 +37,7 @@ test("at call cap, own indexed plan edits and selected reads are allowed, reads 
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("QUEUE_")));
   Object.assign(env, { HOME: root });
   const cfg = loadConfig({ home: root, env });
-  const event = (tool: string, input: Record<string, unknown>, calls = 100) => ({ tool, input, cwd: repo, agent: "sub" as const, agentId: "worker", calls, paths: [], writes: [], command: String(input?.command ?? "") });
+  const event = (tool: string, input: Record<string, unknown>, calls = 100) => ({ tool, input, cwd: repo, agent: "sub" as const, agentId: "worker", calls, paths: [], command: String(input?.command ?? "") });
   const editHashline = { path: plan, input: `[${plan}#AB12]\nPUT >40:\n+- recorded progress\n` };
   const editStructuredNotify = {
     i: "Writing final progress bullet to plan",

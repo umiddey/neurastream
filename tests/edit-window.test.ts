@@ -76,7 +76,6 @@ const mainEvent = (tool: string, input: Record<string, unknown>) => ({
   agentId: "main",
   calls: 0,
   paths: [],
-  writes: [],
   command: String(input?.command ?? ""),
 });
 

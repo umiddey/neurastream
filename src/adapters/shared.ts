@@ -20,6 +20,7 @@ import {
 	openQueue,
 	readWindow,
 } from "../core/guards.ts";
+import { postTool, saveCall, type Judgement, type Who } from "../core/guards/changes.ts";
 import { chatApprove } from "../core/plan-approval.ts";
 import { recordOut, resetEpochFromText } from "../core/provider-state.ts";
 import * as q from "../core/queue/lib.ts";
@@ -166,7 +167,7 @@ export function findFiles(root: string, predicate: (name: string) => boolean, ma
 		}
 	};
 	walk(root, 0);
-	return out.sort();
+	return out.toSorted();
 }
 
 /**
@@ -306,7 +307,7 @@ export function collectTraceRuns(files: string[], idForFile: (file: string) => s
 			byId.set(runId, { runId, file, mtimeSec });
 		}
 	}
-	return [...byId.values()].sort((a, b) => (a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : 0));
+	return [...byId.values()].toSorted((a, b) => (a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : 0));
 }
 
 /**
@@ -331,20 +332,6 @@ export function createTraceSource(
 			return match ? parseFileFn(match.file, runId) : [];
 		},
 	};
-}
-
-/**
- * Returns true if `tool` is treated as a write/mutation tool for guard checks.
- *
- * Args:
- *     tool (string): Canonical tool name
- *     cfg (Config): Loaded neurastream configuration
- *
- * Returns:
- *     boolean: Whether `tool` performs file writes
- */
-export function isWriteHookTool(tool: string, cfg: Config): boolean {
-	return cfg.guards.write_tools.includes(tool) || tool === "write" || tool === "edit" || tool === "ast_edit";
 }
 
 /**
@@ -400,10 +387,30 @@ export function writeJsonConfigObject(file: string, doc: Record<string, unknown>
 	writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`);
 }
 
+/** A grouped hook field the installer and doctor manage. */
+export type HookField = "SessionStart" | "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "Stop";
+
+/** Hook commands one harness wires. `postToolFailure` is set only where the harness has a PostToolUseFailure event. */
+export interface HookCmds {
+	sessionStart: string;
+	userPrompt: string;
+	preTool: string;
+	postTool: string;
+	postToolFailure?: string;
+	stop: string;
+}
+
+/** The PostToolUse-family hook fields a harness wires, each with its command. */
+function postToolFields(cmds: HookCmds): [HookField, string][] {
+	const fields: [HookField, string][] = [["PostToolUse", cmds.postTool]];
+	if (cmds.postToolFailure !== undefined) fields.push(["PostToolUseFailure", cmds.postToolFailure]);
+	return fields;
+}
+
 /**
- * Idempotently merges grouped `SessionStart`, `UserPromptSubmit`, `PreToolUse`, and `Stop` hooks
- * under `rootDoc.hooks` while upgrading legacy `neurastream guard ...` entries and preserving
- * unrelated keys/hooks.
+ * Idempotently merges grouped `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse` (and
+ * `PostToolUseFailure` where wired), and `Stop` hooks under `rootDoc.hooks` while upgrading legacy
+ * `neurastream guard ...` entries and preserving unrelated keys/hooks.
  *
  * Args:
  *     opts (object): Target file path, error label, legacy command strings, and new command strings
@@ -416,7 +423,7 @@ export function installGroupedHooksJson(opts: {
 	label: string;
 	legacyPreToolCmd: string;
 	legacyStopCmd: string;
-	cmds: { sessionStart: string; userPrompt: string; preTool: string; stop: string };
+	cmds: HookCmds;
 }): { hooksFile: string; changed: boolean } {
 	const rootDoc = readJsonConfigObject(opts.file, opts.label);
 	const hooksObj = rootDoc.hooks === undefined ? {} : asObj(rootDoc.hooks);
@@ -440,8 +447,13 @@ export function installGroupedHooksJson(opts: {
 		matcher: "*",
 	});
 	const stopUp = upgradeHookEntries(stopArr, { legacyCmds: [opts.legacyStopCmd], newCmd: opts.cmds.stop, grouped: true });
+	const postToolUps = postToolFields(opts.cmds).map(([field, cmd]) => {
+		const arr = hooksObj[field] === undefined ? [] : hooksObj[field];
+		if (!Array.isArray(arr)) throw new Error(`${opts.label}: ${opts.file} "hooks.${field}" must be an array`);
+		return [field, upgradeHookEntries(arr, { legacyCmds: [], newCmd: cmd, grouped: true, matcher: "*" })] as const;
+	});
 
-	if (!sessionStartUp.changed && !userPromptUp.changed && !preToolUp.changed && !stopUp.changed) {
+	if (!sessionStartUp.changed && !userPromptUp.changed && !preToolUp.changed && !stopUp.changed && !postToolUps.some(([, up]) => up.changed)) {
 		return { hooksFile: opts.file, changed: false };
 	}
 
@@ -453,6 +465,7 @@ export function installGroupedHooksJson(opts: {
 			UserPromptSubmit: userPromptUp.next,
 			PreToolUse: preToolUp.next,
 			Stop: stopUp.next,
+			...Object.fromEntries(postToolUps.map(([field, up]) => [field, up.next])),
 		},
 	});
 	return { hooksFile: opts.file, changed: true };
@@ -473,12 +486,8 @@ export function runHookDoctorChecks(opts: {
 	bin: string;
 	hooksFile: string;
 	env: NodeJS.ProcessEnv;
-	cmds: { sessionStart: string; userPrompt: string; preTool: string; stop: string };
-	hasHook?: (
-		doc: Record<string, unknown>,
-		field: "SessionStart" | "UserPromptSubmit" | "PreToolUse" | "Stop",
-		command: string,
-	) => boolean;
+	cmds: HookCmds;
+	hasHook?: (doc: Record<string, unknown>, field: HookField, command: string) => boolean;
 }): { ok: string[]; problems: string[] } {
 	const ok: string[] = [];
 	const problems: string[] = [];
@@ -493,11 +502,7 @@ export function runHookDoctorChecks(opts: {
 
 	const checkField =
 		opts.hasHook ??
-		((
-			doc: Record<string, unknown>,
-			field: "SessionStart" | "UserPromptSubmit" | "PreToolUse" | "Stop",
-			command: string,
-		): boolean => {
+		((doc: Record<string, unknown>, field: HookField, command: string): boolean => {
 			const hooks = asObj(doc.hooks);
 			const arr = hooks && Array.isArray(hooks[field]) ? hooks[field] : [];
 			return hasHookCommand(arr, command);
@@ -505,10 +510,11 @@ export function runHookDoctorChecks(opts: {
 
 	try {
 		const doc = asObj(JSON.parse(readFileSync(opts.hooksFile, "utf8")));
-		const checks: ["SessionStart" | "UserPromptSubmit" | "PreToolUse" | "Stop", string][] = [
+		const checks: [HookField, string][] = [
 			["SessionStart", opts.cmds.sessionStart],
 			["UserPromptSubmit", opts.cmds.userPrompt],
 			["PreToolUse", opts.cmds.preTool],
+			...postToolFields(opts.cmds),
 			["Stop", opts.cmds.stop],
 		];
 		for (const [field, cmd] of checks) {
@@ -544,7 +550,7 @@ export function runAdapterInstallCli(
 	try {
 		const res = installFn(currentHome());
 		console.log(
-			`neurastream adapter install ${name}: ${res.changed ? "wired" : "already wired"} SessionStart + UserPromptSubmit + PreToolUse + Stop hooks in ${res.hooksFile}`,
+			`neurastream adapter install ${name}: ${res.changed ? "wired" : "already wired"} SessionStart + UserPromptSubmit + PreToolUse + PostToolUse + Stop hooks in ${res.hooksFile}`,
 		);
 		return 0;
 	} catch (err) {
@@ -936,13 +942,13 @@ export function startPaneLimitWake(opts: PaneLimitWakeOptions): PaneLimitWake {
 export async function spawnHarnessMain(bin: string, args: string[], cfg?: Config): Promise<number> {
 	const env: NodeJS.ProcessEnv = { ...process.env, NEURASTREAM_MAIN_LAUNCHER: "1", NEURASTREAM_HARNESS: bin };
 	const wake = cfg ? startPaneLimitWake({ cfg, env, harness: bin }) : null;
-	const { promise, resolve } = Promise.withResolvers<number>();
+	const { promise, resolve: settle } = Promise.withResolvers<number>();
 	let settled = false;
 	const finish = (code: number): void => {
 		if (settled) return;
 		settled = true;
 		wake?.stop();
-		resolve(code);
+		settle(code);
 	};
 	const child = spawn(bin, args, { stdio: "inherit", env });
 	child.on("error", (err) => {
@@ -1056,8 +1062,7 @@ export function collectOwnerTurns(
 			if (turn) out.push(turn);
 		}
 	}
-	out.sort((a, b) => a.at - b.at);
-	return out;
+	return out.toSorted((a, b) => a.at - b.at);
 }
 
 /**
@@ -1081,8 +1086,7 @@ export function createTranscriptRunSource(
 				const run = buildRunFn(file, since);
 				if (run) runs.push(run);
 			}
-			runs.sort((a, b) => b.lastWriteAt - a.lastWriteAt);
-			return runs;
+			return runs.toSorted((a, b) => b.lastWriteAt - a.lastWriteAt);
 		},
 		mainSession: () => null,
 	};
@@ -1190,9 +1194,9 @@ export function handleStandardHook(opts: {
 	defaultId: string;
 	toolMap: Record<string, string>;
 	nativeSpawnTools?: readonly string[];
-	extraPaths?: (toolInput: Record<string, unknown>) => string[];
 	fallbackSessionId?: (payload: Record<string, unknown>) => string | undefined;
 	formatPreToolDeny: (reason: string) => string;
+	formatPostToolDeny: (reason: string, failed: boolean) => string;
 }): { code: number; stdout: string } {
 	const { event, stdinText, cfg, env } = opts;
 	if (event === "session-start") {
@@ -1231,23 +1235,30 @@ export function handleStandardHook(opts: {
 				return { code: 0, stdout: opts.formatPreToolDeny(nativeSpawnBlockReason(rawTool)) };
 			}
 		}
-		const toolInput = asObj(payload.tool_input) ?? asObj(payload.input) ?? {};
-		const cwd = str(payload.cwd) ?? process.cwd();
-		const command =
-			typeof toolInput.command === "string" ? toolInput.command : typeof toolInput.cmd === "string" ? toolInput.cmd : "";
-		const tool = canonicalHookTool(rawTool, cfg, opts.toolMap);
-		const extra = opts.extraPaths ? opts.extraPaths(toolInput) : [];
-		const pathVal = toolInput.file_path ?? toolInput.path ?? toolInput.file ?? extra[0];
-		const input: Record<string, unknown> = {
-			...toolInput,
-			...(command && typeof toolInput.command !== "string" ? { command } : {}),
-			...(typeof pathVal === "string" && typeof toolInput.path !== "string" ? { path: pathVal } : {}),
+		const call = hookCallOf(payload, cfg, opts.toolMap);
+		const who: Who = {
+			agent,
+			agentId: hookAgentId(env, opts.fallbackSessionId ? opts.fallbackSessionId(payload) : str(payload.session_id), opts.defaultId),
 		};
-		const paths = resolveHookPaths([toolInput.file_path, toolInput.path, toolInput.file, ...extra], cwd);
-		const writes = isWriteHookTool(tool, cfg) ? paths : [];
-		const agentId = hookAgentId(env, opts.fallbackSessionId ? opts.fallbackSessionId(payload) : str(payload.session_id), opts.defaultId);
-		const decision = checkTool({ tool, input, cwd, agent, agentId, calls: 0, paths, writes, command }, cfg);
-		return decision.allow ? { code: 0, stdout: "" } : { code: 0, stdout: opts.formatPreToolDeny(decision.reason) };
+		const decision = checkTool(
+			{ tool: call.tool, input: call.input, cwd: call.cwd, agent, agentId: who.agentId, calls: 0, paths: call.paths, command: call.command },
+			cfg,
+		);
+		if (!decision.allow) return { code: 0, stdout: opts.formatPreToolDeny(decision.reason) };
+		saveHookCall(cfg, who, str(payload.tool_use_id), call);
+		return { code: 0, stdout: "" };
+	}
+
+	if (event === "post-tool") {
+		if (!isHookActive(env) || !cfg) return { code: 0, stdout: "" };
+		const payload = parseHookPayload(stdinText);
+		const failed = str(payload.hook_event_name) === "PostToolUseFailure";
+		const who: Who = {
+			agent: hookAgent(env),
+			agentId: hookAgentId(env, opts.fallbackSessionId ? opts.fallbackSessionId(payload) : str(payload.session_id), opts.defaultId),
+		};
+		const refusal = hookPostToolRefusal(cfg, who, str(payload.tool_use_id), hookCallOf(payload, cfg, opts.toolMap), failed);
+		return refusal === null ? { code: 0, stdout: "" } : { code: 0, stdout: opts.formatPostToolDeny(refusal, failed) };
 	}
 
 	if (event === "stop") {
@@ -1257,6 +1268,48 @@ export function handleStandardHook(opts: {
 	}
 
 	return { code: 2, stdout: "" };
+}
+
+/** A hook call as the guard reads it: canonical tool, input, cwd, command and the paths it touches. */
+export interface HookCall {
+	tool: string;
+	input: Record<string, unknown>;
+	cwd: string;
+	command: string;
+	paths: string[];
+}
+
+/** Builds the call a hook payload describes. Pre-tool and post-tool build it the same way, so the saved call and the finished one pair. */
+export function hookCallOf(payload: Record<string, unknown>, cfg: Config, toolMap: Record<string, string>): HookCall {
+	const rawTool = str(payload.tool_name) ?? str(payload.tool) ?? "";
+	const toolInput = asObj(payload.tool_input) ?? asObj(payload.input) ?? {};
+	const cwd = str(payload.cwd) ?? process.cwd();
+	const command =
+		typeof toolInput.command === "string" ? toolInput.command : typeof toolInput.cmd === "string" ? toolInput.cmd : "";
+	const pathVal = toolInput.file_path ?? toolInput.path ?? toolInput.file;
+	const input: Record<string, unknown> = {
+		...toolInput,
+		...(command && typeof toolInput.command !== "string" ? { command } : {}),
+		...(typeof pathVal === "string" && typeof toolInput.path !== "string" ? { path: pathVal } : {}),
+	};
+	return {
+		tool: canonicalHookTool(rawTool, cfg, toolMap),
+		input,
+		cwd,
+		command,
+		paths: resolveHookPaths([toolInput.file_path, toolInput.path, toolInput.file], cwd),
+	};
+}
+
+/** Saves an allowed hook call so its PostToolUse event can judge what the call really changed. */
+export function saveHookCall(cfg: Config, who: Who, callId: string | undefined, call: HookCall): void {
+	saveCall(cfg.paths.queue_state, who, callId, call.tool, call.input, call.cwd, cfg, 0);
+}
+
+/** The refusal text for a finished hook call the guard judged, or null when it is allowed or was never saved. */
+export function hookPostToolRefusal(cfg: Config, who: Who, callId: string | undefined, call: HookCall, failed: boolean): string | null {
+	const judged: Judgement | null = postTool(cfg.paths.queue_state, who, callId, call.tool, call.input, call.cwd, cfg, failed);
+	return judged && !judged.allowed ? judged.reasons.join("\n") : null;
 }
 
 function activeHeavyOwner(cfg: Config): string | null {

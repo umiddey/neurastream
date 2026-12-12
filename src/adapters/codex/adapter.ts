@@ -5,7 +5,7 @@ import { basename, join } from "node:path";
 import type { OwnerTurn, Run, RunSource, TraceEvent, TraceRun, TraceSource, TraceUsage } from "../../core/adapter.ts";
 import type { Config } from "../../core/config.ts";
 import type { SpawnProfile } from "../../core/runner.ts";
-import { extractPatchPaths, LEGACY_PRE_TOOL_CMD, LEGACY_STOP_CMD } from "../hook-bridge.ts";
+import { LEGACY_PRE_TOOL_CMD, LEGACY_STOP_CMD } from "../hook-bridge.ts";
 import type { HarnessAdapter } from "../index.ts";
 import {
 	addUsageTotals,
@@ -40,6 +40,9 @@ export const CODEX_USER_PROMPT_CMD = "neurastream adapter hook codex user-prompt
 
 /** Hook command wired into Codex CLI's PreToolUse lifecycle. */
 export const CODEX_PRE_TOOL_CMD = "neurastream adapter hook codex pre-tool";
+
+/** Hook command wired into Codex CLI's PostToolUse lifecycle. */
+export const CODEX_POST_TOOL_CMD = "neurastream adapter hook codex post-tool";
 
 /** Hook command wired into Codex CLI's Stop lifecycle. */
 export const CODEX_STOP_CMD = "neurastream adapter hook codex stop";
@@ -461,14 +464,14 @@ export function handleCodexHook(
 		defaultId: "codex",
 		toolMap: CODEX_TOOL_MAP,
 		nativeSpawnTools: ["spawn_agent"],
-		extraPaths: extractPatchPaths,
 		fallbackSessionId: (payload) => str(payload.session_id) ?? str(payload.thread_id),
 		formatPreToolDeny: (reason) => JSON.stringify({ decision: "deny", reason }),
+		formatPostToolDeny: (reason) => JSON.stringify({ decision: "block", reason }),
 	});
 }
 
 /**
- * Idempotently merges `SessionStart`, `UserPromptSubmit`, `PreToolUse`, and `Stop` hooks into
+ * Idempotently merges `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, and `Stop` hooks into
  * `$HOME/.codex/hooks.json`, upgrading legacy `neurastream guard ...` entries and detecting both
  * flat `{ command }` and grouped `{ hooks: [...] }` forms while preserving all existing entries.
  *
@@ -488,6 +491,7 @@ export function installCodex(home: string): { hooksFile: string; changed: boolea
 			sessionStart: CODEX_SESSION_START_CMD,
 			userPrompt: CODEX_USER_PROMPT_CMD,
 			preTool: CODEX_PRE_TOOL_CMD,
+			postTool: CODEX_POST_TOOL_CMD,
 			stop: CODEX_STOP_CMD,
 		},
 	});
@@ -513,6 +517,7 @@ export function doctorCodex(home: string, env: NodeJS.ProcessEnv = process.env):
 			sessionStart: CODEX_SESSION_START_CMD,
 			userPrompt: CODEX_USER_PROMPT_CMD,
 			preTool: CODEX_PRE_TOOL_CMD,
+			postTool: CODEX_POST_TOOL_CMD,
 			stop: CODEX_STOP_CMD,
 		},
 	});

@@ -41,7 +41,6 @@ function shellPlanWrite(): ToolEvent {
 		agentId: "MAIN",
 		calls: 0,
 		paths: [],
-		writes: [],
 		command: "",
 		runningJobs: [],
 	};
@@ -50,7 +49,7 @@ function shellPlanWrite(): ToolEvent {
 // A protected guard file write: refused under tool.protected, which is pinned.
 function protectedWrite(): ToolEvent {
 	const path = cfg.paths.unlock;
-	return { ...shellPlanWrite(), tool: "write", input: { path, content: "" }, cwd: HOME, paths: [path], writes: [path] };
+	return { ...shellPlanWrite(), tool: "write", input: { path, content: "" }, cwd: HOME, paths: [path] };
 }
 
 function levelsWith(rules: RuleLevels["rules"]): void {

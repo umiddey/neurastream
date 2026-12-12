@@ -421,7 +421,7 @@ test("a fresh install (no Allowed agent yet) is not a problem: the review.agents
 // --- P4j: a relative plan target is refused for every agent (the sub edit lands on a missing file, so the plan gate never sees it) ---
 
 function editEvent(agent: "main" | "sub", input: Record<string, unknown>, tool = "edit"): ToolEvent {
-	return { tool, input, cwd: REPO, agent, agentId: "p4j", calls: 1, paths: [], writes: [], command: "" };
+	return { tool, input, cwd: REPO, agent, agentId: "p4j", calls: 1, paths: [], command: "" };
 }
 
 const PLAN_NAME = "20261030_0100_locked.md";
@@ -516,7 +516,6 @@ const subEvent = (tool: string, input: Record<string, unknown>) => ({
 	agentId: "s1",
 	calls: 0,
 	paths: [],
-	writes: [],
 	command: "",
 });
 const bypassCfg = { ...gcfg, guards: { ...gcfg.guards, bypass_spawn: ["opencode run"] } };
@@ -571,7 +570,7 @@ test("Main's shell launch of a bypass agent naming an unreviewed plan is denied"
 	rmSync(join(GSTATE, "incidents.jsonl"), { force: true });
 	freshProgress();
 	const input = { command: `opencode run "Work ${LOCKED} on P1"` };
-	const main = { tool: "bash", input, cwd: REPO, agent: "main" as const, agentId: "m1", calls: 0, paths: [], writes: [], command: "" };
+	const main = { tool: "bash", input, cwd: REPO, agent: "main" as const, agentId: "m1", calls: 0, paths: [], command: "" };
 	expect(checkTool(main, bypassCfg)).toMatchObject({
 		allow: false,
 		reason: expect.stringContaining("no current reviewer PASS"),
@@ -586,7 +585,7 @@ const REVIEW_SPAWNS = join(GSTATE, "review-spawns.json");
 const reviewSpawns = (): Record<string, { plan: string; verdicts: number }> => (existsSync(REVIEW_SPAWNS) ? JSON.parse(readFileSync(REVIEW_SPAWNS, "utf8")) : {});
 const reviewsNow = (): Record<string, { verdict: string }> => (existsSync(REVIEWS) ? JSON.parse(readFileSync(REVIEWS, "utf8")).reviews : {});
 const spawnedAs = (tool: string, input: Record<string, unknown>, agentId: string, extra: Record<string, unknown> = {}): ToolEvent =>
-	({ tool, input, cwd: REPO, agent: "sub", agentId, calls: 0, paths: [], writes: [], command: String(input.command ?? ""), ...extra }) as ToolEvent;
+	({ tool, input, cwd: REPO, agent: "sub", agentId, calls: 0, paths: [], command: String(input.command ?? ""), ...extra }) as ToolEvent;
 
 test("a named review spawn of its plan is registered and exempt", () => {
 	rmSync(REVIEW_SPAWNS, { force: true });
@@ -673,9 +672,9 @@ test("a review spawn's spawn, cancel and MCP tools are denied; read-only shell i
 test("a review spawn's edits and writes are judged post-tool, not refused pre-tool", () => {
 	registerReviewer();
 	expect(checkTool(spawnedAs("edit", {}, "rev1"), gcfg).allow).toBe(true);
-	expect(checkTool(spawnedAs("edit", {}, "rev1", { writes: [join(REPO, "src/x.ts")] }), gcfg).allow).toBe(true);
-	expect(checkTool(spawnedAs("write", {}, "rev1", { writes: [join(REPO, "docs/plans/20261030_0200_other.md")] }), gcfg).allow).toBe(true);
-	expect(checkTool(spawnedAs("edit", {}, "rev1", { writes: [LOCKED] }), gcfg).reason).not.toMatch(/review spawn/);
+	expect(checkTool(spawnedAs("edit", {}, "rev1", { paths: [join(REPO, "src/x.ts")] }), gcfg).allow).toBe(true);
+	expect(checkTool(spawnedAs("write", {}, "rev1", { paths: [join(REPO, "docs/plans/20261030_0200_other.md")] }), gcfg).allow).toBe(true);
+	expect(checkTool(spawnedAs("edit", {}, "rev1", { paths: [LOCKED] }), gcfg).reason).not.toMatch(/review spawn/);
 });
 
 test("a review spawn's read, grep and todo calls are allowed", () => {

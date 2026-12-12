@@ -82,7 +82,6 @@ function shellPlanWrite(c: Config): ToolEvent {
 		agentId: "MAIN",
 		calls: 0,
 		paths: [],
-		writes: [],
 		command: "",
 		runningJobs: [],
 	};

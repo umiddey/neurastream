@@ -222,7 +222,7 @@ import type { Plan } from "../src/core/queue/lib.ts";
 const NOW = 1760000000;
 
 function mainEvent(tool: string, input: Record<string, unknown>): ToolEvent {
-	return { tool, input, cwd: repo, agent: "main", agentId: "main", calls: 0, paths: [], writes: [], command: String(input?.command ?? "") };
+	return { tool, input, cwd: repo, agent: "main", agentId: "main", calls: 0, paths: [], command: String(input?.command ?? "") };
 }
 
 /** A change Main is allowed to make (a scratch file in the repo), counted by the edit window. */

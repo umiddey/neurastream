@@ -186,7 +186,7 @@ function origRun(body: string, blockers = ORIG_BLOCKERS): unknown {
 // the extension at runtime — a genuinely runtime-selected module, not a hidden static dependency.
 
 function toolEvent(tool: string, input: Record<string, unknown>, agent: "main" | "sub", calls = 0) {
-	return { tool, input, cwd: TOY, agent, agentId: agent === "main" ? "main" : "w1", calls, paths: [], writes: [], command: String(input.command ?? "") };
+	return { tool, input, cwd: TOY, agent, agentId: agent === "main" ? "main" : "w1", calls, paths: [], command: String(input.command ?? "") };
 }
 
 test("help names the guard command", () => {
@@ -680,7 +680,7 @@ describe("foreign deny-path (20261028_1228 P6, I-20261028-111)", () => {
 	const PLAN_WITH_BIN = TOY_PLAN.replace("- deny-path secret/**", `- deny-path secret/** ${join(HOME, ".local/bin")}/**`);
 
 	function sub(): ToolEvent {
-		return { tool: "bash", input: { command: CMD }, cwd: TOY, agent: "sub", agentId: "toy-worker", calls: 0, paths: [], writes: [], command: CMD };
+		return { tool: "bash", input: { command: CMD }, cwd: TOY, agent: "sub", agentId: "toy-worker", calls: 0, paths: [], command: CMD };
 	}
 
 	test("an agent staffed on another plan may run a command whose other targets this plan does not cover", () => {

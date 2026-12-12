@@ -41,7 +41,6 @@ function toolEvent(p: Record<string, unknown>): ToolEvent {
 		agentId: asString(p.agentId, "main"),
 		calls: asNumber(p.calls),
 		paths: asStringList(p.paths),
-		writes: asStringList(p.writes),
 		command: asString(p.command),
 		...(p.runningJobs === undefined ? {} : { runningJobs: asStringList(p.runningJobs) }),
 	};

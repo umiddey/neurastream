@@ -670,6 +670,7 @@ function textOf(path: string): string | null {
 /** Judges one saved call after it ran. Null when no state was saved for it. */
 export function postTool(stateDir: string, who: Who, callId: string | undefined, tool: string, input: Record<string, unknown>, cwd: string, cfg: Config, failed: boolean): Judgement | null {
 	const key = callKey(tool, callId, input);
+	if (!existsSync(callFile(stateDir, who.agentId, key))) return null;
 	const snap = takeSaved(stateDir, who.agentId, key);
 	if (!snap) return null;
 	const scope = scopeOf(who, cwd, cfg, input);

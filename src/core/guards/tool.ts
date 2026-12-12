@@ -533,7 +533,7 @@ function checkToolRules(e: ToolEvent, cfg: Config, runs?: RunSource): Decision {
 	const writes: string[] = [];
 	const dynamic: string[] = [];
 	const own = cfg.guards.write_tools.includes(e.tool) ? q.touchedPaths(e.tool, q.pathArgs(input), e.cwd) : q.shellWriteTargets(e.tool, input, e.cwd, cfg.paths, dynamic);
-	for (const p of [...(e.writes ?? []), ...own]) if (!writes.includes(p)) writes.push(p);
+	for (const p of own) if (!writes.includes(p)) writes.push(p);
 	// Notify secrets: no agent, main or sub, reads a webhook URL — with or without the unlock.
 	// A call that changes a secret is not a read: its target goes through the protected-write
 	// rule above, so the owner's unlock covers it like any guard file. P5g: the scan reads real

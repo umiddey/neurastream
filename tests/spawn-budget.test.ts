@@ -131,7 +131,7 @@ function guardCli(event: string, payload: unknown): { code: number; d: Decision 
 }
 
 function toolEvent(tool: string, input: Record<string, unknown>, agent: "main" | "sub", agentId: string, calls = 0) {
-	return { tool, input, cwd: TOY, agent, agentId, calls, paths: [], writes: [], command: String(input.command ?? "") };
+	return { tool, input, cwd: TOY, agent, agentId, calls, paths: [], command: String(input.command ?? "") };
 }
 
 const ALLOW: Decision = { allow: true, reason: "" };

@@ -164,11 +164,11 @@ test("two distinct QueuePaths configs do not interfere when evaluated interleave
 
 	// A is unlocked so writing A's index is allowed; B is locked so writing B's index is refused.
 	const writeA = checkTool(
-		{ tool: "write", input: { path: a.cfg.paths.queue_index, content: "" }, cwd: a.repo, agent: "main", agentId: "main", calls: 0, paths: [], writes: [], command: "" },
+		{ tool: "write", input: { path: a.cfg.paths.queue_index, content: "" }, cwd: a.repo, agent: "main", agentId: "main", calls: 0, paths: [], command: "" },
 		a.cfg,
 	);
 	const writeB = checkTool(
-		{ tool: "write", input: { path: b.cfg.paths.queue_index, content: "" }, cwd: b.repo, agent: "main", agentId: "main", calls: 0, paths: [], writes: [], command: "" },
+		{ tool: "write", input: { path: b.cfg.paths.queue_index, content: "" }, cwd: b.repo, agent: "main", agentId: "main", calls: 0, paths: [], command: "" },
 		b.cfg,
 	);
 	expect(writeA.allow).toBe(true);
@@ -195,7 +195,7 @@ test("calling queue, guard, and autonomy helpers never mutates process.env with 
 	currentTier(s.cfg);
 	checkInject({ agent: "main", inject: "hello" }, s.cfg);
 	checkTool(
-		{ tool: "read", input: { path: join(s.repo, "src/a.ts") }, cwd: s.repo, agent: "main", agentId: "main", calls: 0, paths: [], writes: [], command: "" },
+		{ tool: "read", input: { path: join(s.repo, "src/a.ts") }, cwd: s.repo, agent: "main", agentId: "main", calls: 0, paths: [], command: "" },
 		s.cfg,
 	);
 	checkStop({ agent: "main", callsSinceStop: 1, idleStops: 0, ledgerText: "" }, s.cfg);

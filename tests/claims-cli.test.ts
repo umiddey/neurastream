@@ -134,7 +134,7 @@ function capture(fn: () => number): { rc: number; out: string[] } {
 }
 
 function bashEv(agent: "main" | "sub", command: string): ToolEvent {
-	return { tool: "bash", input: { command }, cwd: TOY, agent, agentId: agent === "main" ? "m1" : "s1", calls: 0, paths: [], writes: [], command, runningJobs: [] };
+	return { tool: "bash", input: { command }, cwd: TOY, agent, agentId: agent === "main" ? "m1" : "s1", calls: 0, paths: [], command, runningJobs: [] };
 }
 
 test("claim next takes the highest free plan, skipping held, owner-waiting and waits-on plans", () => {

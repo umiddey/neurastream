@@ -44,7 +44,6 @@ function protectedWrite(): ToolEvent {
 		agentId: "MAIN",
 		calls: 0,
 		paths: [],
-		writes: [path],
 		command: "",
 		runningJobs: [],
 	};

@@ -74,7 +74,6 @@ const mainEvent = (tool: string, input: Record<string, unknown> = {}) => ({
 	agentId: "main",
 	calls: 0,
 	paths: [],
-	writes: [],
 	command: String(input?.command ?? ""),
 });
 
@@ -86,7 +85,6 @@ const subEvent = (calls: number) => ({
 	agentId: "w1",
 	calls,
 	paths: [],
-	writes: [],
 	command: "",
 });
 

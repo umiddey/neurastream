@@ -111,7 +111,6 @@ test("a subagent's bash agents allow is refused while locked and allowed after u
 		agentId: "w1",
 		calls: 0,
 		paths: [],
-		writes: [],
 		command: cmd,
 	});
 	const locked = guard("pre-tool", event("neurastream agents allow sneaky"));

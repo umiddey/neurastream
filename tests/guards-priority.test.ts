@@ -129,7 +129,6 @@ function taskSpawn(name: string, task: string, runningJobs?: string[]): ToolEven
 		agentId: "m0",
 		calls: 0,
 		paths: [],
-		writes: [],
 		command: "",
 		...(runningJobs === undefined ? {} : { runningJobs }),
 	};
@@ -381,7 +380,7 @@ test("one batch naming HIGH and LOW needs no skip for its own higher plan; only 
 			{ name: "w-low", agent: "toy-worker", task: `Work ${LOW} on P1`, context: "" },
 		],
 	};
-	const d = checkTool({ tool: "task", input, cwd: TOY, agent: "main", agentId: "m0", calls: 0, paths: [], writes: [], command: "", runningJobs: [] }, cfg);
+	const d = checkTool({ tool: "task", input, cwd: TOY, agent: "main", agentId: "m0", calls: 0, paths: [], command: "", runningJobs: [] }, cfg);
 	expect(d).toMatchObject({ allow: true });
 	// HIGH is now staffed by w-high: a further LOW spawn is refused on MID (rank 2), not HIGH
 	refresh(LOW);

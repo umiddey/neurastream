@@ -137,26 +137,6 @@ export function canonicalHookTool(rawTool: string, cfg: Config, map: Record<stri
 }
 
 /**
- * Extracts file paths referenced in unified `apply_patch` payloads (`*** Update/Add/Delete File: <path>`).
- *
- * Args:
- *     input (Record<string, unknown>): Tool input arguments object
- *
- * Returns:
- *     string[]: Raw file path strings extracted from patch text
- */
-export function extractPatchPaths(input: Record<string, unknown>): string[] {
-	const text = typeof input.patch === "string" ? input.patch : typeof input.input === "string" ? input.input : "";
-	if (!text) return [];
-	const out: string[] = [];
-	for (const m of text.matchAll(/^\*{3}\s+(?:Update|Add|Delete)\s+File:\s+(.+)$/gm)) {
-		const target = m[1]?.trim();
-		if (target) out.push(target);
-	}
-	return out;
-}
-
-/**
  * Checks whether `entries` already wires `command` in either flat `{ command }` or grouped `{ hooks: [...] }` form.
  *
  * Args:

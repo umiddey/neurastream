@@ -188,7 +188,6 @@ function toolEvent(tool: string, input: Record<string, unknown>, agent: "main" |
 		agentId: agent === "main" ? "main" : "w1",
 		calls,
 		paths: [],
-		writes: [],
 		command: String(input.command ?? ""),
 	};
 }

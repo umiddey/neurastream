@@ -125,7 +125,7 @@ function taskInput(brief: string): Record<string, unknown> {
 }
 
 function toolEvent(input: Record<string, unknown>, tool = "task"): ToolEvent {
-	return { tool, input, cwd: TOY, agent: "main", agentId: "m0", calls: 0, paths: [], writes: [], command: "" };
+	return { tool, input, cwd: TOY, agent: "main", agentId: "m0", calls: 0, paths: [], command: "" };
 }
 
 function stop(callsSinceStop: number, idleStops: number, ledgerText: string): StopEvent {

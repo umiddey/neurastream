@@ -220,7 +220,7 @@ test("delegated: the planner sub's brief-named NEW plan with its Planner header 
 	// The approved spawn binds the role; the create then passes the pre-tool seam (a new plan file
 	// is invisible to the indexed gates) and the plan-edit seam (header + no Main-only lines).
 	expect(bindPlanner("PlannerGlm", plan)).toBeNull();
-	const pre = checkTool({ tool: "write", input: { path: plan, content }, cwd: root, agent: "sub", agentId: "PlannerGlm", calls: 0, paths: [], writes: [], command: "" }, cfg);
+	const pre = checkTool({ tool: "write", input: { path: plan, content }, cwd: root, agent: "sub", agentId: "PlannerGlm", calls: 0, paths: [], command: "" }, cfg);
 	expect(pre.allow).toBe(true);
 	const d = checkPlanEdit({ path: plan, before: "", after: content, agent: "sub", agentId: "PlannerGlm" }, cfg);
 	expect(d.allow).toBe(true);
@@ -234,7 +234,7 @@ test("delegated: the named review spawn may write its own plan's verdict, anyone
 	writeFileSync(join(cfg.paths.queue_state, "review-spawns.json"), JSON.stringify({ revPunch: { plan, text: "", hash: "x", verdicts: 0, at: nowSec() } }));
 	writeFileSync(join(cfg.paths.queue_state, "staffing.json"), JSON.stringify({ [plan]: { names: ["revPunch"], at: 1, roles: { revPunch: "review" } } }));
 	const line = "- 2026-11-02 23:40 revPunch: PLAN REVIEW: PASS — redundant: none — inefficient: none — insecure: none\n";
-	const pre = checkTool({ tool: "edit", input: { path: plan, old_string: "## Progress\n", new_string: `## Progress\n${line}` }, cwd: root, agent: "sub", agentId: "revPunch", calls: 0, paths: [], writes: [], command: "" }, cfg);
+	const pre = checkTool({ tool: "edit", input: { path: plan, old_string: "## Progress\n", new_string: `## Progress\n${line}` }, cwd: root, agent: "sub", agentId: "revPunch", calls: 0, paths: [], command: "" }, cfg);
 	expect(pre.allow).toBe(true);
 	// The exemption is that one spawn on that one plan: a different reviewer is still refused.
 	const other = checkPlanEdit({ path: plan, before: "## Progress\n", after: "# Other\n", agent: "sub", agentId: "revOther" }, cfg);
@@ -495,7 +495,6 @@ const editOf = (plan: string, agentId: string, oldString: string, newString: str
 	agentId,
 	calls: 0,
 	paths: [],
-	writes: [],
 	command: "",
 });
 function staff(plan: string, roles: Record<string, string>): void {

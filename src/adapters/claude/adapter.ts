@@ -44,6 +44,9 @@ export const CLAUDE_USER_PROMPT_CMD = "neurastream adapter hook claude user-prom
 /** Hook command wired into Claude Code's PreToolUse lifecycle. */
 export const CLAUDE_PRE_TOOL_CMD = "neurastream adapter hook claude pre-tool";
 
+/** Hook command wired into Claude Code's PostToolUse and PostToolUseFailure lifecycles. */
+export const CLAUDE_POST_TOOL_CMD = "neurastream adapter hook claude post-tool";
+
 /** Hook command wired into Claude Code's Stop lifecycle. */
 export const CLAUDE_STOP_CMD = "neurastream adapter hook claude stop";
 
@@ -402,11 +405,15 @@ export function handleClaudeHook(
 					permissionDecisionReason: reason,
 				},
 			}),
+		formatPostToolDeny: (reason, failed) =>
+			failed
+				? JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUseFailure", additionalContext: reason } })
+				: JSON.stringify({ decision: "block", reason }),
 	});
 }
 
 /**
- * Idempotently merges `SessionStart`, `UserPromptSubmit`, `PreToolUse`, and `Stop` hooks into
+ * Idempotently merges `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, and `Stop` hooks into
  * `$HOME/.claude/settings.json`, upgrading legacy `neurastream guard ...` entries while preserving
  * all existing keys and hooks.
  *
@@ -426,6 +433,8 @@ export function installClaude(home: string): { hooksFile: string; changed: boole
 			sessionStart: CLAUDE_SESSION_START_CMD,
 			userPrompt: CLAUDE_USER_PROMPT_CMD,
 			preTool: CLAUDE_PRE_TOOL_CMD,
+			postTool: CLAUDE_POST_TOOL_CMD,
+			postToolFailure: CLAUDE_POST_TOOL_CMD,
 			stop: CLAUDE_STOP_CMD,
 		},
 	});
@@ -451,6 +460,8 @@ export function doctorClaude(home: string, env: NodeJS.ProcessEnv = process.env)
 			sessionStart: CLAUDE_SESSION_START_CMD,
 			userPrompt: CLAUDE_USER_PROMPT_CMD,
 			preTool: CLAUDE_PRE_TOOL_CMD,
+			postTool: CLAUDE_POST_TOOL_CMD,
+			postToolFailure: CLAUDE_POST_TOOL_CMD,
 			stop: CLAUDE_STOP_CMD,
 		},
 	});

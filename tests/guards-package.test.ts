@@ -59,7 +59,6 @@ function guardCli(agent: "main" | "sub", tool: string, input: Record<string, unk
 		agentId: agent === "main" ? "main" : "w1",
 		calls: 0,
 		paths: [],
-		writes: [],
 		command: String(input.command ?? ""),
 	};
 	const r = spawnSync("bun", [join(REPO, "src/cli/main.ts"), "guard", "pre-tool", "--json"], {

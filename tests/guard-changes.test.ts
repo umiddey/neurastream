@@ -92,7 +92,7 @@ describe("protectedHit and rawProtectedHit", () => {
 		const { home, cfg } = homeSetup();
 		const store = join(cfg.paths.queue_state, "change-snapshots", "blobs", "abc");
 		for (const command of [`echo x > ${store}`, "cat ~/.config/git-secret-gate/key"]) {
-			const e: ToolEvent = { tool: "bash", input: { command }, cwd: home, agent: "main", agentId: "M", calls: 0, paths: [], writes: [], command };
+			const e: ToolEvent = { tool: "bash", input: { command }, cwd: home, agent: "main", agentId: "M", calls: 0, paths: [], command };
 			const d = checkTool(e, cfg);
 			expect(d.allow).toBe(false);
 			expect(d.reason).toMatch(/protected guard file/);
