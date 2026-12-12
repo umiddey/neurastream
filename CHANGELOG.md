@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.59
+
+### Fixed
+
+- A reviewer can save its verdict again when its edit tool names the file as `@@:open <plan path>` (omp's patch edit mode). Before, plan-guard saw no target file and refused it with `tool.review-lock` ("may edit only its plan"), even though the path was the plan's own.
+
 ## 0.3.58
 
 ### Fixed
