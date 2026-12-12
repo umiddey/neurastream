@@ -8,6 +8,8 @@
 //   stdin     JSON {tool, input, cwd, agent: "main"|"sub", repo, plan, paths: [absolute paths],
 //             foreign?: true} — foreign: the caller is staffed on a different plan, so judge
 //             only the paths listed (deny-path prunes the rest)
+//             writes?: paths the call writes (pre-tool: shell/write targets; post-tool: covered changed paths)
+//             added?: lines a covered edit added (post-tool only)
 //   exit 0    allow;  exit 2 + one line on stderr = refuse the call with that reason.
 
 import { readFileSync, statSync } from "node:fs";
