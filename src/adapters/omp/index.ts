@@ -50,7 +50,7 @@ import { registerChatCommands } from "./chat-commands.ts";
 import { CLAIM_BEAT_MS, deliverOwnerInbox, OWNER_INBOX_POLL_MS, ownerInboxCursorPath, ownerInboxMessage, pendingInboxRecords, pressureTick, seedInboxFloor } from "./inbox.ts";
 import { adapterLog, MAIN_ENV } from "./launch.ts";
 import { postTool, saveCall } from "../../core/guards/changes.ts";
-// Registers the plugin-command matcher into core's writeTargets (side effect).
+// Registers the plugin-command matcher into core's shellWriteTargets (side effect).
 import { createLimitWake } from "./limit-wake.ts";
 import "./package-ops.ts";
 import { createRateLimitController, limitProbeSpawn, recordProviderOutFromRateLimit, recordProviderOutFromTask } from "./rate-limit-controller.ts";

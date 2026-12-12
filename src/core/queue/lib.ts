@@ -681,6 +681,13 @@ export function shellCwd(command: string, base: string): string {
 	}
 	return dir;
 }
+// Only a tool call's path arguments — the paths it names as targets, not its prose fields.
+export function pathArgs(input: Record<string, unknown>): Record<string, unknown> {
+	const out: Record<string, unknown> = {};
+	for (const key of ["path", "file"]) if (typeof input[key] === "string") out[key] = input[key];
+	return out;
+}
+
 export function touchedPaths(toolName: string, input: Record<string, unknown>, cwd: string): string[] {
 	const out = new Set<string>();
 	const base = typeof input?.cwd === "string" ? path.resolve(cwd, expandHome(input.cwd)) : cwd;
@@ -694,7 +701,6 @@ export function touchedPaths(toolName: string, input: Record<string, unknown>, c
 		if (typeof v === "string") for (const part of v.split(";")) add(part.replace(/:[\d+\-,]*(:raw)?$|:raw(:[\d+\-,]+)?$/, ""));
 	}
 	const text = JSON.stringify(input ?? {});
-	for (const m of text.matchAll(/\[([^\]\s#]+)#[0-9A-Fa-f]{4}\]/g)) add(m[1] ?? "");
 	for (const m of text.matchAll(/(?:^|[\s"'=:([])((?:~|\/)[^\s"'`;|&)\]\\]+)/g)) {
 		const tok = (m[1] ?? "").replace(/#[0-9A-Fa-f]{4}$/, "");
 		if (tok.startsWith("~") || tok.split("/").length > 2) add(tok);
@@ -822,40 +828,15 @@ function subagentsOpWrites(code: string): boolean {
 	return false;
 }
 
-export function writeTargets(toolName: string, input: Record<string, unknown>, cwd: string, paths?: Pick<QueuePaths, "agent_dir" | "subagents">, relative?: string[], dynamic?: string[]): string[] {
+export function shellWriteTargets(toolName: string, input: Record<string, unknown>, cwd: string, paths?: Pick<QueuePaths, "agent_dir" | "subagents">, dynamic?: string[]): string[] {
 	const out = new Set<string>();
 	const add = (raw: string, from: string) => {
 		const typed = String(raw).trim().replace(/^["']|["']$/g, "");
 		if (dynamic && dynamicWord(typed)) dynamic.push(typed);
 		const s = expandHome(typed);
 		if (!s || s.includes("://") || s.startsWith("$") || s === "/dev/null" || s.startsWith("/dev/")) return;
-		if (relative && !typed.startsWith("/")) relative.push(typed);
 		out.add(path.resolve(from, s));
 	};
-	if (toolName === "write") {
-		const target = String(input?.path ?? "");
-		if (target === "xd://ast_edit") {
-			let spec: Record<string, unknown> = {};
-			try {
-				spec = JSON.parse(String(input?.content ?? "{}"));
-			} catch {}
-			if (typeof spec.path === "string") add(spec.path, cwd);
-		} else if (!target.startsWith("xd://")) add(target.replace(/:raw$/, ""), cwd);
-		return [...out];
-	}
-	if (toolName === "edit") {
-		const target = typeof input?.path === "string" ? input.path : typeof input?.file === "string" ? input.file : "";
-		if (target) add(target, cwd);
-		const text = String(input?.input ?? "");
-		for (const m of text.matchAll(/^\[([^\]\n]+?)#[0-9A-Fa-f]{4}\]/gm)) add(m[1] ?? "", cwd);
-		// A patch-mode edit names its file as `@@:open <path>` instead of a `[PATH#TAG]` header.
-		for (const m of text.matchAll(/^@@:open[ \t]+(\S[^\n]*?)[ \t]*$/gm)) add(m[1] ?? "", cwd);
-		return [...out];
-	}
-	if (toolName === "ast_edit") {
-		if (typeof input?.path === "string") add(input.path, cwd);
-		return [...out];
-	}
 	if (!SHELL_TOOLS.has(toolName)) return [];
 	const code = String(input?.command ?? input?.code ?? "");
 	// A package/plugin/cutover command is a write even though none of the
@@ -880,6 +861,13 @@ export function writeTargets(toolName: string, input: Record<string, unknown>, c
 		const words = s.split(/\s+/).filter(Boolean);
 		const cmd = words[0]?.replace(/^.*\//, "") ?? "";
 		const args = words.slice(1).filter(w => !w.startsWith("-"));
+		for (const w of words) if (w.startsWith("of=")) add(w.slice(3), dir);
+		const outFlag = cmd === "curl" ? /^-[A-Za-z]*o$/ : cmd === "wget" ? /^-[A-Za-z]*O$/ : undefined;
+		if (outFlag) for (let i = 0; i < words.length; i++) {
+			const w = words[i]!;
+			if (w === "--output" || w === "--output-document" || outFlag.test(w)) add(words[i + 1] ?? "", dir);
+			else if (w.startsWith("--output=") || w.startsWith("--output-document=")) add(w.slice(w.indexOf("=") + 1), dir);
+		}
 		if (["rm", "mv", "touch", "truncate", "chmod", "ln", "tee", "unlink", "rmdir", "mkdir"].includes(cmd))
 			for (const a of cmd === "chmod" ? args.slice(1) : args) add(a, dir);
 		if (["cp", "install"].includes(cmd) && args.length) add(args[args.length - 1] ?? "", dir);
@@ -975,7 +963,7 @@ export function protectedPaths(paths: QueuePaths): string[] {
 	return [...out, ...packagePaths()];
 }
 
-/** The installed package surface: where `bun add -g neurastream` lands and its bins. writeTargets points package operations here so they need the owner's unlock like any guard edit. The plugin dir is adapter surface: the installer lists it in the config's guards.protected (core never names a harness path). */
+/** The installed package surface: where `bun add -g neurastream` lands and its bins. shellWriteTargets points package operations here so they need the owner's unlock like any guard edit. The plugin dir is adapter surface: the installer lists it in the config's guards.protected (core never names a harness path). */
 export function packagePaths(): string[] {
 	const home = currentHome();
 	const out = [`${bunGlobalRoot()}/install/global/node_modules/neurastream/`];

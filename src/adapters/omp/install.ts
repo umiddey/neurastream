@@ -11,7 +11,7 @@ import { stripBlock } from "../../core/agents-md.ts";
 import { configFile } from "../../core/config.ts";
 
 import { adapterLiveFiles, liveAgentsMd } from "./doctor.ts";
-// Registers the plugin-command matcher into core's writeTargets (side effect).
+// Registers the plugin-command matcher into core's shellWriteTargets (side effect).
 import "./package-ops.ts";
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 

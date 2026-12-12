@@ -877,9 +877,13 @@ export function runBlockers(plan: Plan, hit: string[], e: BlockerCall, cfg: Conf
  * The refusal for one really changed path, or null. `before` and `after` are its text (null when
  * not read or absent). Protected files apply to Main and subs; the other rules to subs only.
  */
+/** Main's rollover note: a path that is a .md directly in <state>/rollover/ (the unattended note turn). */
+export function isRolloverNote(p: string, cfg: Config): boolean {
+	return extname(p) === ".md" && dirname(resolve(p)) === join(mainStateDir(cfg), "rollover");
+}
+
 export function changeRefusal(p: string, before: string | null, after: string | null, ctx: CallCtx, cfg: Config): string | null {
-	// Main's rollover note: a Write of a .md directly in <state>/rollover/ (the unattended note turn).
-	const rolloverNote = ctx.agent === "main" && ctx.tool === "write" && extname(p) === ".md" && dirname(resolve(p)) === join(mainStateDir(cfg), "rollover");
+	const rolloverNote = ctx.agent === "main" && ctx.tool === "write" && isRolloverNote(p, cfg);
 	if (cfg.guards.write_tools.includes(ctx.tool) && unlockUntilMs(cfg) === null && protectedHit([p], cfg) !== null && !rolloverNote)
 		return protectedText(p, cfg);
 	if (ctx.agent !== "sub") return null;

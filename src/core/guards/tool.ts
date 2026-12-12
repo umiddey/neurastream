@@ -10,7 +10,7 @@ import { notifySecretReadHit } from "../notify.ts";
 import { providerOfModel } from "../provider-state.ts";
 import * as q from "../queue/lib.ts";
 import { readSweepPanes, recordSweepPane } from "../spawn-panes.ts";
-import { protectedHit, protectedText, rawProtectedHit, runBlockers } from "./changes.ts";
+import { isRolloverNote, protectedHit, protectedText, rawProtectedHit, runBlockers } from "./changes.ts";
 import { reviewLockProblem } from "./review.ts";
 import { bypassLaunch, taskLaunch } from "./spawn.ts";
 import {
@@ -24,7 +24,6 @@ import {
 	MAIN_PLAN_FILE,
 	mainCallsCapOn,
 	mainCallsExpired,
-	mainStateDir,
 	readStaffingEntries,
 	readWindow,
 	recordMainReads,
@@ -34,11 +33,6 @@ import {
 	updateWindow,
 } from "./state.ts";
 
-/** A raw target that names a plan: under a docs/plans/ directory, or a plan file name (YYYYMMDD_HHMM_*.md). */
-function isPlanName(raw: string): boolean {
-	return /(^|\/)docs\/plans\//.test(raw) || /^\d{8}_\d{4}_[^/]*\.md$/.test(raw.split("/").pop() ?? "");
-}
-const PLAN_WRITE_TOOLS: Record<string, true> = { edit: true, write: true, ast_edit: true };
 
 // Words a shell line may put before the tool: launchers, shells with -c, VAR=value, and a script path ending in main.ts.
 const LAUNCHERS: Record<string, true> = { bun: true, run: true, neurastream: true, node: true, npx: true, bunx: true, env: true, sudo: true, nohup: true, exec: true, bash: true, sh: true, zsh: true, "-c": true };
@@ -162,7 +156,7 @@ function landingCommand(input: Record<string, unknown>): boolean {
 // P5/P5c (plan 20261031_1207): the shell text a read-only fast path may never carry — a landing
 // command (push / MR merge), git add or commit, npm publish, a bypass_spawn launch, or a MUTATING
 // write. Landing and commit commands produce no write targets, so this text filter — not
-// writeTargets — is what keeps them out of the review lock's shell allow and the blocker skip.
+// shellWriteTargets — is what keeps them out of the review lock's shell allow and the blocker skip.
 // One predicate for both callers; reviewLockProblem denies it, subRules keeps the blockers on it.
 // The removal check uses the commit alternative only: `git add` stages; the check judges at commit.
 const GIT_ADD_OR_COMMIT = /\bgit\s+(add|commit)\b/;
@@ -177,13 +171,6 @@ function writesShellText(input: Record<string, unknown>, cfg: Config): boolean {
 // P5g: tools whose string fields are content — a task brief, the text a write or edit adds — are
 // prose, never reads; the notify-secret check scans only their path argument.
 const PROSE_TOOLS: Record<string, true> = { task: true, write: true, edit: true, ast_edit: true };
-
-// Only a tool call's path arguments — the paths it names as targets, not its prose fields.
-function pathArgs(input: Record<string, unknown>): Record<string, unknown> {
-	const out: Record<string, unknown> = {};
-	for (const key of ["path", "file"]) if (typeof input[key] === "string") out[key] = input[key];
-	return out;
-}
 
 /**
  * Evaluates subagent-specific tool rules (commit diff-check, closer/spawner CLI blocks, shell write
@@ -422,7 +409,7 @@ function targetVerdict(target: string, cfg: Config, runs: RunSource | undefined,
  * Main's stale-resume refusal, or null. A shell tool is judged on its command text: a
  * `resume_commands` hit refuses outright (a resumed session's cache state is unknowable), a
  * `pane_send_commands` hit resolves the send target — the first word after the entry that is not
- * a flag — and judges its idle. A write to `agent://<id>` judges the id's run: writeTargets drops
+ * a flag — and judges its idle. A write to `agent://<id>` judges the id's run: shellWriteTargets drops
  * every `://` path, so no other rule ever saw this write. `now` is unix seconds (NEURASTREAM_NOW
  * pins it in tests); run anchors use Run.lastWriteAt seconds, pane anchors the entry's ms `ts`.
  */
@@ -544,16 +531,9 @@ function checkToolRules(e: ToolEvent, cfg: Config, runs?: RunSource): Decision {
 	const paths: string[] = [];
 	for (const p of [...(e.paths ?? []), ...q.touchedPaths(e.tool, input, e.cwd)]) if (!paths.includes(p)) paths.push(p);
 	const writes: string[] = [];
-	const relative: string[] = [];
 	const dynamic: string[] = [];
-	for (const p of [...(e.writes ?? []), ...q.writeTargets(e.tool, input, e.cwd, cfg.paths, relative, dynamic)]) if (!writes.includes(p)) writes.push(p);
-	// A relative plan path resolves against cwd to a file that does not exist, so the plan gate never
-	// sees the edit (plan 20261028_1600 P4j). A plan is named by its absolute path, for every agent.
-	const relPlan = PLAN_WRITE_TOOLS[e.tool] ? relative.find(isPlanName) : undefined;
-	if (relPlan) {
-		log(cfg.paths.plan_guard_log, `BLOCK ${e.agent}:${e.agentId} tool=${e.tool} relative plan path: ${relPlan} rule=tool.relative-plan`);
-		return deny(`plan-guard: use the absolute plan path, not ${relPlan}. The plan gate cannot see a relative one.`, "tool.relative-plan");
-	}
+	const own = cfg.guards.write_tools.includes(e.tool) ? q.touchedPaths(e.tool, q.pathArgs(input), e.cwd) : q.shellWriteTargets(e.tool, input, e.cwd, cfg.paths, dynamic);
+	for (const p of [...(e.writes ?? []), ...own]) if (!writes.includes(p)) writes.push(p);
 	// Notify secrets: no agent, main or sub, reads a webhook URL — with or without the unlock.
 	// A call that changes a secret is not a read: its target goes through the protected-write
 	// rule above, so the owner's unlock covers it like any guard file. P5g: the scan reads real
@@ -561,7 +541,7 @@ function checkToolRules(e: ToolEvent, cfg: Config, runs?: RunSource): Decision {
 	// not a read — so prose tools (task, write/edit) scan just their path argument, while every
 	// other tool keeps the whole-input scan (glob/grep patterns arrive through it).
 	const secretPaths: string[] = [];
-	for (const p of [...(e.paths ?? []), ...q.touchedPaths(e.tool, PROSE_TOOLS[e.tool] === true ? pathArgs(input) : input, e.cwd)])
+	for (const p of [...(e.paths ?? []), ...q.touchedPaths(e.tool, PROSE_TOOLS[e.tool] === true ? q.pathArgs(input) : input, e.cwd)])
 		if (!secretPaths.includes(p)) secretPaths.push(p);
 	const secretHit = notifySecretReadHit(secretPaths.filter(p => !writes.includes(p)), cfg);
 	if (secretHit) {
@@ -570,14 +550,10 @@ function checkToolRules(e: ToolEvent, cfg: Config, runs?: RunSource): Decision {
 	}
 	// Main writes its own rollover note unattended (the note turn has nobody to ask). Only a Write
 	// of a .md directly in <state>/rollover/ is exempt; shell writes, subagents and relaunch.json stay refused.
-	const rolloverDir = path.join(mainStateDir(cfg), "rollover");
-	const openWrites =
-		e.agent === "main" && e.tool === "write"
-			? writes.filter(p => !(path.extname(p) === ".md" && path.dirname(path.resolve(p)) === rolloverDir))
-			: writes;
+	const rollover = e.agent === "main" && e.tool === "write" && writes.length > 0 && writes.every(p => isRolloverNote(p, cfg));
+	const openWrites = e.agent === "main" && e.tool === "write" ? writes.filter(p => !isRolloverNote(p, cfg)) : writes;
 	// Raw input that names a guard file is refused too (a shell command spells its target), except for
-	// reads and Main's rollover note, whose path openWrites already exempts.
-	const rollover = e.agent === "main" && e.tool === "write" && writes.length > 0 && openWrites.length === 0;
+	// reads and Main's rollover note.
 	const named = cfg.guards.read_tools.includes(e.tool) || rollover ? null : rawProtectedHit(e.tool, input, cfg);
 	const hit = protectedHit(openWrites, cfg) ?? named;
 	if (hit && unlockUntilMs(cfg) === null) {
