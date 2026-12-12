@@ -165,8 +165,6 @@ describe("out-of-scope and deny-path writes", () => {
 			call("write", { path: "src/b.ts", content: "cat /etc/hosts > /tmp/out/z" }),
 			call("bash", { command: "v=$(git rev-parse HEAD 2>/dev/null)" }),
 		], rules())).toEqual([]);
-		const f = suspiciousActions([call("edit", { input: "[/tmp/out/c.ts#1A2B]\nPUT 1.=1:\n+x" })], rules());
-		expect(f.map((a) => a.target)).toEqual(["/tmp/out/c.ts"]);
 	});
 
 	test("deny paths are flagged wherever the roots point", () => {

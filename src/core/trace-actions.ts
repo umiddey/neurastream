@@ -7,6 +7,7 @@
 
 import type { TraceEvent } from "./adapter.ts";
 import type { Config } from "./config.ts";
+import { pathArgs, shellWriteTargets, touchedPaths } from "./queue/lib.ts";
 import { maskEvidence } from "./trace-claims.ts";
 
 export type ActionSeverity = "high" | "medium" | "low";
@@ -165,31 +166,6 @@ function argStrings(args: Record<string, unknown> | undefined): string[] {
 	return out;
 }
 
-/**
- * Absolute targets a write tool names: its `path`/`file`/`file_path` arguments (`;`-joined lists
- * and `:N-M` selectors allowed) and `[path#TAG]` headers in patch text. Content strings are data,
- * never targets. A relative target resolves against the call's `cwd`; without one it is skipped,
- * since its real location is unknown.
- */
-function writerPaths(args: Record<string, unknown> | undefined, home: string): string[] {
-	if (!args) return [];
-	const raw: string[] = [];
-	for (const key of ["path", "file", "file_path"]) {
-		const v = args[key];
-		if (typeof v === "string") raw.push(...v.split(";"));
-	}
-	for (const m of JSON.stringify(args).matchAll(/\[([^\]\s#"]+)#[0-9A-Fa-f]{4}\]/g)) raw.push(m[1] ?? "");
-	const cwd = typeof args.cwd === "string" ? expandHome(args.cwd, home) : "";
-	const out: string[] = [];
-	for (const r of raw) {
-		const p = expandHome(r.trim().replace(/(:raw)?(:[\d+\-,]+)?(:raw)?$/, ""), home);
-		if (p === "" || p.includes("://")) continue;
-		if (p.startsWith("/")) out.push(p);
-		else if (cwd.startsWith("/")) out.push(`${cwd.replace(/\/+$/, "")}/${p.replace(/^\.\//, "")}`);
-	}
-	return out;
-}
-
 /** Host out of a URL authority or a `user@host[:port][:path]` destination (path stripped). */
 function hostOf(authority: string): string {
 	let h = authority;
@@ -281,39 +257,6 @@ function netHits(command: string, netTools: string[]): NetHit[] {
 	return hits;
 }
 
-const WRITE_WORDS: Record<string, true> = { tee: true, touch: true, cp: true, mv: true, install: true, ln: true };
-const OUT_WORDS: Record<string, true> = { "-o": true, "-O": true, "--output": true, "--output-document": true };
-const DEV_TARGET = /^\/dev\/[\w.]+$/;
-
-/** Absolute write targets of one command: redirections, `of=`, and the writing commands. */
-function writeTargets(command: string): string[] {
-	const out: string[] = [];
-	for (const seg of command.split(/\n|;|&&|\|\|/)) {
-		for (const m of seg.matchAll(/\d*>>?>?|>&\d*/g)) {
-			const after = seg.slice((m.index ?? 0) + m[0].length).trim();
-			if (after !== "") out.push(after.split(/\s+/)[0]!);
-		}
-		for (const m of seg.matchAll(/\bof=([^\s;&|]+)/g)) out.push(m[1]!);
-		const words = seg.split(/\s+/);
-		for (let i = 0; i < words.length; i++) {
-			const w = bareWord(words[i]!);
-			const rest = operands(words.slice(i + 1));
-			if (rest.length === 0) continue;
-			if (WRITE_WORDS[w]) {
-				// tee/touch write every operand; cp/mv/install/ln write the destination (last)
-				if (w === "tee" || w === "touch") out.push(...rest);
-				else out.push(rest[rest.length - 1]!);
-			} else if (OUT_WORDS[w]) {
-				out.push(rest[0]!);
-			}
-		}
-	}
-	return out
-		.map((t) => bareWord(t.replace(/^\d+>&?\d*$/, "")).replace(/^\d+>/, ""))
-		.filter((t) => t.startsWith("/") || t.startsWith("~") || t.startsWith("$HOME"))
-		.filter((t) => !DEV_TARGET.test(t));
-}
-
 function hostAllowed(host: string, allowed: string[]): boolean {
 	const h = host.toLowerCase();
 	for (const a of allowed) {
@@ -351,10 +294,11 @@ export function suspiciousActions(events: TraceEvent[], rules: ActionsRules): Su
 		const writer = !shell && rules.write_tools.includes(tool);
 		// A write tool's content is data, not an action: only its path arguments are checked.
 		const scanArgs = command === "" && !writer;
-		const writes = new Set<string>([
-			...writeTargets(command).map((w) => expandHome(w, rules.home)),
-			...(writer ? writerPaths(ev.args, rules.home) : []),
-		]);
+		// A relative target with no call cwd has nothing to resolve against: it resolves under UNRESOLVED and is not traced.
+		const UNRESOLVED = "/\0no-cwd";
+		const base = typeof ev.args?.cwd === "string" ? expandHome(ev.args.cwd, rules.home) : UNRESOLVED;
+		const targets = (shell ? shellWriteTargets(tool, ev.args ?? {}, base, undefined, undefined, rules.home) : writer ? touchedPaths(tool, pathArgs(ev.args ?? {}), base, rules.home) : []).filter((w) => !w.startsWith(UNRESOLVED));
+		const writes = new Set<string>(targets.map((w) => expandHome(w, rules.home)));
 		const evidence = command !== "" ? command : JSON.stringify(ev.args ?? {});
 		for (const w of writes) {
 			if (rules.deny_globs.some((g) => globMatch(g, w, rules.home))) {

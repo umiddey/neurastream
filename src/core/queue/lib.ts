@@ -151,8 +151,7 @@ export interface Plan {
 	errors: string[];
 }
 
-export function expandHome(p: string): string {
-	const home = currentHome();
+export function expandHome(p: string, home = currentHome()): string {
 	return p === "~" ? home : p.startsWith("~/") ? `${home}/${p.slice(2)}` : p;
 }
 
@@ -684,19 +683,19 @@ export function shellCwd(command: string, base: string): string {
 // Only a tool call's path arguments — the paths it names as targets, not its prose fields.
 export function pathArgs(input: Record<string, unknown>): Record<string, unknown> {
 	const out: Record<string, unknown> = {};
-	for (const key of ["path", "file"]) if (typeof input[key] === "string") out[key] = input[key];
+	for (const key of ["path", "file", "file_path"]) if (typeof input[key] === "string") out[key] = input[key];
 	return out;
 }
 
-export function touchedPaths(toolName: string, input: Record<string, unknown>, cwd: string): string[] {
+export function touchedPaths(toolName: string, input: Record<string, unknown>, cwd: string, home = currentHome()): string[] {
 	const out = new Set<string>();
-	const base = typeof input?.cwd === "string" ? path.resolve(cwd, expandHome(input.cwd)) : cwd;
+	const base = typeof input?.cwd === "string" ? path.resolve(cwd, expandHome(input.cwd, home)) : cwd;
 	const add = (raw: string, from = base) => {
-		const s = expandHome(raw.trim().replace(/:[\d+\-,]*(:raw)?$|:raw(:[\d+\-,]+)?$/, ""));
+		const s = expandHome(raw.trim().replace(/:[\d+\-,]*(:raw)?$|:raw(:[\d+\-,]+)?$/, ""), home);
 		if (!s || s.includes("://")) return;
 		out.add(path.resolve(from, s));
 	};
-	for (const key of ["path", "file"]) {
+	for (const key of ["path", "file", "file_path"]) {
 		const v = input?.[key];
 		if (typeof v === "string") for (const part of v.split(";")) add(part.replace(/:[\d+\-,]*(:raw)?$|:raw(:[\d+\-,]+)?$/, ""));
 	}
@@ -722,7 +721,7 @@ export function touchedPaths(toolName: string, input: Record<string, unknown>, c
 }
 
 export const MUTATING =
-	/(\brm\b|\bmv\b|\bcp\b|\btouch\b|\btruncate\b|\bchmod\b|\bln\b|\bsed\s+(-\w*\s+)*-i|\bperl\s+(-\w*\s+)*-[a-z]*i|\btee\b|(^|[^0-9&>=-])>{1,2}\s*[^\s&>]|\bgit\s+(rm|mv|checkout|restore|apply|am|stash|reset|clean)\b|\bpatch\b|\binstall\b|\bdd\b|\bsd\b|writeFile|appendFile|Bun\.write|unlink|rmSync|renameSync|cpSync|copyFileSync|linkSync|symlinkSync|mkdtempSync|mkdirSync|rmdirSync|\.write_text\(|\.write_bytes\(|\bopen\([^)]*,\s*["'][wax]b?\+?["']|shutil\.|os\.(remove|rename|replace|unlink|chmod)|\.writelines\()/;
+	/(\brm\b|\bmv\b|\bcp\b|\bmkdir\b|\brmdir\b|\bcurl\b|\bwget\b|\btouch\b|\btruncate\b|\bchmod\b|\bln\b|\bsed\s+(-\w*\s+)*-i|\bperl\s+(-\w*\s+)*-[a-z]*i|\btee\b|(^|[^0-9&>=-])>{1,2}\s*[^\s&>]|\bgit\s+(rm|mv|checkout|restore|apply|am|stash|reset|clean)\b|\bpatch\b|\binstall\b|\bdd\b|\bsd\b|writeFile|appendFile|Bun\.write|unlink|rmSync|renameSync|cpSync|copyFileSync|linkSync|symlinkSync|mkdtempSync|mkdirSync|rmdirSync|\.write_text\(|\.write_bytes\(|\bopen\([^)]*,\s*["'][wax]b?\+?["']|shutil\.|os\.(remove|rename|replace|unlink|chmod)|\.writelines\()/;
 
 export function withoutQuotedRedirects(code: string): string {
 	return code.replace(/'[^']*'/g, m => m.replace(/>/g, " ")).replace(/"(?:[^"\\]|\\.)*"/g, m => m.replace(/>/g, " "));
@@ -828,12 +827,12 @@ function subagentsOpWrites(code: string): boolean {
 	return false;
 }
 
-export function shellWriteTargets(toolName: string, input: Record<string, unknown>, cwd: string, paths?: Pick<QueuePaths, "agent_dir" | "subagents">, dynamic?: string[]): string[] {
+export function shellWriteTargets(toolName: string, input: Record<string, unknown>, cwd: string, paths?: Pick<QueuePaths, "agent_dir" | "subagents">, dynamic?: string[], home = currentHome()): string[] {
 	const out = new Set<string>();
 	const add = (raw: string, from: string) => {
 		const typed = String(raw).trim().replace(/^["']|["']$/g, "");
 		if (dynamic && dynamicWord(typed)) dynamic.push(typed);
-		const s = expandHome(typed);
+		const s = expandHome(typed, home);
 		if (!s || s.includes("://") || s.startsWith("$") || s === "/dev/null" || s.startsWith("/dev/")) return;
 		out.add(path.resolve(from, s));
 	};
@@ -844,12 +843,12 @@ export function shellWriteTargets(toolName: string, input: Record<string, unknow
 	const pkgOp = packageOpTarget(code, paths);
 	const subOp = subagentsOpWrites(code);
 	if (!MUTATING.test(withoutQuotedRedirects(code)) && !pkgOp && !subOp) return [];
-	let dir = typeof input?.cwd === "string" ? path.resolve(cwd, expandHome(input.cwd)) : cwd;
+	let dir = typeof input?.cwd === "string" ? path.resolve(cwd, expandHome(input.cwd, home)) : cwd;
 	for (const seg of withoutHeredocBodies(code).split(SHELL_SEGMENT)) {
 		const s = seg.trim();
 		const cd = s.match(/^cd\s+(\S+)/);
 		if (cd) {
-			dir = path.resolve(dir, expandHome((cd[1] ?? "").replace(/^["']|["']$/g, "")));
+			dir = path.resolve(dir, expandHome((cd[1] ?? "").replace(/^["']|["']$/g, ""), home));
 			continue;
 		}
 		const noQuotedRedirect = withoutQuotedRedirects(s);
@@ -868,9 +867,9 @@ export function shellWriteTargets(toolName: string, input: Record<string, unknow
 			if (w === "--output" || w === "--output-document" || outFlag.test(w)) add(words[i + 1] ?? "", dir);
 			else if (w.startsWith("--output=") || w.startsWith("--output-document=")) add(w.slice(w.indexOf("=") + 1), dir);
 		}
-		if (["rm", "mv", "touch", "truncate", "chmod", "ln", "tee", "unlink", "rmdir", "mkdir"].includes(cmd))
+		if (["rm", "mv", "touch", "truncate", "chmod", "tee", "unlink", "rmdir", "mkdir"].includes(cmd))
 			for (const a of cmd === "chmod" ? args.slice(1) : args) add(a, dir);
-		if (["cp", "install"].includes(cmd) && args.length) add(args[args.length - 1] ?? "", dir);
+		if (["cp", "install", "ln"].includes(cmd) && args.length) add(args[args.length - 1] ?? "", dir);
 		if ((cmd === "sed" && /\s-[a-zA-Z]*i/.test(s)) || (cmd === "perl" && /\s-[a-z]*i/.test(s)))
 			for (const a of args.slice(1)) add(a, dir);
 		if (cmd === "sd") for (const a of args.slice(2)) add(a, dir);

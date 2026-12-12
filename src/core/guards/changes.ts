@@ -700,6 +700,11 @@ function countEdit(tool: string, files: string[], cfg: Config): { why: string | 
 	});
 }
 
+/** A raw target that names a plan: under a docs/plans/ directory, or a plan file name (YYYYMMDD_HHMM_*.md). */
+function namesPlan(raw: string): boolean {
+	return /(^|\/)docs\/plans\//.test(raw) || /^\d{8}_\d{4}_[^/]*\.md$/.test(raw.split("/").pop() ?? "");
+}
+
 type Verdict = Omit<Judgement, "allowed">;
 
 function judge(changes: Change[], snap: Taken, cfg: Config, who: Who, call: Pick<CallCtx, "tool" | "input" | "cwd">, failed: boolean): { refused: Change[]; out: Verdict } {
@@ -714,6 +719,15 @@ function judge(changes: Change[], snap: Taken, cfg: Config, who: Who, call: Pick
 		out.reasons.push(reason);
 		if (!refused.includes(c)) refused.push(c);
 	};
+	// A relative plan path resolves against cwd to a worktree copy the plan gate never sees. Judged on the real change: the copy is restored.
+	const relPlan = cfg.guards.write_tools.includes(call.tool)
+		? ["path", "file", "file_path"].map((k) => call.input[k]).find((v): v is string => typeof v === "string" && !v.startsWith("/") && !v.startsWith("~") && namesPlan(v))
+		: undefined;
+	if (relPlan !== undefined) {
+		log(cfg.paths.plan_guard_log, `BLOCK ${who.agent}:${who.agentId} tool=${call.tool} relative plan path: ${relPlan} rule=tool.relative-plan`);
+		const target = resolve(call.cwd, relPlan);
+		for (const c of changes) if (pathsOf(c).includes(target)) refuse(c, `plan-guard: use the absolute plan path, not ${relPlan}. The plan gate cannot see a relative one. [rule tool.relative-plan]`);
+	}
 	const judgePath = (c: Change, path: string, before: Buffer | null | undefined): void => {
 		const isPlan = planAt(path, plans) !== null || MAIN_PLAN_FILE.test(path);
 		const lint = lintOn && wc.linters.some((l) => l.ext.includes(extname(path)));
@@ -750,7 +764,7 @@ function judge(changes: Change[], snap: Taken, cfg: Config, who: Who, call: Pick
 		for (const plan of plans) {
 			const hit = all.filter((p) => !isOrchestrationPath(p, plans, cfg.paths.queue_index) && planCovers(plan, p, plans));
 			if (!hit.length) continue;
-			const why = coveredRefusal(plan, hit, all, ctx, cfg);
+			const why = coveredRefusal(plan, hit, all, ctx, cfg, addedLines(changes, snap, hit));
 			if (why) for (const c of changes) if (pathsOf(c).some((p) => hit.includes(p))) refuse(c, why);
 		}
 	}
@@ -788,7 +802,7 @@ export interface CallCtx {
 }
 
 /** What a blocker script receives: the call's tool, input, cwd and agent. */
-export type BlockerCall = Pick<ToolEvent, "tool" | "input" | "cwd" | "agent">;
+export type BlockerCall = Pick<ToolEvent, "tool" | "input" | "cwd" | "agent"> & { writes?: string[]; added?: string };
 
 // The files that may hold the placeholder: the one that produces it and the tests that exercise it.
 const PLACEHOLDER_FILES = [/\/src\/core\/secret-redact\.ts$/, /\/tests\/secret-redact[^/]*\.test\.ts$/];
@@ -824,7 +838,7 @@ export function protectedText(hit: string, cfg: Config): string {
 function rawNames(cfg: Config): { always: string[]; nonShell: string[] } {
 	const code = guardCodePaths(cfg.paths);
 	const nonShell = [`${cfg.paths.queue_state.replace(/\/$/, "")}/`, ...packagePaths()];
-	const always = [...protectedPaths(cfg.paths).filter(p => !code.includes(p) && !nonShell.includes(p)), ...cfg.guards.protected.map(expandHome), ...notifyProtectedPaths(cfg)];
+	const always = [...protectedPaths(cfg.paths).filter(p => !code.includes(p) && !nonShell.includes(p)), ...cfg.guards.protected.map(p => expandHome(p)), ...notifyProtectedPaths(cfg)];
 	return { always, nonShell };
 }
 
@@ -853,7 +867,7 @@ export function runBlockers(plan: Plan, hit: string[], e: BlockerCall, cfg: Conf
 	for (const b of plan.blockers) {
 		try {
 			execFileSync(b.script, b.args, {
-				input: JSON.stringify({ tool: e.tool, input: e.input, cwd: e.cwd, agent: e.agent, repo: plan.repo, plan: plan.file, paths: hit, ...(foreign ? { foreign: true } : {}) }),
+				input: JSON.stringify({ tool: e.tool, input: e.input, cwd: e.cwd, agent: e.agent, repo: plan.repo, plan: plan.file, paths: hit, writes: e.writes, added: e.added, ...(foreign ? { foreign: true } : {}) }),
 				encoding: "utf8",
 				timeout: cfg.guards.blocker_timeout_ms,
 				stdio: ["pipe", "pipe", "pipe"],
@@ -914,12 +928,35 @@ export function changeRefusal(p: string, before: string | null, after: string | 
 	return null;
 }
 
+/** The lines the covered changes added: each after line with no matching before line (a multiset difference). A new dir's files and a stat-only before count whole. */
+function addedLines(changes: Change[], snap: Taken, hit: string[]): string {
+	const added: string[] = [];
+	for (const c of changes) {
+		const afters = c.walked
+			? c.walked.filter((w) => hit.includes(w.path)).map((w) => textOf(w.path))
+			: hit.includes(c.path) ? [c.afterBytes ? c.afterBytes.toString("utf8") : textOf(c.path)] : [];
+		if (!afters.length) continue;
+		const before = new Map<string, number>();
+		const old = c.walked ? null : beforeOf(snap, c);
+		if (old) for (const l of old.toString("utf8").split("\n")) before.set(l, (before.get(l) ?? 0) + 1);
+		for (const text of afters) {
+			if (text === null) continue;
+			for (const l of text.split("\n")) {
+				const n = before.get(l) ?? 0;
+				if (n > 0) before.set(l, n - 1);
+				else added.push(l);
+			}
+		}
+	}
+	return added.join("\n");
+}
+
 /**
  * The refusal from one plan's checks over the changed paths it covers (`hit`), or null. An invalid
  * plan refuses code changes; repairing plan files skips the blockers.
  */
-export function coveredRefusal(plan: Plan, hit: string[], changedPaths: string[], ctx: CallCtx, cfg: Config): string | null {
+export function coveredRefusal(plan: Plan, hit: string[], changedPaths: string[], ctx: CallCtx, cfg: Config, added: string): string | null {
 	if (changedPaths.every(p => planAt(p, ctx.plans) !== null)) return null;
 	if (plan.errors.length) return `plan ${plan.file} is invalid (${plan.errors.join("; ")}). Stop and report to Main.`;
-	return runBlockers(plan, hit, ctx, cfg, ctx.bound);
+	return runBlockers(plan, hit, { ...ctx, writes: hit, added }, cfg, ctx.bound);
 }

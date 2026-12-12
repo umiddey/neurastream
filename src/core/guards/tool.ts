@@ -253,7 +253,7 @@ function subRules(e: ToolEvent, input: Record<string, unknown>, paths: string[],
 		// failing blocker used to deny every read of a covered path and send the worker back blind.
 		// The shell filter is the review lock's (writesShellText), so landing text keeps its blocker.
 		if (!readOnly && !planRepair) {
-			const why = runBlockers(plan, hit, e, cfg, bound);
+			const why = runBlockers(plan, hit, { ...e, writes }, cfg, bound);
 			if (why) return why;
 		}
 	}

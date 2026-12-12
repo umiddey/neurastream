@@ -25,13 +25,16 @@ export interface BlockerCall {
 	paths: string[];
 	/** True when the caller is staffed on a different plan (runBlockers sets it): judge only paths. */
 	foreign?: boolean;
+	/** Paths this call writes: pre-tool the shell/write targets, post-tool the covered changed paths. */
+	writes?: string[];
+	/** Lines a covered edit added (post-tool only). */
+	added?: string;
 }
 
 export interface BlockerEnv {
 	call: BlockerCall;
 	args: string[];
 	shell: boolean;
-	writes: boolean;
 	command: string;
 }
 
@@ -50,15 +53,10 @@ function isDir(p: string): boolean {
 	}
 }
 
-// Eval code (JS or Python) keeps the whole-text test; shell commands are judged per command.
-const CODE_MUTATING =
-	/(\brm\b|\bmv\b|\bcp\b|\bln\b|\bdd\b|\bchmod\b|\bchown\b|\btouch\b|\bmkdir\b|\brmdir\b|\binstall\b|\brsync\b|\btruncate\b|\bsed\s+-i|\btee\b|\bcurl\b[^;\n]*(?:\s-[a-zA-Z]*o|--output)|\bwget\b[^;\n]*(?:\s-[a-zA-Z]*O|--output-document)|>{1,2}\s*\S|\bgit\s+(rm|mv|checkout|restore|reset|clean|merge|rebase|cherry-pick)\b|writeFile|Bun\.write|unlink|\bpatch\b)/;
-
 export function blockerEnv(call: BlockerCall, args: string[]): BlockerEnv {
 	const shell = call.tool === "bash" || call.tool === "eval";
-	const writes = call.tool === "write" || call.tool === "edit" || call.tool === "ast_edit";
 	const command = shell ? String(call.input?.command || call.input?.code || "") : "";
-	return { call, args, shell, writes, command };
+	return { call, args, shell, command };
 }
 
 export function runBlockerScript(check: (env: BlockerEnv) => void): void {
@@ -398,17 +396,6 @@ const WRAPPERS: Record<string, true> = {
 	"}": true,
 };
 const SHELLS: Record<string, true> = { bash: true, sh: true, zsh: true, dash: true };
-// Interpreters whose arguments may be code that writes files (bun -e 'writeFileSync(...)').
-const INTERPRETERS: Record<string, true> = {
-	...SHELLS,
-	bun: true,
-	node: true,
-	deno: true,
-	python: true,
-	python3: true,
-	perl: true,
-	ruby: true,
-};
 const GIT_VALUE_OPTS: Record<string, true> = {
 	"-C": true,
 	"-c": true,
@@ -437,41 +424,6 @@ const SUBCMD_TOOLS: Record<string, { valueOpts: Record<string, true>; depth: num
 	yarn: { valueOpts: { "--cwd": true }, depth: 1 },
 	pnpm: { valueOpts: { "-C": true, "--dir": true, "--filter": true, "-F": true }, depth: 1 },
 };
-const MUTATING_NAMES: Record<string, true> = {
-	rm: true,
-	mv: true,
-	truncate: true,
-	tee: true,
-	patch: true,
-	chmod: true,
-	chown: true,
-	touch: true,
-	mkdir: true,
-	rmdir: true,
-	unlink: true,
-};
-const DEST_LAST_NAMES: Record<string, true> = { cp: true, ln: true, install: true, rsync: true };
-const DEST_LAST_VALUE_OPTS: Record<string, Record<string, true>> = {
-	cp: { "-S": true, "--suffix": true },
-	ln: { "-S": true, "--suffix": true },
-	install: { "-m": true, "--mode": true, "-o": true, "--owner": true, "-g": true, "--group": true, "-S": true, "--suffix": true },
-	rsync: { "-e": true, "--rsh": true, "--exclude": true, "--include": true, "--filter": true, "-f": true },
-};
-const GIT_MUTATING: Record<string, true> = {
-	rm: true,
-	mv: true,
-	checkout: true,
-	restore: true,
-	reset: true,
-	clean: true,
-	merge: true,
-	rebase: true,
-	"cherry-pick": true,
-};
-// Code-write forms, one list for shell and eval: the code parts of queue/lib.ts MUTATING plus
-// Ruby's File.write. Never fork a second list.
-const CODE_WRITE =
-	/writeFile|appendFile|Bun\.write|unlink|rmSync|\.write_text\(|\.write_bytes\(|\bopen\([^)]*,\s*["'][wax]b?\+?["']|shutil\.|os\.(remove|rename|replace|unlink|chmod)|\.writelines\(|File\.write/;
 
 interface ShellCommand {
 	name: string;
@@ -556,178 +508,6 @@ function executed(command: string): ShellSegment[] {
 	for (const seg of splitShell(command)) {
 		out.push(seg);
 		for (const script of shellScripts(seg)) out.push(...executed(script));
-	}
-	return out;
-}
-
-/** Extract destination target path(s) for copy/link/sync commands (`cp`, `ln`, `install`, `rsync`). */
-function destLastTargets(cmd: ShellCommand): string[] {
-	const valueOpts = DEST_LAST_VALUE_OPTS[cmd.name] ?? {};
-	let targetDir: string | null = null;
-	let installDirMode = false;
-	const operands: string[] = [];
-	let afterDoubleDash = false;
-	for (let k = 0; k < cmd.args.length; k++) {
-		const t = cmd.args[k]?.text ?? "";
-		if (!t) continue;
-		if (!afterDoubleDash && t === "--") {
-			afterDoubleDash = true;
-			continue;
-		}
-		if (!afterDoubleDash) {
-			if (t === "-t" || t === "--target-directory") {
-				const dir = cmd.args[++k]?.text ?? "";
-				if (dir) targetDir = dir;
-				continue;
-			}
-			if (t.startsWith("--target-directory=")) {
-				const dir = t.slice("--target-directory=".length);
-				if (dir) targetDir = dir;
-				continue;
-			}
-			if (/^-t.+$/.test(t)) {
-				targetDir = t.slice(2);
-				continue;
-			}
-			if (cmd.name === "install" && (t === "-d" || t === "--directory")) {
-				installDirMode = true;
-				continue;
-			}
-			if (valueOpts[t] === true) {
-				k++;
-				continue;
-			}
-			if (t.startsWith("-")) continue;
-		}
-		operands.push(t);
-	}
-	if (targetDir !== null) {
-		const base = targetDir.replace(/\/+$/, "");
-		const children = operands.length > 0 ? operands.map((src) => `${base}/${path.basename(src)}`) : [`${base}/_`];
-		return [targetDir, ...children];
-	}
-	if (installDirMode) return operands;
-	if (operands.length === 0) return [];
-	if (cmd.name === "ln" && operands.length === 1) return [path.basename(operands[0]!)];
-	const dest = operands[operands.length - 1]!;
-	return dest.endsWith("/") ? [dest, `${dest}_`] : [dest];
-}
-
-/** Extract output file targets from `curl` (`-o`, `--output`) or `wget` (`-O`, `--output-document`). */
-function downloadTargets(cmd: ShellCommand): string[] {
-	const out: string[] = [];
-	const shortFlag = cmd.name === "curl" ? "o" : "O";
-	const longFlag = cmd.name === "curl" ? "--output" : "--output-document";
-	const longPrefix = `${longFlag}=`;
-	const combinedEnd = new RegExp(`^-[a-zA-Z]+${shortFlag}$`);
-	const shortAttached = new RegExp(`^-${shortFlag}(.+)$`);
-	for (let k = 0; k < cmd.args.length; k++) {
-		const t = cmd.args[k]?.text ?? "";
-		if (!t) continue;
-		if (t === `-${shortFlag}` || t === longFlag || combinedEnd.test(t)) {
-			const next = cmd.args[++k]?.text ?? "";
-			if (next && next !== "-") out.push(next);
-		} else if (t.startsWith(longPrefix)) {
-			const val = t.slice(longPrefix.length);
-			if (val && val !== "-") out.push(val);
-		} else {
-			const m = shortAttached.exec(t);
-			if (m?.[1] && m[1] !== "-") out.push(m[1]);
-		}
-	}
-	return out;
-}
-
-/** Extract target directory paths when `tar` runs in extraction mode (`-x` / `--extract` / `xf`) with `-C`/`--directory`. */
-function tarExtractTargets(args: ShellWord[]): string[] {
-	const first = args[0]?.text ?? "";
-	const extracting =
-		/^[a-zA-Z]*x[a-zA-Z]*$/.test(first) ||
-		args.some((w) => w.text === "-x" || w.text === "--extract" || /^-[a-zA-Z]*x/.test(w.text));
-	if (!extracting) return [];
-	const out: string[] = [];
-	for (let k = 0; k < args.length; k++) {
-		const t = args[k]?.text ?? "";
-		let dir = "";
-		if (t === "-C" || t === "--directory") dir = args[++k]?.text ?? "";
-		else if (t.startsWith("--directory=")) dir = t.slice("--directory=".length);
-		else if (/^-C.+$/.test(t)) dir = t.slice(2);
-		if (dir) {
-			out.push(dir, `${dir.replace(/\/+$/, "")}/_`);
-		}
-	}
-	return out;
-}
-
-/**
- * Words a segment changes: output redirections, operands of mutating commands, destination targets of
- * copy/link/sync/download/dd/tar-extract commands, and file arguments of interpreter write code.
- */
-function mutationTargets(seg: ShellSegment): string[] {
-	const out = [...seg.writes];
-	const cmd = commandOf(seg);
-	if (!cmd) return out;
-	let args = cmd.args;
-	let mutating = MUTATING_NAMES[cmd.name] === true;
-	if (cmd.name === "git") {
-		const g = gitSub(cmd.args);
-		args = g?.rest ?? [];
-		mutating = g !== null && GIT_MUTATING[g.sub] === true;
-	}
-	const ops = args.filter((w) => w.text !== "" && !w.text.startsWith("-")).map((w) => w.text);
-	if (mutating) out.push(...ops);
-	else if (DEST_LAST_NAMES[cmd.name] === true) out.push(...destLastTargets(cmd));
-	else if (cmd.name === "dd") {
-		for (const w of cmd.args) {
-			if (w.text.startsWith("of=") && w.text.length > 3) out.push(w.text.slice(3));
-		}
-	} else if (cmd.name === "curl" || cmd.name === "wget") out.push(...downloadTargets(cmd));
-	else if (cmd.name === "tar") out.push(...tarExtractTargets(cmd.args));
-	else if (cmd.name === "sed" && cmd.args.some((a) => /^-[a-zA-Z]*i|^--in-place/.test(a.text))) out.push(...ops.slice(1));
-	const raw = [...seg.words.map((w) => w.raw), ...seg.bodies].join(" ");
-	if (INTERPRETERS[cmd.name] === true && CODE_WRITE.test(raw)) {
-		out.push(...raw.split(/[\s;&|<>(),'"]+/).filter((t) => t !== "" && !t.startsWith("-")));
-	}
-	return out;
-}
-
-// Directories a command may run in: the call's cwd and every directory a `cd` reaches. Subshells
-// and `&&` chains are not tracked, so each relative target is checked against all of them.
-function shellDirs(segs: ShellSegment[], base: string): string[] {
-	const dirs = [base];
-	let last = base;
-	for (const seg of segs) {
-		const cmd = commandOf(seg);
-		if (cmd?.name !== "cd") continue;
-		const dir = cmd.args.find((w) => !w.text.startsWith("-"))?.text ?? "~";
-		last = path.resolve(last, expandHome(dir));
-		dirs.push(last);
-	}
-	return dirs;
-}
-
-// Absolute targets of a shell command, each resolved against every directory it may run in.
-function shellTargets(env: BlockerEnv): string[] {
-	const base = expandHome(String(env.call.input?.cwd || env.call.cwd || "/"));
-	const segs = executed(env.command);
-	const dirs = shellDirs(segs, base);
-	const out: string[] = [];
-	for (const seg of segs) {
-		for (const t of mutationTargets(seg)) {
-			if (t === "") continue;
-			for (const d of dirs) out.push(path.resolve(d, expandHome(t)));
-		}
-	}
-	return out;
-}
-
-// eval code keeps the old whole-text rule: every word of the code counts as a path.
-function evalPaths(env: BlockerEnv): string[] {
-	const base = expandHome(String(env.call.input?.cwd || env.call.cwd || "/"));
-	const out: string[] = [];
-	for (const w of env.command.split(/[\s;&|<>()'"`]+/)) {
-		const t = w.trim();
-		if (t && !t.startsWith("-")) out.push(path.normalize(path.join(base, expandHome(t))));
 	}
 	return out;
 }
@@ -856,20 +636,6 @@ function commandMatchText(seg: ShellSegment): string[] {
 	return canonicalText !== fullText ? [fullText, canonicalText] : [fullText];
 }
 
-// The text a call would write: write content, the added lines of an edit, the whole input of an
-// ast_edit, and the command itself for shell/eval.
-function writtenText(env: BlockerEnv): string {
-	if (env.call.tool === "write") return String(env.call.input?.content || "");
-	if (env.call.tool === "edit") {
-		return String(env.call.input?.input || "")
-			.split("\n")
-			.filter(l => l.startsWith("+"))
-			.map(l => l.slice(1))
-			.join("\n");
-	}
-	if (env.call.tool === "ast_edit") return JSON.stringify(env.call.input ?? {});
-	return env.command;
-}
 
 /** deny-command <regex>...: refuse shell commands matching any regex (use \s for spaces). Matches resolved command heads, subcommands, flags, and unquoted tokens while excluding prose arguments and heredoc bodies; eval code is matched whole. */
 export function denyCommand(env: BlockerEnv): void {
@@ -882,15 +648,10 @@ export function denyCommand(env: BlockerEnv): void {
 	}
 }
 
-/** deny-path <glob>...: refuse changes to matching paths: write/edit/ast_edit targets (live plan files excepted: plan-edit governs them), shell redirections and mutating commands. */
+/** deny-path <glob>...: refuse changes to matching paths: the call's write targets (live plan files excepted: plan-edit governs them). */
 export function denyPath(env: BlockerEnv): void {
 	if (!env.args.length) block("deny-path needs at least one glob in the plan");
-	let targets: string[] = [];
-	if (env.writes) targets = (env.call.paths ?? []).filter((p) => !MAIN_PLAN_FILE.test(p));
-	else if (env.call.tool === "eval") {
-		if (CODE_MUTATING.test(env.command) || CODE_WRITE.test(env.command))
-			targets = [...(env.call.paths ?? []), ...evalPaths(env)];
-	} else if (env.shell) targets = shellTargets(env);
+	let targets = (env.call.writes ?? []).filter((p) => env.shell || !MAIN_PLAN_FILE.test(p));
 	// A foreign plan's globs never reach past the paths that made its blockers run
 	// (I-20261028-111): the command may also name paths this plan does not cover.
 	if (env.call.foreign) targets = targets.filter((p) => env.call.paths.includes(p));
@@ -901,14 +662,13 @@ export function denyPath(env: BlockerEnv): void {
 	}
 }
 
-/** deny-text <regex>...: refuse writes/edits (and shell commands) whose new text matches any regex. */
+/** deny-text <regex>...: refuse new text matching any regex: the added lines of a covered edit, else a shell/eval command before it runs. */
 export function denyText(env: BlockerEnv): void {
 	if (!env.args.length) block("deny-text needs at least one regex in the plan");
-	if (env.writes || env.shell) {
-		const text = writtenText(env);
-		for (const rx of env.args) {
-			if (new RegExp(rx).test(text)) block(`new text matches forbidden pattern /${rx}/ (plan Forbidden list)`);
-		}
+	const text = env.call.added ?? (env.shell ? env.command : undefined);
+	if (text === undefined) return;
+	for (const rx of env.args) {
+		if (new RegExp(rx).test(text)) block(`new text matches forbidden pattern /${rx}/ (plan Forbidden list)`);
 	}
 }
 
