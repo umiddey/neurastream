@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { postTool, saveCall, writeWindow } from "../src/core/guards.ts";
 import type { Config } from "../src/core/config.ts";
 import { loadConfig } from "../src/core/config.ts";
+import { PLACEHOLDER } from "../src/core/secret-redact.ts";
+import { writeLevels, type RuleLevels } from "../src/core/rule-levels.ts";
 
 const roots: string[] = [];
 afterAll(() => {
@@ -61,6 +63,84 @@ guards:
 
 const main = { agent: "main" as const, agentId: "main" };
 const input = { command: "touch u/b.txt" };
+
+// P4d: a post-tool refusal follows its rule's owner level. block restores; tell keeps the change and
+// notes the reason; off keeps it silently. tuning.guards off means every level is block.
+const sub = { agent: "sub" as const, agentId: "SubA" };
+// The write-check lint is not under test here; off, it spawns no linter per .ts write.
+const quiet = (): Config => ({ ...cfg, write_check: { ...cfg.write_check, enabled: false } });
+const on = (): Config => ({ ...quiet(), tuning: { ...cfg.tuning, guards: true } });
+const levelOf = (level: "block" | "tell" | "off"): RuleLevels["rules"][string] => ({ level, date: "2026-12-12" });
+const PLACEHOLDER_REASON = "plan-guard: this is the read tool's redaction placeholder, not the real value; re-read the file raw or keep the original line [rule sub.rule]";
+
+function placeholderWrite(id: string, use: Config) {
+	const file = join(repo, "src/code.ts");
+	saveCall(state, sub, id, "write", { path: file }, repo, use, 0);
+	writeFileSync(file, `export const a = "${PLACEHOLDER}generic-secret]";\n`);
+	return { file, j: postTool(state, sub, id, "write", { path: file }, repo, use, false) };
+}
+
+function overEditLimit(id: string, use: Config) {
+	const file = join(repo, "src/code.ts");
+	writeWindow({ used: ["a", "b", "c", "d", "e"], windowStart: Date.now(), mainCalls: 0 }, cfg.paths);
+	saveCall(state, main, id, "write", { path: file }, repo, use, 0);
+	writeFileSync(file, "export const a = 2;\n");
+	return { file, j: postTool(state, main, id, "write", { path: file }, repo, use, false) };
+}
+
+test("sub.rule at block (unset): the placeholder write is restored and the refusal carries its rule", () => {
+	const { file, j } = placeholderWrite("c-block", on());
+	expect(readFileSync(file, "utf8")).toBe("export const a = 1;\n");
+	expect(j?.reasons).toEqual([PLACEHOLDER_REASON]);
+	expect(readFileSync(join(root, "plan-guard.log"), "utf8")).toContain("rule=sub.rule");
+});
+
+test("sub.rule at tell: the placeholder write is kept and its reason is noted, not refused", () => {
+	writeLevels(cfg, { rules: { "sub.rule": levelOf("tell") } });
+	const { file, j } = placeholderWrite("c-tell", on());
+	expect(readFileSync(file, "utf8")).toContain(PLACEHOLDER);
+	expect(j?.reasons).toEqual([]);
+	expect(j?.notes).toEqual([PLACEHOLDER_REASON]);
+});
+
+test("sub.rule at off: the placeholder write is kept silently", () => {
+	writeLevels(cfg, { rules: { "sub.rule": levelOf("off") } });
+	const { file, j } = placeholderWrite("c-off", on());
+	expect(readFileSync(file, "utf8")).toContain(PLACEHOLDER);
+	expect(j?.reasons).toEqual([]);
+	expect(j?.notes).toEqual([]);
+});
+
+test("tuning.guards off: a sub.rule at tell still restores the write", () => {
+	writeLevels(cfg, { rules: { "sub.rule": levelOf("tell") } });
+	const { file, j } = placeholderWrite("c-off-tuning", quiet());
+	expect(readFileSync(file, "utf8")).toBe("export const a = 1;\n");
+	expect(j?.reasons).toEqual([PLACEHOLDER_REASON]);
+});
+
+test("main.edit-window at block: the over-limit edit is restored and the refusal carries its rule", () => {
+	const { file, j } = overEditLimit("e-block", on());
+	expect(readFileSync(file, "utf8")).toBe("export const a = 1;\n");
+	expect(j?.reasons[0]).toContain("main-guard: tier");
+	expect(j?.reasons[0]?.endsWith("[rule main.edit-window]")).toBe(true);
+});
+
+test("main.edit-window at tell: the over-limit edit is kept and the window reason is noted", () => {
+	writeLevels(cfg, { rules: { "main.edit-window": levelOf("tell") } });
+	const { file, j } = overEditLimit("e-tell", on());
+	expect(readFileSync(file, "utf8")).toBe("export const a = 2;\n");
+	expect(j?.reasons).toEqual([]);
+	expect(j?.notes[0]).toContain("main-guard: tier");
+});
+
+test("main.edit-window at off: the over-limit edit is kept silently", () => {
+	writeLevels(cfg, { rules: { "main.edit-window": levelOf("off") } });
+	const { file, j } = overEditLimit("e-off", on());
+	expect(readFileSync(file, "utf8")).toBe("export const a = 2;\n");
+	expect(j?.reasons).toEqual([]);
+	expect(j?.notes).toEqual([]);
+});
+
 
 test("post side: git cannot list the root after the snapshot; the call's new file stays and the refusal names tool.unjudged", () => {
 	const u = join(repo, "u");

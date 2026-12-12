@@ -500,10 +500,15 @@ export function recordMainResult(tool: string, input: Record<string, unknown>, c
 
 // --- shared pure helpers used across multiple guard submodules ---
 
+/** The rule id a refusal ends with (` [rule <id>]`), or undefined. */
+export function ruleOf(reason: string): string | undefined {
+	return /\[rule ([\w.-]+)\]$/.exec(reason)?.[1];
+}
+
 /** Applies the owner's rule level to a refusal. Only with `tuning.guards` on; a refusal with no `[rule <id>]` suffix, or a pinned, unset or corrupt id, stays `block`. */
 export function tuned(d: Decision, cfg: Config): Decision {
 	if (d.allow || !cfg.tuning.guards) return d;
-	const id = /\[rule ([\w.-]+)\]$/.exec(d.reason)?.[1];
+	const id = ruleOf(d.reason);
 	if (!id) return d;
 	const level = levelFor(readLevels(cfg), id);
 	if (level === "block") return d;

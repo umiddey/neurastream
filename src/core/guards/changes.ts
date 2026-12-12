@@ -17,7 +17,7 @@ import { PLACEHOLDER } from "../secret-redact.ts";
 import { BUILTIN_SECRET_GLOBS, globMatch } from "../trace-actions.ts";
 import { checkWrite } from "../write-check.ts";
 import { checkPlanEdit } from "./plan-edit.ts";
-import { editWindowEndMs, freeExt, helperPlan, type HelperPlan, isProjectPath, log, MAIN_PLAN_FILE, mainEditLimit, mainStateDir, readStaffingEntries, subCallCap, unlockUntilMs, updateWindow } from "./state.ts";
+import { editWindowEndMs, freeExt, helperPlan, type HelperPlan, isProjectPath, log, MAIN_PLAN_FILE, mainEditLimit, mainStateDir, readStaffingEntries, ruleOf, subCallCap, tuned, unlockUntilMs, updateWindow } from "./state.ts";
 
 /** Per file: a larger file keeps its stat key only ("not restorable"). */
 export const CAP_FILE = 1 << 20;
@@ -706,7 +706,6 @@ function countEdit(tool: string, files: string[], cfg: Config): { why: string | 
 		if (w.used.length && now >= editWindowEndMs(w, cfg)) w.used = [];
 		if (w.used.length >= limit) {
 			const mins = Math.ceil((editWindowEndMs(w, cfg) - now) / 60_000);
-			log(cfg.paths.guard_log, `BLOCK tool=${tool} after ${w.used.length} edits (tier ${tier}): ${files.join(",")} rule=main.edit-window`);
 			const why =
 				`main-guard: tier ${tier} — Main already changed project files ${w.used.length} times in this ${cfg.guards.main_window_min}-minute window ` +
 				`(${tier === "strict" ? "autonomy.strict_edit_limit" : "owner limit"} ${limit}; resets in ${mins} min or on an owner chat message). Main writes plans, not code: put the work in a plan ` +
@@ -736,16 +735,23 @@ function judge(changes: Change[], snap: Taken, cfg: Config, who: Who, call: Pick
 	const ctx: CallCtx = { agent: who.agent, agentId: who.agentId, ...call, calls: snap.calls, cap: sub ? subCallCap(who.agentId, cfg) : 0, bound: sub ? helperPlan(who.agentId, readStaffingEntries(cfg.paths, true)) : null, plans };
 	const wc = cfg.write_check;
 	const lintOn = wc.enabled && (wc.applies_to === "all" || who.agent === "sub");
+	// The owner's level decides: block refuses and restores, tell keeps the change and notes the reason, off keeps it silently.
 	const refuse = (c: Change, reason: string): void => {
+		const d = tuned({ allow: false, reason }, cfg);
+		if (d.allow) {
+			if (d.reason) out.notes.push(d.reason);
+			return;
+		}
 		out.reasons.push(reason);
 		if (!refused.includes(c)) refused.push(c);
+		const rule = ruleOf(reason);
+		if (rule) log(cfg.paths.plan_guard_log, `BLOCK ${who.agent}:${who.agentId} tool=${call.tool} ${c.path} rule=${rule}`);
 	};
 	// A relative plan path resolves against cwd to a worktree copy the plan gate never sees. Judged on the real change: the copy is restored.
 	const relPlan = cfg.guards.write_tools.includes(call.tool)
 		? ["path", "file", "file_path"].map((k) => call.input[k]).find((v): v is string => typeof v === "string" && !v.startsWith("/") && !v.startsWith("~") && namesPlan(v))
 		: undefined;
 	if (relPlan !== undefined) {
-		log(cfg.paths.plan_guard_log, `BLOCK ${who.agent}:${who.agentId} tool=${call.tool} relative plan path: ${relPlan} rule=tool.relative-plan`);
 		const target = resolve(call.cwd, relPlan);
 		for (const c of changes) if (pathsOf(c).includes(target)) refuse(c, `plan-guard: use the absolute plan path, not ${relPlan}. The plan gate cannot see a relative one. [rule tool.relative-plan]`);
 	}
@@ -797,8 +803,14 @@ function judge(changes: Change[], snap: Taken, cfg: Config, who: Who, call: Pick
 			const { why, note } = countEdit(call.tool, files, cfg);
 			if (note) out.notes.push(note);
 			if (why) {
-				out.reasons.push(why);
-				for (const c of changes) if (!refused.includes(c) && pathsOf(c).some((p) => files.includes(p))) refused.push(c);
+				const d = tuned({ allow: false, reason: why }, cfg);
+				if (d.allow) {
+					if (d.reason) out.notes.push(d.reason);
+				} else {
+					out.reasons.push(why);
+					log(cfg.paths.guard_log, `BLOCK tool=${call.tool} after ${files.length} project-file change(s): ${files.join(",")} rule=main.edit-window`);
+					for (const c of changes) if (!refused.includes(c) && pathsOf(c).some((p) => files.includes(p))) refused.push(c);
+				}
 			}
 		}
 	}
@@ -920,7 +932,7 @@ export function isRolloverNote(p: string, cfg: Config): boolean {
 export function changeRefusal(p: string, before: string | null, after: string | null, ctx: CallCtx, cfg: Config): string | null {
 	const rolloverNote = ctx.agent === "main" && ctx.tool === "write" && isRolloverNote(p, cfg);
 	if (cfg.guards.write_tools.includes(ctx.tool) && unlockUntilMs(cfg) === null && protectedHit([p], cfg) !== null && !rolloverNote)
-		return protectedText(p, cfg);
+		return `plan-guard: ${protectedText(p, cfg)} [rule tool.protected]`;
 	if (ctx.agent !== "sub") return null;
 	const isPlan = planAt(p, ctx.plans) !== null;
 	const abs = resolve(p);
@@ -930,22 +942,22 @@ export function changeRefusal(p: string, before: string | null, after: string | 
 	// staffing.json alone (planner, review or implementer); a name bound on two roles is refused.
 	if (delegated && MAIN_PLAN_FILE.test(p)) {
 		if (ctx.bound?.role === "ambiguous")
-			return `planner is delegated — ${ctx.agentId} is bound to ${ctx.bound.plans.join(", ")} with a planner or review role; one role per name.`;
+			return `plan-guard: planner is delegated — ${ctx.agentId} is bound to ${ctx.bound.plans.join(", ")} with a planner or review role; one role per name. [rule sub.rule]`;
 		if (!yours.includes(abs))
-			return `planner is delegated — ${p} is not your plan (yours: ${yours.join(", ") || "none"}); report what you need in your own plan's ## Progress.`;
+			return `plan-guard: planner is delegated — ${p} is not your plan (yours: ${yours.join(", ") || "none"}); report what you need in your own plan's ## Progress. [rule sub.rule]`;
 	}
 	if (ctx.calls >= ctx.cap && !isPlan)
-		return `call budget spent (${ctx.calls}/${ctx.cap}). Only reading and editing your plan's "## Progress" is allowed now: write what you did, what is verified, what is next, then end your run.`;
+		return `plan-guard: call budget spent (${ctx.calls}/${ctx.cap}). Only reading and editing your plan's "## Progress" is allowed now: write what you did, what is verified, what is next, then end your run. [rule sub.rule]`;
 	const review = ctx.bound?.role === "review" ? ctx.bound.plans[0] : undefined;
-	if (review !== undefined && abs !== resolve(review)) return `review spawn ${ctx.agentId} may edit only its plan ${review}.`;
+	if (review !== undefined && abs !== resolve(review)) return `plan-guard: review spawn ${ctx.agentId} may edit only its plan ${review}. [rule tool.review-lock]`;
 	if (isOrchestrationPath(p, ctx.plans, cfg.paths.queue_index)) {
-		if (!isPlan && !(delegated && yours.includes(abs))) return `${p} belongs to Main (main index / blocker script); read it, never change it. Report instead.`;
+		if (!isPlan && !(delegated && yours.includes(abs))) return `plan-guard: ${p} belongs to Main (main index / blocker script); read it, never change it. Report instead. [rule sub.rule]`;
 		if (isPlan && ctx.tool !== "write" && ctx.tool !== "edit")
-			return `${p} is a plan file: change its "## Progress" section only with the edit or write tool.`;
+			return `plan-guard: ${p} is a plan file: change its "## Progress" section only with the edit or write tool. [rule sub.rule]`;
 	}
 	// The read tool's placeholder is never a real value: a sub may not write it into a file.
 	if (after !== null && after.includes(PLACEHOLDER) && !(before ?? "").includes(PLACEHOLDER) && !PLACEHOLDER_FILES.some(rx => rx.test(p)))
-		return "this is the read tool's redaction placeholder, not the real value; re-read the file raw or keep the original line";
+		return "plan-guard: this is the read tool's redaction placeholder, not the real value; re-read the file raw or keep the original line [rule sub.rule]";
 	return null;
 }
 
@@ -978,6 +990,7 @@ function addedLines(changes: Change[], snap: Taken, hit: string[]): string {
  */
 export function coveredRefusal(plan: Plan, hit: string[], changedPaths: string[], ctx: CallCtx, cfg: Config, added: string): string | null {
 	if (changedPaths.every(p => planAt(p, ctx.plans) !== null)) return null;
-	if (plan.errors.length) return `plan ${plan.file} is invalid (${plan.errors.join("; ")}). Stop and report to Main.`;
-	return runBlockers(plan, hit, { ...ctx, writes: hit, added }, cfg, ctx.bound);
+	if (plan.errors.length) return `plan-guard: plan ${plan.file} is invalid (${plan.errors.join("; ")}). Stop and report to Main. [rule sub.rule]`;
+	const why = runBlockers(plan, hit, { ...ctx, writes: hit, added }, cfg, ctx.bound);
+	return why === null ? null : `plan-guard: ${why} [rule sub.rule]`;
 }
