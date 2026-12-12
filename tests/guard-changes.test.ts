@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ToolEvent } from "../src/core/adapter";
 import { loadConfig } from "../src/core/config";
-import { applyChangeDecision, callKey, CAP_UNTRACKED, type CallCtx, changeRefusal, diffSnapshot, dropSaved, gcSnapshots, protectedHit, rawProtectedHit, rebasePending, saveSnapshot, takeSaved, takeSnapshot, type Change, type Scope } from "../src/core/guards/changes";
+import { applyChangeDecision, callKey, CAP_UNTRACKED, type CallCtx, changeRefusal, diffSnapshot, dropSaved, gcSnapshots, protectedHit, rawProtectedHit, rebasePending, saveSnapshot, takeSaved, takeSnapshot, type Change, type Scope, type Unjudged } from "../src/core/guards/changes";
 import type { HelperPlan } from "../src/core/guards/state";
 import { checkTool } from "../src/core/guards";
 import { PLACEHOLDER } from "../src/core/secret-redact";
@@ -374,10 +374,52 @@ describe("untracked dirs seen per file", () => {
 		expect(Object.keys(snap.files).filter((p) => p.startsWith(`${u}/`))).toEqual([]);
 		writeFileSync(join(u, "extra.txt"), "x\n");
 		writeFileSync(join(f.repo, "small.txt"), "s\n");
-		const over: string[] = [];
-		const changes = diffSnapshot(snap, f.scope(), over);
-		expect(over).toEqual([f.repo]);
+		const unjudged: Unjudged[] = [];
+		const changes = diffSnapshot(snap, f.scope(), unjudged);
+		expect(unjudged).toEqual([{ top: f.repo, why: "untracked over cap" }]);
 		expect(paths(changes)).toEqual([join(f.repo, "small.txt")]);
+	});
+});
+
+describe("git failure fails closed", () => {
+	test("git cannot list the root after the snapshot: nothing under it is judged and the top is reported", () => {
+		const f = fixture();
+		const snap = takeSnapshot("A", "k", f.scope());
+		writeFileSync(f.tracked, "v2\n");
+		writeFileSync(join(f.repo, "new.txt"), "n\n");
+		writeFileSync(join(f.repo, ".git", "index"), "garbage");
+		const unjudged: Unjudged[] = [];
+		expect(diffSnapshot(snap, f.scope(), unjudged)).toEqual([]);
+		expect(unjudged).toEqual([{ top: f.repo, why: "git failed" }]);
+	});
+
+	test("git cannot list the root when the snapshot is taken: a file the call adds there is not judged", () => {
+		const f = fixture();
+		const index = join(f.repo, ".git", "index");
+		const good = readFileSync(index);
+		writeFileSync(index, "garbage");
+		const snap = takeSnapshot("A", "k", f.scope());
+		writeFileSync(index, good);
+		writeFileSync(join(f.repo, "new.txt"), "n\n");
+		const unjudged: Unjudged[] = [];
+		expect(diffSnapshot(snap, f.scope(), unjudged)).toEqual([]);
+		expect(unjudged).toEqual([{ top: f.repo, why: "git failed" }]);
+	});
+
+	test("a change that cannot be restored does not stop the others: the copied file is restored, the untracked edit is not", () => {
+		const f = fixture();
+		const c = join(f.home, "copied.txt");
+		writeFileSync(c, "c1\n");
+		const u = join(f.repo, "u");
+		mkdirSync(u);
+		writeFileSync(join(u, "a.txt"), "a\n");
+		const sc = f.scope({ copy: [c] });
+		const snap = takeSnapshot("A", "k", sc);
+		writeFileSync(c, "c2\n");
+		writeFileSync(join(u, "a.txt"), "changed\n");
+		const results = applyChangeDecision(snap, sc, diffSnapshot(snap, sc));
+		expect(Object.fromEntries(results.map((r) => [r.path, r.action]))).toEqual({ [c]: "restored", [join(u, "a.txt")]: "not restored" });
+		expect(readFileSync(c, "utf8")).toBe("c1\n");
 	});
 });
 

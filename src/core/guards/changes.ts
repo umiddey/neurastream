@@ -52,6 +52,8 @@ export interface RootState {
 	untracked: string[];
 	/** Set at snapshot time when the files under its untracked dirs were over CAP_UNTRACKED: no per-file facts for them. */
 	capped?: boolean;
+	/** Set when git could not list this root (status, tracked or untracked listing exited non-zero): nothing under it is judged. */
+	failed?: boolean;
 }
 
 /** One saved snapshot (stored as JSON; no bytes). `files` maps absolute path to its before fact. */
@@ -239,11 +241,12 @@ function statKey(st: Stats): string {
 	return `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}:${st.mode}`;
 }
 
-/** Files git lists under untracked dirs (ignore rules hold; nested-repo dir entries skipped), or null over CAP_UNTRACKED. */
-function untrackedFiles(top: string, dirs: string[]): string[] | null {
-	const out = (git(top, ["ls-files", "-z", "--others", "--exclude-standard", "--", ...dirs]) ?? Buffer.alloc(0)).toString("utf8").split("\0");
-	const files = out.filter((p) => p && !p.endsWith("/"));
-	return files.length > CAP_UNTRACKED ? null : files.map((p) => join(top, p));
+/** Files git lists under untracked dirs (ignore rules hold; nested-repo dir entries skipped); "over" past CAP_UNTRACKED; "failed" when git exits non-zero. */
+function untrackedFiles(top: string, dirs: string[]): string[] | "over" | "failed" {
+	const out = git(top, ["ls-files", "-z", "--others", "--exclude-standard", "--", ...dirs]);
+	if (out === null) return "failed";
+	const files = out.toString("utf8").split("\0").filter((p) => p && !p.endsWith("/"));
+	return files.length > CAP_UNTRACKED ? "over" : files.map((p) => join(top, p));
 }
 
 /** Regular files under dir, no symlink follow, sorted by name. */
@@ -267,11 +270,12 @@ interface Status {
 	untracked: string[];
 }
 
-/** `git status -z`: records `XY path\0`, paths relative to the top; `--no-renames` keeps one record per path. Ignored files are not listed. */
-function statusOf(top: string): Status {
+/** `git status -z`: records `XY path\0`, paths relative to the top; `--no-renames` keeps one record per path. Ignored files are not listed. Null when git exits non-zero. */
+function statusOf(top: string): Status | null {
 	const out = git(top, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal"]);
+	if (out === null) return null;
 	const status: Status = { dirty: [], untracked: [] };
-	for (const rec of (out ?? Buffer.alloc(0)).toString("utf8").split("\0")) {
+	for (const rec of out.toString("utf8").split("\0")) {
 		if (rec.length < 4) continue;
 		(rec.startsWith("??") ? status.untracked : status.dirty).push(rec.slice(3));
 	}
@@ -291,9 +295,11 @@ function scanRoots(scope: Scope): Scan {
 		const top = gitText(dir, ["rev-parse", "--show-toplevel"]);
 		if (!top || scan.roots.some((r) => r.top === top)) continue;
 		const st = statusOf(top);
-		scan.roots.push({ top, head: gitText(top, ["rev-parse", "--verify", "-q", "HEAD"]), untracked: st.untracked });
-		for (const p of st.dirty) scan.dirty.add(join(top, p));
-		for (const p of (git(top, ["ls-files", "-z"]) ?? Buffer.alloc(0)).toString("utf8").split("\0")) if (p) scan.tracked.add(join(top, p));
+		const tracked = git(top, ["ls-files", "-z"]);
+		const failed = st === null || tracked === null;
+		scan.roots.push({ top, head: gitText(top, ["rev-parse", "--verify", "-q", "HEAD"]), untracked: st?.untracked ?? [], ...(failed ? { failed: true } : {}) });
+		if (st) for (const p of st.dirty) scan.dirty.add(join(top, p));
+		if (tracked) for (const p of tracked.toString("utf8").split("\0")) if (p) scan.tracked.add(join(top, p));
 	}
 	return scan;
 }
@@ -347,8 +353,9 @@ export function takeSnapshot(agent: string, key: string, scope: Scope, now = Dat
 		const dirs = r.untracked.filter((u) => u.endsWith("/"));
 		if (dirs.length === 0) continue;
 		const listed = untrackedFiles(r.top, dirs);
-		if (listed) for (const abs of listed) files[abs] ??= factFor(abs, false, ctx);
-		else r.capped = true;
+		if (listed === "failed") r.failed = true;
+		else if (listed === "over") r.capped = true;
+		else for (const abs of listed) files[abs] ??= factFor(abs, false, ctx);
 	}
 	return { agent, key, id: randomUUID(), at: now, roots: scan.roots, named: [...scope.copy, ...scope.stat], files, calls, taken: false, bytes: ctx.bytes };
 }
@@ -396,30 +403,42 @@ function changed(abs: string, b: Fact, a: Fact, ctx: Ctx, prior: RootState | und
 	return a.t === "absent" || a.key !== b.key || a.mode !== b.mode;
 }
 
-/** Diff of a taken snapshot against the worktree now: changed paths plus new untracked dirs (walked). Named and dirty files are the candidates, plus snapshot files, plus files now under the untracked dirs the snapshot had (roots over CAP_UNTRACKED on either side go to `over`). Not restored. */
-export function diffSnapshot(snap: Taken, scope: Scope, over: string[] = []): Change[] {
+/** A root whose changes could not be judged in a call: git failed on it, or its untracked files were over CAP_UNTRACKED. */
+export interface Unjudged {
+	top: string;
+	why: "git failed" | "untracked over cap";
+}
+
+/** Diff of a taken snapshot against the worktree now: changed paths plus new untracked dirs (walked). Candidates are named and dirty files, snapshot files, names moved by a HEAD change, and files now under the untracked dirs the snapshot had. A root git failed on (either side) yields no candidates; `unjudged` names it, with each root over CAP_UNTRACKED. Not restored. */
+export function diffSnapshot(snap: Taken, scope: Scope, unjudged: Unjudged[] = []): Change[] {
 	const ctx: Ctx = { ...scanRoots(scope), scope, bytes: new Map(), left: CAP_CALL };
 	const prior = new Map(snap.roots.map((r) => [r.top, new Set(r.untracked)]));
 	const copy = new Set(scope.copy.flatMap(expand));
 	const floor = Math.floor(snap.at / 1000);
 	const cands = new Set<string>([...Object.keys(snap.files), ...ctx.dirty, ...[...scope.copy, ...scope.stat].flatMap(expand)]);
 	const newDirs: string[] = [];
+	const failed: string[] = [];
 	for (const r of ctx.roots) {
-		const was = snap.roots.find((s) => s.top === r.top)?.head;
-		if (was && r.head && was !== r.head) for (const p of namesBetween(r.top, was, r.head)) cands.add(join(r.top, p));
+		const snapRoot = snap.roots.find((s) => s.top === r.top);
 		const old = prior.get(r.top) ?? new Set<string>();
+		const dirs = [...old].filter((u) => u.endsWith("/"));
+		const listed: string[] | "over" | "failed" = dirs.length === 0 ? [] : snapRoot?.capped ? "over" : untrackedFiles(r.top, dirs);
+		if (r.failed || snapRoot?.failed || listed === "failed") {
+			failed.push(r.top);
+			continue;
+		}
+		if (listed === "over") unjudged.push({ top: r.top, why: "untracked over cap" });
+		else for (const abs of listed) cands.add(abs);
+		const was = snapRoot?.head;
+		if (was && r.head && was !== r.head) for (const p of namesBetween(r.top, was, r.head)) cands.add(join(r.top, p));
 		for (const u of r.untracked) {
 			if (old.has(u)) continue;
 			if (u.endsWith("/")) newDirs.push(join(r.top, u));
 			else cands.add(join(r.top, u));
 		}
-		const dirs = [...old].filter((u) => u.endsWith("/"));
-		if (dirs.length > 0) {
-			const listed = snap.roots.find((s) => s.top === r.top)?.capped ? null : untrackedFiles(r.top, dirs);
-			if (listed) for (const abs of listed) cands.add(abs);
-			else over.push(r.top);
-		}
 	}
+	for (const top of failed) unjudged.push({ top, why: "git failed" });
+	for (const abs of cands) if (failed.some((top) => abs.startsWith(`${top}${sep}`))) cands.delete(abs);
 	const changes: Change[] = [];
 	for (const d of newDirs) {
 		const st = lstatSync(d);
@@ -440,10 +459,10 @@ export function diffSnapshot(snap: Taken, scope: Scope, over: string[] = []): Ch
 	return changes.toSorted((x, y) => x.path.localeCompare(y.path));
 }
 
-/** Result of one refused change: `not restored` names a path the call is refused for; `skipped` was not written because another change failed. */
+/** Result of one refused change: `not restored` names a path that could not be put back. */
 export interface Applied {
 	path: string;
-	action: "restored" | "removed" | "not restored" | "skipped";
+	action: "restored" | "removed" | "not restored";
 }
 
 type Step = () => Applied["action"];
@@ -535,7 +554,7 @@ function prepare(c: Change, snap: Taken, bases: string[], entries: Set<string>):
 	};
 }
 
-/** Applies the refused changes of a call. Validates the snapshot and every change first; if any fails, nothing is written. Blob bytes come from `snap.bytes` (verified by takeSaved). */
+/** Applies the refused changes of a call. Validates the snapshot first (if invalid, nothing is written); a change that cannot be prepared is `not restored` and the others still apply. Blob bytes come from `snap.bytes` (verified by takeSaved). */
 export function applyChangeDecision(snap: Taken, scope: Scope, refused: Change[]): Applied[] {
 	const scan = scanRoots(scope);
 	const entries = new Set([...scope.copy, ...scope.stat]);
@@ -546,13 +565,8 @@ export function applyChangeDecision(snap: Taken, scope: Scope, refused: Change[]
 	const lexical = (p: string): boolean => isAbsolute(p) && !p.split(sep).includes("..") && (entries.has(p) || prefixes.some((x) => p.startsWith(x)));
 	const valid = snap.roots.every((r) => tops.has(r.top)) && snap.named.every((n) => entries.has(n)) && Object.keys(snap.files).every(lexical);
 	if (!valid) return refused.map((c) => ({ path: c.path, action: "not restored" }));
-	const steps: Array<[string, Step]> = [];
-	for (const c of refused) {
-		const step = lexical(c.path) ? prepare(c, snap, bases, entries) : null;
-		if (!step) return refused.map((r) => ({ path: r.path, action: r.path === c.path ? "not restored" : "skipped" }));
-		steps.push([c.path, step]);
-	}
-	return steps.map(([path, step]) => ({ path, action: step() }));
+	const steps = refused.map((c) => ({ path: c.path, step: lexical(c.path) ? prepare(c, snap, bases, entries) : null }));
+	return steps.map(({ path, step }) => ({ path, action: step ? step() : "not restored" }));
 }
 
 /** After a call: each untaken entry of the same agent that holds a changed file starts from that file's after state (its blob written first). Dir changes are not rebased. */
@@ -638,10 +652,11 @@ export function postTool(stateDir: string, who: Who, callId: string | undefined,
 	const snap = takeSaved(stateDir, who.agentId, key);
 	if (!snap) return null;
 	const scope = scopeOf(who, cwd, cfg, input);
-	const over: string[] = [];
-	const changes = diffSnapshot(snap, scope, over);
-	for (const top of over) log(cfg.paths.guard_log, `unjudged: ${top} untracked over cap`);
+	const unjudged: Unjudged[] = [];
+	const changes = diffSnapshot(snap, scope, unjudged);
+	for (const u of unjudged) log(cfg.paths.guard_log, u.why === "git failed" ? `BLOCK tool=${tool} unjudged: ${u.top} git failed rule=tool.unjudged` : `unjudged: ${u.top} ${u.why}`);
 	const { refused, out } = judge(changes, snap, cfg, who, { tool, input, cwd }, failed);
+	for (const u of unjudged) if (u.why === "git failed") out.reasons.push(`post-tool: git could not list ${u.top}; this call's changes there were not judged and nothing there was put back. Run git status in ${u.top}. [rule tool.unjudged]`);
 	const applied = applyChangeDecision(snap, scope, refused);
 	for (const a of applied) if (a.action === "not restored") out.reasons.push(`${a.path} could not be put back; the change stays`);
 	dropSaved(stateDir, who.agentId, key, snap.id);
