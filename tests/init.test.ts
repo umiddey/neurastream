@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, sym
 import { join, resolve } from "node:path";
 import { installOmp } from "../src/adapters/omp/install.ts";
 import { loadConfig } from "../src/core/config.ts";
-import { initHome, treeHash } from "../src/cli/init.ts";
+import { initHome, installedBins, treeHash } from "../src/cli/init.ts";
 import { allowedAgents } from "../src/core/queue/lib.ts";
 
 const HOME = "/tmp/neurastream-home-init";
@@ -157,6 +157,16 @@ test("adapter install: missing omp binary fails with a clear error, no plugin li
 	expect(existsSync(join(NOOMP_HOME, ".omp/plugins"))).toBe(false);
 });
 
+
+test("installedBins lists only regular files: a directory named like a bin is not a bin", () => {
+	const root = "/tmp/neurastream-home-init-bins";
+	rmSync(root, { recursive: true, force: true });
+	mkdirSync(join(root, "x/neurastream"), { recursive: true });
+	mkdirSync(join(root, "home/.bun/bin"), { recursive: true });
+	writeFileSync(join(root, "home/.bun/bin/neurastream"), "");
+	expect(installedBins(join(root, "home"), join(root, "x/run"))).toEqual(["~/.bun/bin/neurastream"]);
+	rmSync(root, { recursive: true, force: true });
+});
 test("a compatibility bin dispatches by its filename", () => {
 	rmSync(HOME, { recursive: true, force: true });
 	initHome(HOME, { env: {} });

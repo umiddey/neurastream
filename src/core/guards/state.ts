@@ -1,7 +1,7 @@
 // Shared guard state, primitives, and pure helpers.
 // Zero imports from team-client.ts or sibling guards/* modules so the barrel export order is TDZ-safe.
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync } from "node:fs";
 import path from "node:path";
 import type { Decision } from "../adapter.ts";
 import { currentTier } from "../autonomy.ts";
@@ -541,12 +541,29 @@ export function freeExt(cfg: Config): RegExp {
 	return new RegExp(cfg.guards.free_ext, "i");
 }
 
-export function isProjectPath(p: string, cfg: Config): boolean {
-	const roots = cfg.paths.work_roots.map(r => q.expandHome(r));
-	const free = cfg.guards.free_prefixes.map(f => q.expandHome(f));
+/** A path's spelling and its realpath (a missing path: its parent's realpath plus its name, so a delete through a symlink alias counts). */
+export function pathForms(p: string): string[] {
+	const parent = path.dirname(p);
+	const real = existsSync(p) ? realpathSync(p) : existsSync(parent) ? path.join(realpathSync(parent), path.basename(p)) : null;
+	return real !== null && real !== p ? [p, real] : [p];
+}
+
+/** Work roots and free prefixes, spelled and by realpath: built once per judge. */
+export type ProjectSpaces = { roots: string[]; free: string[] };
+
+export function projectSpaces(cfg: Config): ProjectSpaces {
+	return {
+		roots: cfg.paths.work_roots.flatMap(r => pathForms(q.expandHome(r))),
+		free: cfg.guards.free_prefixes.flatMap(f => pathForms(q.expandHome(f))),
+	};
+}
+
+/** A project file: its spelling or its realpath lies under a work root, and neither lies under a free prefix. */
+export function isProjectPath(p: string, cfg: Config, spaces: ProjectSpaces): boolean {
+	const forms = pathForms(p);
 	return (
-		roots.some(r => p.startsWith(r) && p.length > r.length) &&
-		!free.some(f => p.startsWith(f) || `${p}/` === f) &&
+		forms.some(f => spaces.roots.some(r => f.startsWith(r) && f.length > r.length)) &&
+		!forms.some(f => spaces.free.some(x => f.startsWith(x) || `${f}/` === x)) &&
 		!q.isOrchestrationPath(p, q.activePlans(cfg.paths), cfg.paths.queue_index)
 	);
 }

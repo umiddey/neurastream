@@ -2,7 +2,7 @@
 // and rewrites nothing (docs/config.md). Paths come from the loaded config, not literals in core.
 
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, readSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, readSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -60,7 +60,7 @@ export function installedBins(home: string, invoked: string): string[] {
 	for (const dir of dirs) {
 		for (const name of names) {
 			const p = join(dir, name);
-			if (existsSync(p)) out.push(tilde(home, p));
+			if (existsSync(p) && statSync(p).isFile()) out.push(tilde(home, p));
 		}
 	}
 	return [...new Set(out)];

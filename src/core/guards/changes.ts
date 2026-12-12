@@ -16,7 +16,7 @@ import { PLACEHOLDER } from "../secret-redact.ts";
 import { actionsRules, globMatch } from "../trace-actions.ts";
 import { checkWrite } from "../write-check.ts";
 import { checkPlanEdit } from "./plan-edit.ts";
-import { editWindowEndMs, freeExt, helperPlan, type HelperPlan, isProjectPath, log, MAIN_PLAN_FILE, mainEditLimit, mainStateDir, readStaffingEntries, ruleOf, subCallCap, tuned, unlockUntilMs, updateWindow } from "./state.ts";
+import { editWindowEndMs, freeExt, helperPlan, type HelperPlan, isProjectPath, log, MAIN_PLAN_FILE, mainEditLimit, mainStateDir, projectSpaces, readStaffingEntries, ruleOf, subCallCap, tuned, unlockUntilMs, updateWindow } from "./state.ts";
 
 /** Per file: a larger file keeps its stat key only ("not restorable"). */
 export const CAP_FILE = 1 << 20;
@@ -815,12 +815,9 @@ function judge(changes: Change[], snap: Taken, cfg: Config, who: Who, call: Pick
 	// Main's edit window (plan 20261212_0634 P3): a call that really changed project files counts once,
 	// and a call past the limit is refused and restored. A failed call, or one another rule refused, counts nothing.
 	if (who.agent === "main" && !failed && out.reasons.length === 0) {
-		// A project file reached through a symlink outside the work roots is still a project file: judged by its realpath too.
-		const files = changes.flatMap(pathsOf).filter((p) => {
-			if (freeExt(cfg).test(p)) return false;
-			const resolved = realOf(p);
-			return isProjectPath(p, cfg) || (resolved !== null && isProjectPath(resolved, cfg));
-		});
+		// A project file reached through a symlink, or named by its link spelling, counts: isProjectPath judges both forms.
+		const spaces = projectSpaces(cfg);
+		const files = changes.flatMap(pathsOf).filter(p => !freeExt(cfg).test(p) && isProjectPath(p, cfg, spaces));
 		if (files.length) {
 			const { why, note } = countEdit(call.tool, files, cfg);
 			if (note) out.notes.push(note);
