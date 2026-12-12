@@ -846,7 +846,10 @@ export function writeTargets(toolName: string, input: Record<string, unknown>, c
 	if (toolName === "edit") {
 		const target = typeof input?.path === "string" ? input.path : typeof input?.file === "string" ? input.file : "";
 		if (target) add(target, cwd);
-		for (const m of String(input?.input ?? "").matchAll(/^\[([^\]\n]+?)#[0-9A-Fa-f]{4}\]/gm)) add(m[1] ?? "", cwd);
+		const text = String(input?.input ?? "");
+		for (const m of text.matchAll(/^\[([^\]\n]+?)#[0-9A-Fa-f]{4}\]/gm)) add(m[1] ?? "", cwd);
+		// A patch-mode edit names its file as `@@:open <path>` instead of a `[PATH#TAG]` header.
+		for (const m of text.matchAll(/^@@:open[ \t]+(\S[^\n]*?)[ \t]*$/gm)) add(m[1] ?? "", cwd);
 		return [...out];
 	}
 	if (toolName === "ast_edit") {

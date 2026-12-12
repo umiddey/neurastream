@@ -39,6 +39,7 @@ test("at call cap, own indexed plan edits and selected reads are allowed, other 
   const cfg = loadConfig({ home: root, env });
   const event = (tool: string, input: Record<string, unknown>, calls = 100) => ({ tool, input, cwd: repo, agent: "sub" as const, agentId: "worker", calls, paths: [], writes: [], command: String(input?.command ?? "") });
   const editHashline = { path: plan, input: `[${plan}#AB12]\nPUT >40:\n+- recorded progress\n` };
+  const editPatchOpen = { input: `@@:open ${plan}\n@@:find\n- Started.\n@@:rep\n- Started.\n- 2026-12-12 reviewer: PLAN REVIEW: PASS\n` };
   const editStructuredNotify = {
     i: "Writing final progress bullet to plan",
     path: plan,
@@ -60,6 +61,7 @@ test("at call cap, own indexed plan edits and selected reads are allowed, other 
   expect(activePlans(cfg.paths).map(p => p.file)).toContain(plan);
   expect(touchedPaths("edit", editHashline, repo)).toContain(plan);
   expect(writeTargets("edit", editHashline, repo)).toContain(plan);
+  expect(writeTargets("edit", editPatchOpen, repo)).toEqual([plan]);
   expect(writeTargets("edit", editStructuredNotify, repo)).toContain(plan);
   expect(planAt(plan, activePlans(cfg.paths))).not.toBeNull();
 
