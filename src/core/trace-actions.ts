@@ -56,7 +56,6 @@ export const BUILTIN_SECRET_GLOBS: readonly string[] = [
 	"**/id_rsa*",
 	"**/.npmrc",
 	"**/.netrc",
-	"**/.config/gateforge/**",
 	"**/credentials*",
 	"**/secrets.*",
 	"**/*.secret",

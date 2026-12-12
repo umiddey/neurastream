@@ -23,6 +23,8 @@ import { editWindowEndMs, freeExt, helperPlan, type HelperPlan, isProjectPath, l
 export const CAP_FILE = 1 << 20;
 /** Per call: bytes copied into the store across all copied files; the rest are stat only. */
 export const CAP_CALL = 4 << 20;
+/** Per root: files git lists under the untracked dirs that existed before a call. Over it, no per-file facts for those dirs; post-tool logs `unjudged`. */
+export const CAP_UNTRACKED = 10_000;
 /** Entries older than this are pruned by GC; GC runs at most this often on save. */
 export const TTL_MS = 60 * 60 * 1000;
 const STORE = "change-snapshots";
@@ -48,6 +50,8 @@ export interface RootState {
 	head: string | null;
 	/** Untracked entries (`??`) at snapshot time; a dir ends with "/". */
 	untracked: string[];
+	/** Set at snapshot time when the files under its untracked dirs were over CAP_UNTRACKED: no per-file facts for them. */
+	capped?: boolean;
 }
 
 /** One saved snapshot (stored as JSON; no bytes). `files` maps absolute path to its before fact. */
@@ -235,6 +239,13 @@ function statKey(st: Stats): string {
 	return `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}:${st.mode}`;
 }
 
+/** Files git lists under untracked dirs (ignore rules hold; nested-repo dir entries skipped), or null over CAP_UNTRACKED. */
+function untrackedFiles(top: string, dirs: string[]): string[] | null {
+	const out = (git(top, ["ls-files", "-z", "--others", "--exclude-standard", "--", ...dirs]) ?? Buffer.alloc(0)).toString("utf8").split("\0");
+	const files = out.filter((p) => p && !p.endsWith("/"));
+	return files.length > CAP_UNTRACKED ? null : files.map((p) => join(top, p));
+}
+
 /** Regular files under dir, no symlink follow, sorted by name. */
 function walkFiles(dir: string, out: string[] = []): string[] {
 	for (const ent of readdirSync(dir, { withFileTypes: true }).toSorted((a, b) => a.name.localeCompare(b.name))) {
@@ -331,7 +342,14 @@ export function takeSnapshot(agent: string, key: string, scope: Scope, now = Dat
 	for (const entry of scope.copy) for (const abs of expand(entry)) files[abs] ??= factFor(abs, true, ctx);
 	for (const entry of scope.stat) for (const abs of expand(entry)) files[abs] ??= factFor(abs, false, ctx);
 	for (const abs of scan.dirty) files[abs] ??= factFor(abs, true, ctx);
-	for (const r of scan.roots) for (const u of r.untracked) if (!u.endsWith("/")) files[join(r.top, u)] ??= factFor(join(r.top, u), false, ctx);
+	for (const r of scan.roots) {
+		for (const u of r.untracked) if (!u.endsWith("/")) files[join(r.top, u)] ??= factFor(join(r.top, u), false, ctx);
+		const dirs = r.untracked.filter((u) => u.endsWith("/"));
+		if (dirs.length === 0) continue;
+		const listed = untrackedFiles(r.top, dirs);
+		if (listed) for (const abs of listed) files[abs] ??= factFor(abs, false, ctx);
+		else r.capped = true;
+	}
 	return { agent, key, id: randomUUID(), at: now, roots: scan.roots, named: [...scope.copy, ...scope.stat], files, calls, taken: false, bytes: ctx.bytes };
 }
 
@@ -378,8 +396,8 @@ function changed(abs: string, b: Fact, a: Fact, ctx: Ctx, prior: RootState | und
 	return a.t === "absent" || a.key !== b.key || a.mode !== b.mode;
 }
 
-/** Diff of a taken snapshot against the worktree now: changed paths plus new untracked dirs (walked). Named and dirty files are the candidates, plus snapshot files. Not restored. */
-export function diffSnapshot(snap: Taken, scope: Scope): Change[] {
+/** Diff of a taken snapshot against the worktree now: changed paths plus new untracked dirs (walked). Named and dirty files are the candidates, plus snapshot files, plus files now under the untracked dirs the snapshot had (roots over CAP_UNTRACKED on either side go to `over`). Not restored. */
+export function diffSnapshot(snap: Taken, scope: Scope, over: string[] = []): Change[] {
 	const ctx: Ctx = { ...scanRoots(scope), scope, bytes: new Map(), left: CAP_CALL };
 	const prior = new Map(snap.roots.map((r) => [r.top, new Set(r.untracked)]));
 	const copy = new Set(scope.copy.flatMap(expand));
@@ -394,6 +412,12 @@ export function diffSnapshot(snap: Taken, scope: Scope): Change[] {
 			if (old.has(u)) continue;
 			if (u.endsWith("/")) newDirs.push(join(r.top, u));
 			else cands.add(join(r.top, u));
+		}
+		const dirs = [...old].filter((u) => u.endsWith("/"));
+		if (dirs.length > 0) {
+			const listed = snap.roots.find((s) => s.top === r.top)?.capped ? null : untrackedFiles(r.top, dirs);
+			if (listed) for (const abs of listed) cands.add(abs);
+			else over.push(r.top);
 		}
 	}
 	const changes: Change[] = [];
@@ -614,7 +638,9 @@ export function postTool(stateDir: string, who: Who, callId: string | undefined,
 	const snap = takeSaved(stateDir, who.agentId, key);
 	if (!snap) return null;
 	const scope = scopeOf(who, cwd, cfg, input);
-	const changes = diffSnapshot(snap, scope);
+	const over: string[] = [];
+	const changes = diffSnapshot(snap, scope, over);
+	for (const top of over) log(cfg.paths.guard_log, `unjudged: ${top} untracked over cap`);
 	const { refused, out } = judge(changes, snap, cfg, who, { tool, input, cwd }, failed);
 	const applied = applyChangeDecision(snap, scope, refused);
 	for (const a of applied) if (a.action === "not restored") out.reasons.push(`${a.path} could not be put back; the change stays`);

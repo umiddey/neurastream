@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ToolEvent } from "../src/core/adapter";
 import { loadConfig } from "../src/core/config";
-import { applyChangeDecision, callKey, type CallCtx, changeRefusal, diffSnapshot, dropSaved, gcSnapshots, protectedHit, rawProtectedHit, rebasePending, saveSnapshot, takeSaved, takeSnapshot, type Change, type Scope } from "../src/core/guards/changes";
+import { applyChangeDecision, callKey, CAP_UNTRACKED, type CallCtx, changeRefusal, diffSnapshot, dropSaved, gcSnapshots, protectedHit, rawProtectedHit, rebasePending, saveSnapshot, takeSaved, takeSnapshot, type Change, type Scope } from "../src/core/guards/changes";
 import type { HelperPlan } from "../src/core/guards/state";
 import { checkTool } from "../src/core/guards";
 import { PLACEHOLDER } from "../src/core/secret-redact";
@@ -288,7 +288,7 @@ describe("diff", () => {
 		expect(snap.files[names[4] as string]?.t).toBe("stat");
 	});
 
-	test("untracked notes and files inside an untracked dir are not copied", () => {
+	test("untracked notes are not copied; files inside an untracked dir are stat only", () => {
 		const f = fixture();
 		const notes = join(f.repo, "notes.md");
 		mkdirSync(join(f.repo, "archive"));
@@ -296,7 +296,88 @@ describe("diff", () => {
 		writeFileSync(join(f.repo, "archive", "old.txt"), "o\n");
 		const snap = takeSnapshot("A", "k", f.scope());
 		expect(snap.files[notes]?.t).toBe("stat");
-		expect(snap.files[join(f.repo, "archive", "old.txt")]).toBeUndefined();
+		expect(snap.files[join(f.repo, "archive", "old.txt")]?.t).toBe("stat");
+	});
+});
+
+describe("untracked dirs seen per file", () => {
+	test("a file a call adds to an untracked dir is removed on refusal; the dir's old file stays", () => {
+		const f = fixture();
+		const u = join(f.repo, "u");
+		mkdirSync(u);
+		writeFileSync(join(u, "a.txt"), "a\n");
+		const snap = takeSnapshot("A", "k", f.scope());
+		writeFileSync(join(u, "b.txt"), "b\n");
+		const changes = diffSnapshot(snap, f.scope());
+		expect(paths(changes)).toEqual([join(u, "b.txt")]);
+		expect(applyChangeDecision(snap, f.scope(), changes)).toEqual([{ path: join(u, "b.txt"), action: "removed" }]);
+		expect(existsSync(join(u, "b.txt"))).toBe(false);
+		expect(existsSync(join(u, "a.txt"))).toBe(true);
+	});
+
+	test("a new subdir inside an untracked dir loses its file on refusal; the empty subdir stays", () => {
+		const f = fixture();
+		const u = join(f.repo, "u");
+		mkdirSync(u);
+		writeFileSync(join(u, "a.txt"), "a\n");
+		const snap = takeSnapshot("A", "k", f.scope());
+		mkdirSync(join(u, "s"));
+		writeFileSync(join(u, "s", "c.txt"), "c\n");
+		const changes = diffSnapshot(snap, f.scope());
+		expect(paths(changes)).toEqual([join(u, "s", "c.txt")]);
+		applyChangeDecision(snap, f.scope(), changes);
+		expect(existsSync(join(u, "s", "c.txt"))).toBe(false);
+		expect(existsSync(join(u, "s"))).toBe(true);
+	});
+
+	test("an edit of a file already in an untracked dir is not restorable", () => {
+		const f = fixture();
+		const u = join(f.repo, "u");
+		mkdirSync(u);
+		writeFileSync(join(u, "a.txt"), "a\n");
+		const snap = takeSnapshot("A", "k", f.scope());
+		writeFileSync(join(u, "a.txt"), "changed\n");
+		const changes = diffSnapshot(snap, f.scope());
+		expect(paths(changes)).toEqual([join(u, "a.txt")]);
+		expect(applyChangeDecision(snap, f.scope(), changes)).toEqual([{ path: join(u, "a.txt"), action: "not restored" }]);
+	});
+
+	test("a delete of a file already in an untracked dir is not restorable", () => {
+		const f = fixture();
+		const u = join(f.repo, "u");
+		mkdirSync(u);
+		writeFileSync(join(u, "d.txt"), "d\n");
+		const snap = takeSnapshot("A", "k", f.scope());
+		rmSync(join(u, "d.txt"));
+		const changes = diffSnapshot(snap, f.scope());
+		expect(paths(changes)).toEqual([join(u, "d.txt")]);
+		expect(applyChangeDecision(snap, f.scope(), changes)).toEqual([{ path: join(u, "d.txt"), action: "not restored" }]);
+	});
+
+	test("an ignored file a call adds to an untracked dir is not seen", () => {
+		const f = fixture();
+		const u = join(f.repo, "u");
+		mkdirSync(u);
+		writeFileSync(join(u, "a.txt"), "a\n");
+		const snap = takeSnapshot("A", "k", f.scope());
+		writeFileSync(join(u, "x.log"), "log\n");
+		expect(diffSnapshot(snap, f.scope())).toEqual([]);
+	});
+
+	test("past CAP_UNTRACKED files the root is over: no per-file facts for the dir, the top is logged unjudged, root-level files still judged", () => {
+		const f = fixture();
+		const u = join(f.repo, "u");
+		mkdirSync(u);
+		for (let i = 0; i <= CAP_UNTRACKED; i++) writeFileSync(join(u, `f${i}.txt`), "");
+		const snap = takeSnapshot("A", "k", f.scope());
+		expect(snap.roots.find((r) => r.top === f.repo)?.capped).toBe(true);
+		expect(Object.keys(snap.files).filter((p) => p.startsWith(`${u}/`))).toEqual([]);
+		writeFileSync(join(u, "extra.txt"), "x\n");
+		writeFileSync(join(f.repo, "small.txt"), "s\n");
+		const over: string[] = [];
+		const changes = diffSnapshot(snap, f.scope(), over);
+		expect(over).toEqual([f.repo]);
+		expect(paths(changes)).toEqual([join(f.repo, "small.txt")]);
 	});
 });
 

@@ -457,6 +457,20 @@ test("redaction placeholder: the pre-tool seam passes a copy; the post-tool judg
 	expect(guardCli("pre-tool", toolEvent("write", { path: join(TOY, "tests/guards.test.ts"), content: mark }, "sub")).code).toBe(0);
 });
 
+test("pre-tool saves the call after an allow, so a post-tool with the same callId judges it", () => {
+	fresh();
+	// Same refusal as the redaction-placeholder test above: the post-tool judge refuses a copy the pre-tool seam allows.
+	const tag = "REDACTED";
+	const mark = `[${tag}:known-value]`;
+	const file = join(TOY, "notes.ts");
+	const call = toolEvent("write", { path: file, content: `x = ${mark}\n` }, "sub");
+	expect(guardCli("pre-tool", { ...call, callId: "paired" }).code).toBe(0);
+	writeFileSync(file, `x = ${mark}\n`);
+	const r = guardCli("post-tool", { ...call, callId: "paired" });
+	expect(r.d.allow).toBe(false);
+	expect(r.d.reason).toMatch(/redaction placeholder/);
+});
+
 test("post-tool: a call with no saved pre-call state is allowed, not judged", () => {
 	fresh();
 	const r = guardCli("post-tool", { ...toolEvent("edit", { path: join(TOY, "src/x.ts"), old_string: "a", new_string: "b" }, "sub"), callId: "never-saved" });

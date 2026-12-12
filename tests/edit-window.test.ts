@@ -136,3 +136,17 @@ test("(e) a change past the window limit is refused with main.edit-window and re
   expect(readFileSync(target, "utf8")).toBe("export const a = 1;\n");
   expect(readWindow(cfg.paths).used.length).toBe(5);
 });
+
+test("(f) a file a call adds to a dir an earlier call left untracked counts toward the window", () => {
+  const n = join(repo, "n");
+  const j1 = runMainCall("f1", "bash", { command: `echo a > ${n}/a.ts` }, () => {
+    mkdirSync(n);
+    writeFileSync(join(n, "a.ts"), "a\n");
+  });
+  expect(j1?.reasons).toEqual([]);
+  expect(readWindow(cfg.paths).used.length).toBe(1);
+
+  const j2 = runMainCall("f2", "bash", { command: `echo b > ${n}/b.ts` }, () => writeFileSync(join(n, "b.ts"), "b\n"));
+  expect(j2?.reasons).toEqual([]);
+  expect(readWindow(cfg.paths).used.length).toBe(2);
+});
