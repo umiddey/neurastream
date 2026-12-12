@@ -1,5 +1,5 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,7 +7,7 @@ import type { ToolEvent } from "../src/core/adapter";
 import { loadConfig } from "../src/core/config";
 import { applyChangeDecision, callKey, CAP_UNTRACKED, type CallCtx, changeRefusal, diffSnapshot, dropSaved, gcSnapshots, protectedHit, rawProtectedHit, rebasePending, saveSnapshot, takeSaved, takeSnapshot, type Change, type Scope, type Unjudged } from "../src/core/guards/changes";
 import type { HelperPlan } from "../src/core/guards/state";
-import { checkTool } from "../src/core/guards";
+import { checkTool, postTool, saveCall, writeWindow } from "../src/core/guards";
 import { PLACEHOLDER } from "../src/core/secret-redact";
 import { BUILTIN_SECRET_GLOBS } from "../src/core/trace-actions";
 
@@ -572,5 +572,89 @@ describe("store", () => {
 		writeFileSync(live, "L2 changed\n");
 		expect(applyChangeDecision(taken, scope, diffSnapshot(taken, scope)).map((x) => x.action)).toEqual(["restored"]);
 		expect(readFileSync(live, "utf8")).toBe("L1\n");
+	});
+});
+
+// Post-tool judgement of writes whose command text hides the target (plan 20261212_0634 P4b): the real change decides.
+describe("post-tool judged writes", () => {
+	const main = { agent: "main" as const, agentId: "main" };
+	const commit = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+
+	function setup() {
+		const root = mkdtempSync(join(tmpdir(), "neurastream-p4b-"));
+		dirs.push(root);
+		const state = join(root, "state");
+		const agent = join(root, "agent");
+		const repo = join(root, "repo");
+		mkdirSync(state, { recursive: true });
+		mkdirSync(agent, { recursive: true });
+		mkdirSync(join(repo, "src"), { recursive: true });
+		execFileSync("git", ["init", "-q", repo]);
+		writeFileSync(join(repo, "src/code.ts"), "export const a = 1;\n");
+		execFileSync("git", ["-C", repo, "add", "-A"]);
+		execFileSync("git", ["-C", repo, ...commit, "commit", "-qm", "init"]);
+		writeFileSync(join(agent, "INDEX.md"), "");
+		writeFileSync(join(agent, "CANCELLED.md"), "");
+		writeFileSync(join(agent, "subagents.md"), "## Allowed\n- `task`\n");
+		const configDir = join(root, ".config/neurastream");
+		mkdirSync(configDir, { recursive: true });
+		writeFileSync(
+			join(configDir, "config.yml"),
+			`paths:
+  home: "${root}"
+  agent_dir: "${agent}"
+  queue_index: "${join(agent, "INDEX.md")}"
+  blockers: "${join(agent, "blockers")}"
+  queue_state: "${state}"
+  subagents: "${join(agent, "subagents.md")}"
+  cancelled: "${join(agent, "CANCELLED.md")}"
+  unlock: "${join(agent, ".guard-unlock")}"
+  guard_log: "${join(root, "guard.log")}"
+  plan_guard_log: "${join(root, "plan-guard.log")}"
+  work_roots: ["${repo}"]
+guards:
+  main_edit_limit: 5
+  main_window_min: 15
+`,
+		);
+		const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("QUEUE_")));
+		const cfg = loadConfig({ home: root, env: { ...env, HOME: root } });
+		writeWindow({ used: ["edit:a", "edit:b", "edit:c", "edit:d", "edit:e"], windowStart: Date.now(), mainCalls: 0 }, cfg.paths);
+		return { state, repo, cfg };
+	}
+
+	test("an interpreter write of a new code file is judged by the change: refused in a full Main window and removed", () => {
+		const { state, repo, cfg } = setup();
+		const file = join(repo, "u/x.ts");
+		mkdirSync(join(repo, "u"));
+		const input = { command: `python3 -c "open('${file}','w').write('q')"` };
+		saveCall(state, main, "p4b-py", "bash", input, repo, cfg, 0);
+		writeFileSync(file, "q\n");
+		const j = postTool(state, main, "p4b-py", "bash", input, repo, cfg, false);
+		expect(j?.reasons.join("\n")).toContain("[rule main.edit-window]");
+		expect(existsSync(file)).toBe(false);
+	});
+
+	test("cp -t into a directory writes a new code file: refused in a full Main window and removed", () => {
+		const { state, repo, cfg } = setup();
+		mkdirSync(join(repo, "u"));
+		const input = { command: "cp -t u src/code.ts" };
+		saveCall(state, main, "p4b-cp", "bash", input, repo, cfg, 0);
+		execFileSync("cp", ["-t", join(repo, "u"), join(repo, "src/code.ts")]);
+		const j = postTool(state, main, "p4b-cp", "bash", input, repo, cfg, false);
+		expect(j?.reasons.join("\n")).toContain("[rule main.edit-window]");
+		expect(existsSync(join(repo, "u/code.ts"))).toBe(false);
+	});
+
+	test("git checkout -- of a dirty tracked file is judged by the revert: refused in a full Main window and the dirty bytes come back", () => {
+		const { state, repo, cfg } = setup();
+		const tracked = join(repo, "src/code.ts");
+		writeFileSync(tracked, "export const a = 2;\n");
+		const input = { command: "git checkout -- src/code.ts" };
+		saveCall(state, main, "p4b-co", "bash", input, repo, cfg, 0);
+		execFileSync("git", ["-C", repo, "checkout", "--", "src/code.ts"]);
+		const j = postTool(state, main, "p4b-co", "bash", input, repo, cfg, false);
+		expect(j?.reasons.join("\n")).toContain("[rule main.edit-window]");
+		expect(readFileSync(tracked, "utf8")).toBe("export const a = 2;\n");
 	});
 });

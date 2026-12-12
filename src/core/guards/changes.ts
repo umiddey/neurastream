@@ -640,7 +640,8 @@ export function saveCall(stateDir: string, who: Who, callId: string | undefined,
 
 function textOf(path: string): string | null {
 	try {
-		return readFileSync(path, "utf8");
+		const st = statSync(path);
+		return st.isFile() && st.size <= CAP_FILE ? readFileSync(path, "utf8") : null;
 	} catch {
 		return null;
 	}
