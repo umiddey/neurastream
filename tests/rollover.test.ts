@@ -3,7 +3,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { loadConfig } from "../src/core/config.ts";
-import { buildHandoff, HANDOFF_PRECEDENCE, holdsBlock, MAX_NOTE_AGE_MS, noteRequest, notePath, ownerText, refreshRequest, rolloverState, spawnRefusal, unansweredOwnerMessages, withUnanswered } from "../src/core/rollover.ts";
+import { buildHandoff, HANDOFF_PRECEDENCE, holdsBlock, MAX_NOTE_AGE_MS, noteRequest, notePath, ownerText, refreshRequest, rolloverState, spawnRefusal, unansweredOwnerMessages } from "../src/core/rollover.ts";
 import { strftime } from "../src/core/clock.ts";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -231,13 +231,6 @@ describe("unanswered owner messages", () => {
 		expect(unansweredOwnerMessages(msgs, [{ at: 250, answer: "r2" }])).toEqual([]);
 	});
 
-	test("withUnanswered wraps the resume text, and leaves it unchanged when nothing is unanswered", () => {
-		const resume = "main-guard: the provider rate limit is over (waited until 12:00). Continue the queue where you stopped.";
-		expect(withUnanswered(resume, msgs, [{ at: 250, answer: "r" }])).toBe(resume);
-		const wrapped = withUnanswered(resume, msgs, []);
-		expect(wrapped.startsWith("UNANSWERED OWNER MESSAGES — answer these first, then end the turn so the reply reaches Discord:\n- ")).toBe(true);
-		expect(wrapped.endsWith(resume)).toBe(true);
-	});
 });
 
 describe("holdsBlock", () => {

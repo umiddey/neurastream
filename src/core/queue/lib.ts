@@ -105,8 +105,6 @@ export function cancelPendingPath(paths: Pick<QueuePaths, "queue_state">): strin
 }
 
 export const BACKGROUND_MAX_LINES = 40;
-export const SUB_WARN_CALLS = 90;
-export const SUB_MAX_CALLS = 100;
 const REQUIRED = ["goal", "forbidden", "blockers", "phases", "done check", "progress"] as const;
 // Plans stamped at or after this must carry a "## Code read by Main" section; older plans are grandfathered.
 const READ_CUTOVER = "20261021_0100";
@@ -725,12 +723,6 @@ export const MUTATING =
 
 export function withoutQuotedRedirects(code: string): string {
 	return code.replace(/'[^']*'/g, m => m.replace(/>/g, " ")).replace(/"(?:[^"\\]|\\.)*"/g, m => m.replace(/>/g, " "));
-}
-
-export function changesFiles(toolName: string, input: Record<string, unknown>): boolean {
-	if (toolName === "edit" || toolName === "ast_edit") return true;
-	if (toolName === "write") return true;
-	return SHELL_TOOLS.has(toolName) && MUTATING.test(withoutQuotedRedirects(String(input?.command ?? input?.code ?? "")));
 }
 
 // P8: package-manager and cutover commands change the running guard package.

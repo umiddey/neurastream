@@ -38,6 +38,7 @@ import {
 	upgradeHookEntries,
 } from "./hook-bridge.ts";
 import type { HarnessAdapter } from "./index.ts";
+import { parseAgentList } from "../runners/herdr/index.ts";
 
 /**
  * Narrows an unknown value to a plain string-keyed object, excluding null and arrays.
@@ -692,9 +693,8 @@ function parseHerdrPaneStatus(stdout: string, paneId: string): string {
 	if (!trimmed.startsWith("{")) return "unknown";
 	try {
 		const parsed = asObj(JSON.parse(trimmed));
-		const result = asObj(parsed?.result);
-		const agents = result?.agents;
-		if (!Array.isArray(agents)) return "unknown";
+		const agents = parseAgentList(parsed);
+		if (agents === null) return "unknown";
 		for (const item of agents) {
 			const row = asObj(item);
 			if (!row || str(row.pane_id) !== paneId) continue;
@@ -1349,12 +1349,12 @@ export function liveHerdrSubagents(env: Record<string, string | undefined>, cfg:
 	const r = spawnSync(bin, ["agent", "list"], { encoding: "utf8", timeout: 2000 });
 	if (r.status !== 0 || !r.stdout) return [];
 	try {
-		const parsed = JSON.parse(r.stdout) as { result?: { agents?: Array<Record<string, unknown>> } };
-		const agents = parsed.result?.agents;
-		if (!Array.isArray(agents)) return [];
+		const agents = parseAgentList(JSON.parse(r.stdout));
+		if (agents === null) return [];
 		const selfPane = env.HERDR_PANE_ID;
 		const live: string[] = [];
-		for (const item of agents) {
+		for (const raw of agents) {
+			const item = raw as Record<string, unknown>;
 			const paneId = typeof item.pane_id === "string" ? item.pane_id : "";
 			if (selfPane && paneId === selfPane) continue;
 			const name = typeof item.name === "string" ? item.name : "";

@@ -42,6 +42,15 @@ test("a pm: section is ignored with a delete notice", () => {
 	expect(loaded.notices).toEqual([`config "pm:" was removed; delete it from ${file}`]);
 });
 
+test("removed queue keys load with notices and preserve active settings", () => {
+	const keys = ["background_max_lines", "priority_id", "cancel_min_words", "repo_index", "cancelled_rel"];
+	const { file, cfg } = load(`queue:\n  progress_keep: 9\n${keys.map(key => `  ${key}: 1`).join("\n")}\n`);
+	const loaded = cfg();
+	expect(loaded.queue.progress_keep).toBe(9);
+	expect(loaded.notices).toEqual(keys.map(key => `config "queue.${key}" was removed; delete it from ${file}`));
+	for (const key of keys) expect(loaded.queue).not.toHaveProperty(key);
+});
+
 test("a config with glm: and pm: loads with both notices", () => {
 	const { file, cfg } = load('glm:\n  label: "GLM"\npm:\n  fail_lines: 25\n');
 	const loaded = cfg();

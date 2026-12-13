@@ -88,11 +88,6 @@ export function noneLine(terms: string[]): string {
 	return `- new: none to reuse — searched: ${terms.map((w) => `"${w}"`).join(", ")}`;
 }
 
-/** `checked: <path>:<n> "<exact text>"` — the citation every `new:` line carries under the map gate. */
-export function checkedCite(file: string, n: number, text: string): string {
-	return `checked: ${file}:${n} "${text}"`;
-}
-
 // --- parsers (text only; never a graphify run) ---
 
 export interface ParsedMapLine {

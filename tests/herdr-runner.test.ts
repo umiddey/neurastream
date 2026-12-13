@@ -327,6 +327,8 @@ describe("herdr runner", () => {
 test("list: a reply without result.agents throws; an empty agent list is an empty array", async () => {
 	const noAgents = createHerdrRunner({ exec: async () => ({ code: 0, stdout: JSON.stringify({ id: "3", result: {} }), stderr: "" }) });
 	await expect(noAgents.list()).rejects.toThrow("herdr agent list: reply has no result.agents");
+	const topLevel = createHerdrRunner({ exec: async () => ({ code: 0, stdout: '{"agents":[]}', stderr: "" }) });
+	await expect(topLevel.list()).rejects.toThrow("herdr agent list: reply has no result.agents");
 	const empty = createHerdrRunner({ exec: async () => ({ code: 0, stdout: JSON.stringify({ id: "3", result: { type: "agent_list", agents: [] } }), stderr: "" }) });
 	expect(await empty.list()).toEqual([]);
 });

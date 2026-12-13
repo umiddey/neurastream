@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { TraceEvent } from "../src/core/adapter.ts";
-import { parseTraceFile, offeredFromDump } from "../src/adapters/omp/traces.ts";
+import { parseTraceFile } from "../src/adapters/omp/traces.ts";
 import { loadConfig, TEMPLATE_PATH } from "../src/core/config.ts";
 import { modelSwaps, oddResponseIds, unofferedTools, phantomOutput, costMismatch, providerFindings } from "../src/core/trace-provider.ts";
 import { buildReport } from "../src/core/report.ts";
@@ -178,10 +178,6 @@ describe("unoffered tools (P2)", () => {
 		expect(unofferedTools([assistant({ tool: "edit" }), blocked, assistant({ tool: "glob" }), bare], [])).toEqual([]);
 	});
 
-	test("names parsed from the request's own tool list vouch for a call", () => {
-		expect(unofferedTools([assistant({ tool: "phantom" }), result("phantom", true)], [], ["phantom"])).toEqual([]);
-	});
-
 	test("the parser's unnamed-call placeholder is never a tool name", () => {
 		expect(unofferedTools([{ kind: "toolCall", ts: null, runId: "synthetic", tool: "?", args: {} }], [])).toEqual([]);
 	});
@@ -189,18 +185,6 @@ describe("unoffered tools (P2)", () => {
 	test("repeats of one phantom tool fold into one finding", () => {
 		const evs = [assistant({ tool: "phantom" }), assistant({ tool: "phantom" })];
 		expect(unofferedTools(evs, [])).toHaveLength(1);
-	});
-});
-
-describe("offered tools from an http dump (P2)", () => {
-	test("body.tools[].name of a dumped request, in file order", () => {
-		expect(offeredFromDump(join(FIX, "http-dump.json"))).toEqual(["read", "bash"]);
-	});
-
-	test("a missing file, broken JSON or a dump without tools offers nothing", () => {
-		expect(offeredFromDump(join(FIX, "does-not-exist.json"))).toEqual([]);
-		expect(offeredFromDump(join(REPO, "README.md"))).toEqual([]);
-		expect(offeredFromDump(join(FIX, "provider-benign.jsonl"))).toEqual([]);
 	});
 });
 

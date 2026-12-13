@@ -11,7 +11,7 @@ import { runConfigKeys } from "../src/cli/config-set.ts";
 import { chatPlanner, currentPlanner, plannerBaselineFile, plannerFile, plannerPin, verifyPlannerMode } from "../src/core/autonomy.ts";
 import { nowSec } from "../src/core/clock.ts";
 import { configFile, loadConfig, type Config } from "../src/core/config.ts";
-import { checkPlanEdit, checkTool, plannerBody, plannerSpawnPlan, spawnProblem, taskLaunch } from "../src/core/guards.ts";
+import { checkPlanEdit, checkTool, helperPlan, plannerBody, readStaffingEntries, spawnProblem, taskLaunch } from "../src/core/guards.ts";
 import { protectedHit, protectedPaths } from "../src/core/queue/lib.ts";
 
 const roots: string[] = [];
@@ -334,7 +334,9 @@ test("delegated: text after the plan path on the Planner-role line never joins t
 	writePlannerFile("delegated");
 	const plan = planPath("20261103_1100_binding.md");
 	expect(bindPlanner("PlanBound", `${plan}. Read the brief at local://x.md. MR: none open.`)).toBeNull();
-	expect(plannerSpawnPlan("PlanBound", cfg.paths)).toBe(plan);
+	const bound = helperPlan("PlanBound", readStaffingEntries(cfg.paths));
+	expect(bound?.role).toBe("planner");
+	expect(bound?.plans[0]).toBe(plan);
 });
 
 test("delegated: a relative, outside-docs/plans, non-.md or missing-docs/plans path is refused at spawn", () => {

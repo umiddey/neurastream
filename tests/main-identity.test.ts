@@ -124,7 +124,7 @@ test("a non-main id does not move the legacy files", () => {
 });
 
 test("guard log lines carry the [id] prefix", () => {
-	const file = join(TMP, "guard.log");
+	const file = join(TMP, "missing", "guard.log");
 	process.env.NEURASTREAM_MAIN_ID = "a";
 	log(file, "BLOCK test");
 	process.env.NEURASTREAM_MAIN_ID = "b";

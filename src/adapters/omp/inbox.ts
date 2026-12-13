@@ -9,11 +9,10 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { basename, join } from "node:path";
 import { strftime } from "../../core/clock.ts";
 import type { Config } from "../../core/config.ts";
-import { mainId, mainStateDir } from "../../core/guards.ts";
+import { log, mainId, mainStateDir } from "../../core/guards.ts";
 import { inboxPath } from "../../core/owner-ui.ts";
 import { currentHolder, pressureLevel, pressureMessage, pressureTransition, type PressureSample, type PressureState } from "../../core/pressure.ts";
 import type * as q from "../../core/queue/lib.ts";
-import { adapterLog } from "./launch.ts";
 import { asString, type ExtensionHost } from "./types.ts";
 
 /** Idle-poll interval for the owner inbox. */
@@ -196,7 +195,7 @@ export function deliverOwnerInbox(pi: ExtensionHost, cfg: Config): void {
 		delivered++;
 	}
 	writeOwnerInboxCursor(cfg, next);
-	adapterLog(cfg, `owner inbox: delivered ${delivered} answer(s) (cursor ${cursor} → ${next})`);
+	log(cfg.paths.guard_log, `owner inbox: delivered ${delivered} answer(s) (cursor ${cursor} → ${next})`);
 }
 
 /** Pressure alert tick (plan 20261026_0100 P2): classifies one sample, runs the transition, and tells Main on a RED or GREEN fire. The state lives in <queue_state>/pressure.json and is rewritten only when it changes, so a reloaded session does not re-fire. */

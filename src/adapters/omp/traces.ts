@@ -177,30 +177,6 @@ export function ompTraceStart(file: string): number | null {
 	}
 }
 
-/**
- * Tool names one dumped request offered: body.tools[].name of an http-4xx dump. A dump the
- * reader cannot open or parse offers nothing — a broken dump must not widen the offered set.
- */
-export function offeredFromDump(file: string): string[] {
-	let text: string;
-	try {
-		text = readFileSync(file, "utf8");
-	} catch {
-		return [];
-	}
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(text);
-	} catch {
-		return [];
-	}
-	const o = asObj(parsed);
-	const body = asObj(o?.body) ?? o;
-	const tools = body?.tools;
-	if (!Array.isArray(tools)) return [];
-	return tools.map((t) => str(asObj(t)?.name)).filter((n): n is string => n !== undefined);
-}
-
 /** The harness log dir holding the whole failed requests (http-4xx dumps), named by epoch ms. */
 export function ompDumpDir(home: string): string {
 	return join(home, ".omp", "logs", "http-400-requests");
@@ -337,17 +313,6 @@ export function subagentTraces(root: string, mainRunId: string): RelatedTrace[] 
 		} catch {}
 		return { name, mtimeSec, events: parseTraceFile(file, name) };
 	});
-}
-
-/**
- * The spawn briefs of one Main run (plan 20261024_0305 traces_06): each `task` spawn whose result
- * is a success, one entry per spawned agent. A refused spawn (`main-guard:` error) spawned nothing.
- * The brief is the shared context, then the task's own text, so the task's trailing sections (such as
- * `# Acceptance`) end the brief. guards.briefBudget reads the first `Call budget` line of it.
- */
-export function spawnBriefs(root: string, mainRunId: string): SpawnBrief[] {
-	const main = ompTraceRuns(root).find((r) => r.runId === mainRunId);
-	return main ? spawnBriefsIn(main.file, mainRunId) : [];
 }
 
 /** The spawn briefs in one session file; the CLI calls this per file so it never rescans the root. */

@@ -4,9 +4,8 @@
 import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Config } from "../../core/config.ts";
-import { mainStateDir } from "../../core/guards.ts";
+import { log, mainStateDir } from "../../core/guards.ts";
 import { notePath, noteRequest, refreshRequest, relaunchPath, rolloverState, type RolloverState } from "../../core/rollover.ts";
-import { adapterLog } from "./launch.ts";
 import { packageJsonPath, packageVersion } from "./package-root.ts";
 import { asRecord, asRolloverCtx, asString, isMain, type ExtensionHost, type RolloverCtx } from "./types.ts";
 
@@ -131,7 +130,7 @@ export function createRolloverController(pi: ExtensionHost, getCfg: () => Config
 		clearGraceFn?.();
 		const t = setTimeout(() => {
 			clearGraceFn = null;
-			if (retry === 1) adapterLog(cfg, `rollover: omp did not exit within ${cfg.rollover.exit_grace_s}s; asking again every ${cfg.rollover.exit_grace_s}s`);
+			if (retry === 1) log(cfg.paths.guard_log, `rollover: omp did not exit within ${cfg.rollover.exit_grace_s}s; asking again every ${cfg.rollover.exit_grace_s}s`);
 			c.shutdown();
 			armGraceTimer(c, retry + 1);
 		}, cfg.rollover.exit_grace_s * 1000);
@@ -152,11 +151,11 @@ export function createRolloverController(pi: ExtensionHost, getCfg: () => Config
 			mkdirSync(dirname(reqFile), { recursive: true });
 			writeFileSync(reqFile, `${JSON.stringify({ previousSessionFile: c.sessionFile, notePath: note, draft })}\n`);
 		} catch (err) {
-			adapterLog(cfg, `rollover: relaunch request not written: ${String(err)}`);
+			log(cfg.paths.guard_log, `rollover: relaunch request not written: ${String(err)}`);
 			return false;
 		}
 		relaunched = true;
-		adapterLog(cfg, `rollover: relaunch requested from ${c.sessionFile}`);
+		log(cfg.paths.guard_log, `rollover: relaunch requested from ${c.sessionFile}`);
 		c.shutdown();
 		armGraceTimer(c);
 		return true;
@@ -175,7 +174,7 @@ export function createRolloverController(pi: ExtensionHost, getCfg: () => Config
 			renameSync(tmp, reqFile);
 			return true;
 		} catch (err) {
-			adapterLog(cfg, `rollover: owner message not added to the relaunch request: ${String(err)}`);
+			log(cfg.paths.guard_log, `rollover: owner message not added to the relaunch request: ${String(err)}`);
 			return false;
 		}
 	};

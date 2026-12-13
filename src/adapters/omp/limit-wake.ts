@@ -4,9 +4,8 @@
 // next owner prompt or stop re-evaluates the limits anyway.
 
 import type { Config } from "../../core/config.ts";
-import { nextLimitResetMs, openQueue } from "../../core/guards.ts";
+import { log, nextLimitResetMs, openQueue } from "../../core/guards.ts";
 import { LIMIT_WAKE_TEXT } from "../shared.ts";
-import { adapterLog } from "./launch.ts";
 import { LIMIT_TICK_MS } from "./rate-limit-controller.ts";
 import type { ExtensionHost, HostCtx } from "./types.ts";
 
@@ -22,7 +21,7 @@ function openPlans(cfg: Config): string[] {
 	try {
 		return openQueue(cfg.paths, cfg.review.agents);
 	} catch (err) {
-		adapterLog(cfg, `LIMIT-WAKE skipped: queue unreadable: ${err}`);
+		log(cfg.paths.guard_log, `LIMIT-WAKE skipped: queue unreadable: ${err}`);
 		return [];
 	}
 }
@@ -46,10 +45,10 @@ export function createLimitWake(pi: ExtensionHost, getCfg: () => Config): LimitW
 		const cfg = getCfg();
 		cancel();
 		if (openPlans(cfg).length === 0) {
-			adapterLog(cfg, "LIMIT-WAKE none: the limit reset with no open plan");
+			log(cfg.paths.guard_log, "LIMIT-WAKE none: the limit reset with no open plan");
 			return;
 		}
-		adapterLog(cfg, "LIMIT-WAKE sent: the limit reset with plans open");
+		log(cfg.paths.guard_log, "LIMIT-WAKE sent: the limit reset with plans open");
 		pi.sendUserMessage(LIMIT_WAKE_TEXT);
 	};
 

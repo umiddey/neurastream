@@ -41,9 +41,16 @@ export function deny(reason: string, rule: string): Decision {
 
 /** Guard-log line, `<ISO UTC> [<main id>] <line>`; a failed append is swallowed. */
 export function log(file: string, line: string): void {
+	const text = `${new Date().toISOString()} [${mainId()}] ${line}\n`;
 	try {
-		appendFileSync(file, `${new Date().toISOString()} [${mainId()}] ${line}\n`);
-	} catch {}
+		appendFileSync(file, text);
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "ENOENT") return;
+		try {
+			mkdirSync(path.dirname(file), { recursive: true });
+			appendFileSync(file, text);
+		} catch {}
+	}
 }
 
 // Owner message that may call work off ("don't do X" must hold even if no plan

@@ -129,13 +129,8 @@ export interface Config {
 	health: { warn_ctx: number; tail_calls: number; default_hours: number };
 	queue: {
 		archive_days: number;
-		background_max_lines: number;
 		progress_keep: number;
-		priority_id: string;
-		cancel_min_words: number;
 		auto_close_min: number;
-		repo_index: string;
-		cancelled_rel: string;
 		/** Minutes without a heartbeat before a Main's plan claim frees (multi-main claims, src/core/claims.ts). */
 		claim_ttl_min: number;
 		/** How long a hold's `still true if` result is reused (src/core/waiting-check.ts). */
@@ -1015,6 +1010,16 @@ function migrateLegacy(user: Record<string, unknown>, file: string, notices: str
 	if ("pm" in out) {
 		delete out.pm;
 		notices.push(`config "pm:" was removed; delete it from ${file}`);
+	}
+	if (isObj(out.queue)) {
+		const queue = { ...out.queue };
+		out.queue = queue;
+		for (const key of ["background_max_lines", "priority_id", "cancel_min_words", "repo_index", "cancelled_rel"]) {
+			if (key in queue) {
+				delete queue[key];
+				notices.push(`config "queue.${key}" was removed; delete it from ${file}`);
+			}
+		}
 	}
 	return out;
 }

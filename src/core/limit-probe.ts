@@ -5,11 +5,11 @@
 // probeStep (one tick of the loop) live here too. Harness-neutral: nothing here names a harness or a provider.
 
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import type { Config } from "./config.ts";
 import { strftime } from "./clock.ts";
-import { tryLock } from "./file-lock.ts";
+import { tryLock, writeAtomicSync } from "./file-lock.ts";
 import { appendMetric } from "./metrics.ts";
 import { postReply } from "./notify.ts";
 import { loadKnownSecrets, redactSecrets } from "./secret-redact.ts";
@@ -128,9 +128,7 @@ export function readLimitState(cfg: Config): LimitState | null {
 
 export function writeLimitState(cfg: Config, state: LimitState): void {
 	const path = limitStatePath(cfg);
-	mkdirSync(dirname(path), { recursive: true });
-	writeFileSync(`${path}.tmp`, `${JSON.stringify(state)}\n`);
-	renameSync(`${path}.tmp`, path);
+	writeAtomicSync(path, `${JSON.stringify(state)}\n`);
 }
 
 export function clearLimitState(cfg: Config): void {

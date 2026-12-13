@@ -14,7 +14,7 @@ import { log } from "../core/guards.ts";
 import { loadKnownSecrets, redactSecrets, redactSummary } from "../core/secret-redact.ts";
 import { getAdapter, type HarnessAdapter } from "../adapters/index.ts";
 import { GUARD_USAGE, runGuard } from "./guard.ts";
-import { runInit } from "./init.ts";
+import { packageBinNames, runInit } from "./init.ts";
 import { realSetupDeps, runSetup } from "./setup.ts";
 import { PORTED, runMain, runPorted } from "./commands.ts";
 import { runMetrics } from "./metrics.ts";
@@ -39,29 +39,6 @@ import { runLabels } from "./labels.ts";
 import { runRules } from "./rules.ts";
 import { runDiffCheck } from "./diff-check.ts";
 import { runSpawn } from "./spawn.ts";
-
-const BINS = [
-	"agent-score",
-	"agent-ledger",
-	"brief-lint",
-	"oc-run",
-	"wip-check",
-	"wip-backup",
-	"wip-snapshot",
-	"main-health",
-	"queue-check",
-	"queue-trim",
-	"queue-close",
-	"queue-finished",
-	"queue-cancel",
-	"main-start",
-	"machine-guard",
-	"quota-reset",
-	"priority-watch",
-	"resource-alerts",
-	"tmp-snapshot",
-	"heavy-run",
-] as const;
 
 export function helpText(): string {
 	return [
@@ -175,8 +152,8 @@ export function helpText(): string {
 		"  neurastream agents list | allow <slug>... | deny <slug>...",
 		"                                the subagent allow-list (## Allowed in notes/subagents.md)",
 		"",
-		"Compatibility bins (same names as today; ports land in later phases):",
-		...BINS.map(b => `  ${b}`),
+		"Compatibility bins (same names as today):",
+		...packageBinNames().filter(b => b !== "neurastream").map(b => `  ${b}`),
 		"",
 		`Config file: ${configFile()}`,
 		"Defaults: templates/config.yml. See docs/config.md.",

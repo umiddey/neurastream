@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { checkTool, postTool, readWindow, saveCall, writeWindow } from "../src/core/guards.ts";
 import type { Config } from "../src/core/config.ts";
 import { loadConfig } from "../src/core/config.ts";
-import { changesFiles } from "../src/core/queue/lib.ts";
 
 const roots: string[] = [];
 const originalQueueEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith("QUEUE_")));
@@ -106,7 +105,6 @@ test("(b) a failed edit (tool result is an error) does not count", () => {
 
 test("(c) echo '{\"input\":\"PUT >50:\"}' | bun x counts nothing", () => {
   const cmd = `echo '{"input":"PUT >50:"}' | bun x`;
-  expect(changesFiles("bash", { command: cmd })).toBe(false);
   const j = runMainCall("c", "bash", { command: cmd }, () => {});
   expect(j).not.toBeNull();
   expect(readWindow(cfg.paths).used.length).toBe(0);
@@ -115,7 +113,6 @@ test("(c) echo '{\"input\":\"PUT >50:\"}' | bun x counts nothing", () => {
 test("(d) a real echo x > file and a successful edit still count once each", () => {
   const f1 = join(repo, "src/out1.ts");
   const echoCmd = `echo "export const x = 1;" > ${f1}`;
-  expect(changesFiles("bash", { command: echoCmd })).toBe(true);
   const j1 = runMainCall("d1", "bash", { command: echoCmd }, () => writeFileSync(f1, "export const x = 1;\n"));
   expect(j1?.reasons).toEqual([]);
   expect(readWindow(cfg.paths).used.length).toBe(1);

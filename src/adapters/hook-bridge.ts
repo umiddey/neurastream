@@ -10,6 +10,7 @@ import { checkInject } from "../core/guards.ts";
 import { providersLine, reachableAgentsLine } from "../core/provider-state.ts";
 import { burdenRule, repoRules } from "../core/repo-rules.ts";
 import { allAdapters, type HarnessAdapter } from "./index.ts";
+import { parseAgentList } from "../runners/herdr/index.ts";
 
 /** Legacy pre-tool command replaced by `neurastream adapter hook <name> pre-tool`. */
 export const LEGACY_PRE_TOOL_CMD = "neurastream guard pre-tool --json";
@@ -257,8 +258,7 @@ export function defaultListLivePanes(env: NodeJS.ProcessEnv): LivePaneInfo[] {
 		const res = spawnSync("herdr", ["agent", "list"], { timeout: 1500, encoding: "utf8", env });
 		if (res.error || res.status !== 0 || typeof res.stdout !== "string" || !res.stdout.trim()) return [];
 		const parsed = asObj(JSON.parse(res.stdout));
-		const result = asObj(parsed?.result);
-		const agentsRaw = Array.isArray(result?.agents) ? result.agents : Array.isArray(parsed?.agents) ? parsed.agents : [];
+		const agentsRaw = parseAgentList(parsed) ?? (Array.isArray(parsed?.agents) ? parsed.agents : []);
 		const out: LivePaneInfo[] = [];
 		for (const item of agentsRaw) {
 			const row = asObj(item);

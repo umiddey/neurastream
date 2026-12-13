@@ -177,13 +177,8 @@ health:
 
 queue:
   archive_days: 30
-  background_max_lines: 40
   progress_keep: 6
-  priority_id: "^[A-Z]{2}[0-9]{2}$"
-  cancel_min_words: 3
   auto_close_min: 2
-  repo_index: "INDEX.md"
-  cancelled_rel: "docs/plans/CANCELLED.md"
   waiting_check_ttl_sec: 600     # a hold's `still true if` result is reused this long (key: plan mtime, command, HEAD)
   waiting_check_timeout_sec: 60  # one check may run this long; a timeout is "unknown" (card stays, no incident)
 

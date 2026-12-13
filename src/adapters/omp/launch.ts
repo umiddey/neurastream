@@ -4,7 +4,7 @@
 // flags (carriedArgs) and the handoff as its message. Plain `omp` never gets the flag, so it never relaunches.
 
 import { spawn } from "node:child_process";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { CompleteRequest, CompleteResult, LaunchOptions } from "../../core/adapter.ts";
@@ -13,7 +13,7 @@ import { readOwnerAnswers, readOwnerMessages } from "../../core/incidents.ts";
 import { mainStartText } from "../../core/main-start.ts";
 import { appendMetric } from "../../core/metrics.ts";
 import { tryLock } from "../../core/file-lock.ts";
-import { MAIN_ID_RE, mainId, mainStateDir } from "../../core/guards.ts";
+import { log, MAIN_ID_RE, mainId, mainStateDir } from "../../core/guards.ts";
 import * as q from "../../core/queue/lib.ts";
 import { buildHandoff, holdsBlock, MAX_NOTE_AGE_MS, OWNER_AWAY, relaunchPath, unansweredOwnerMessages } from "../../core/rollover.ts";
 import { PROXY_BIN, proxyOnPath } from "../../core/secret-redact.ts";
@@ -21,13 +21,6 @@ import { PACKAGE_ROOT, packageJsonPath, packageVersion } from "./package-root.ts
 import { defaultCompletedResults, defaultRunSource } from "./sessions.ts";
 import { ompProviders } from "./providers.ts";
 import { ompEpisodes } from "./traces.ts";
-
-/** One line in the guard log: the adapter's own trace of what it did (relaunches, detectors). */
-export function adapterLog(cfg: Config, line: string): void {
-	try {
-		appendFileSync(cfg.paths.guard_log, `${new Date().toISOString()} ${line}\n`);
-	} catch {}
-}
 
 /** The harness the launcher runs. Tests pass another path through LaunchOptions. */
 export const OMP_BIN = "omp";
@@ -242,7 +235,7 @@ export async function runMainLauncher(args: string[], cfg: Config, opts: LaunchO
 			const installed = packageVersion(packageJsonPath());
 			const changed = loaded === null || installed === null || loaded !== installed;
 			if (changed && noteReadable(req.notePath)) {
-				adapterLog(cfg, `rollover: relaunch handed to a fresh launcher (${loaded ?? "unknown"} → ${installed ?? "unknown"})`);
+				log(cfg.paths.guard_log, `rollover: relaunch handed to a fresh launcher (${loaded ?? "unknown"} → ${installed ?? "unknown"})`);
 				// P11: one version-change ledger event per relaunch on a version change; the release verdict reads a to < from event as a downgrade.
 				appendMetric(cfg, { type: "version-change", from: loaded ?? "unknown", to: installed ?? "unknown", ts: Math.floor(Date.now() / 1000) });
 				return runChild(process.execPath, [join(PACKAGE_ROOT, "src", "cli", "main.ts"), "main", ...carried], {
@@ -401,12 +394,12 @@ function parseRelaunchFile(path: string, cfg: Config): RelaunchRequest | null {
 	try {
 		raw = JSON.parse(readFileSync(path, "utf8")) as Partial<RelaunchRequest>;
 	} catch (err) {
-		adapterLog(cfg, `rollover: relaunch request ignored, unreadable ${path}: ${String(err)}`);
+		log(cfg.paths.guard_log, `rollover: relaunch request ignored, unreadable ${path}: ${String(err)}`);
 		return null;
 	}
 	if (typeof raw.previousSessionFile !== "string" || typeof raw.notePath !== "string") {
 		rmSync(path, { force: true });
-		adapterLog(cfg, `rollover: relaunch request ignored, missing fields in ${path}`);
+		log(cfg.paths.guard_log, `rollover: relaunch request ignored, missing fields in ${path}`);
 		return null;
 	}
 	return { previousSessionFile: raw.previousSessionFile, notePath: raw.notePath, draft: raw.draft ?? "" };
@@ -437,7 +430,7 @@ function readRequest(since: number, cfg: Config): RelaunchRequest | null {
 		return null;
 	}
 	if (legacyMtime < since) return null;
-	adapterLog(cfg, `rollover: relaunch request read from legacy path ${legacyPath}`);
+	log(cfg.paths.guard_log, `rollover: relaunch request read from legacy path ${legacyPath}`);
 	return parseRelaunchFile(legacyPath, cfg);
 }
 
@@ -486,7 +479,7 @@ async function nextMessage(req: RelaunchRequest, cfg: Config, mainStart: typeof 
 	try {
 		note = readFileSync(req.notePath, "utf8");
 	} catch (err) {
-		adapterLog(cfg, `rollover: relaunch stopped, note unreadable ${req.notePath}: ${String(err)}`);
+		log(cfg.paths.guard_log, `rollover: relaunch stopped, note unreadable ${req.notePath}: ${String(err)}`);
 		return null;
 	}
 	let generated: string;
@@ -498,7 +491,7 @@ async function nextMessage(req: RelaunchRequest, cfg: Config, mainStart: typeof 
 	} catch (err) {
 		// A failing main-start must not cost the owner the note: the handoff says it failed.
 		const first = (err instanceof Error ? err.message : String(err)).split("\n")[0] ?? "";
-		adapterLog(cfg, `rollover: main-start failed: ${first}`);
+		log(cfg.paths.guard_log, `rollover: main-start failed: ${first}`);
 		generated = `main-start failed during the rollover (${first}); run main-start yourself.`;
 	}
 	const draft = req.draft.trim() === "" ? "" : `\nOwner's messages during the rollover (and any unsent draft): ${req.draft}`;
@@ -511,12 +504,12 @@ async function nextMessage(req: RelaunchRequest, cfg: Config, mainStart: typeof 
 	});
 	const bytes = Buffer.byteLength(handoff);
 	if (bytes <= MAX_INLINE_HANDOFF) {
-		adapterLog(cfg, `rollover: relaunch from ${req.previousSessionFile} with the handoff inline (${bytes} bytes)`);
+		log(cfg.paths.guard_log, `rollover: relaunch from ${req.previousSessionFile} with the handoff inline (${bytes} bytes)`);
 		return handoff;
 	}
 	const file = join(dirname(req.notePath), `${basename(req.notePath, ".md")}.handoff.md`);
 	mkdirSync(dirname(file), { recursive: true });
 	writeFileSync(file, handoff);
-	adapterLog(cfg, `rollover: relaunch from ${req.previousSessionFile} with the handoff in ${file} (${bytes} bytes)`);
+	log(cfg.paths.guard_log, `rollover: relaunch from ${req.previousSessionFile} with the handoff in ${file} (${bytes} bytes)`);
 	return `Read ${file} first: it is the handoff from your previous session (too long for one message).`;
 }

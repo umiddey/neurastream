@@ -67,6 +67,12 @@ function asObj(v: unknown): Record<string, unknown> | null {
 	return v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 }
 
+/** The mandatory nested list; top-level compatibility belongs only to the hook bridge. */
+export function parseAgentList(parsed: unknown): unknown[] | null {
+	const agents = asObj(asObj(parsed)?.result)?.agents;
+	return Array.isArray(agents) ? agents : null;
+}
+
 function parseJson(text: string): Record<string, unknown> | null {
 	const trimmed = text.trim();
 	if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return null;
@@ -251,8 +257,8 @@ export function createHerdrRunner(opts: HerdrRunnerOptions = {}): AgentRunner {
 		async list(): Promise<RunnerAgentInfo[]> {
 			const res = await run("agent list", ["agent", "list"]);
 			const parsed = parseJson(res.stdout);
-			const agentsRaw = asObj(parsed?.result)?.agents;
-			if (!Array.isArray(agentsRaw)) throw new Error("herdr agent list: reply has no result.agents");
+			const agentsRaw = parseAgentList(parsed);
+			if (agentsRaw === null) throw new Error("herdr agent list: reply has no result.agents");
 			const out: RunnerAgentInfo[] = [];
 			for (const item of agentsRaw) {
 				const row = asObj(item);

@@ -9,7 +9,8 @@ import { appendMetric } from "../../core/metrics.ts";
 import { postReply } from "../../core/notify.ts";
 import { pinModel, providerOfModel, recordOut, resetEpochFromText } from "../../core/provider-state.ts";
 import { rateLimited } from "../../core/rate-limit.ts";
-import { adapterLog, MAIN_ENV } from "./launch.ts";
+import { MAIN_ENV } from "./launch.ts";
+import { log } from "../../core/guards.ts";
 import { asRecord, asString, type EventReply, type ExtensionHost, type HostCtx } from "./types.ts";
 
 // Provider out-until from live data (plan 20261025_1700 P1). Two automatic recordings, both
@@ -35,7 +36,7 @@ export function recordProviderOutFromTask(e: Record<string, unknown>, content: u
 	if (providers.size !== 1) return;
 	const provider = [...providers][0]!;
 	recordOut(cfg, provider, epoch, "task-result");
-	adapterLog(cfg, `PROVIDER-OUT recorded: ${provider} out until ${new Date(epoch * 1000).toISOString()} (task result)`);
+	log(cfg.paths.guard_log, `PROVIDER-OUT recorded: ${provider} out until ${new Date(epoch * 1000).toISOString()} (task result)`);
 }
 
 /** Rate-limited turn end: record the reset time the error text names, else the armed wait. Returns the
@@ -47,7 +48,7 @@ export function recordProviderOutFromRateLimit(reply: EventReply | null, untilMs
 	if (provider) {
 		const epoch = named ?? Math.floor(untilMs / 1000);
 		recordOut(cfg, provider, epoch, named !== null ? "rate-limit-reset" : "rate-limit");
-		adapterLog(cfg, `PROVIDER-OUT recorded: ${provider} out until ${new Date(epoch * 1000).toISOString()} (${named !== null ? "reset time in error text" : "rate limit, no reset time"})`);
+		log(cfg.paths.guard_log, `PROVIDER-OUT recorded: ${provider} out until ${new Date(epoch * 1000).toISOString()} (${named !== null ? "reset time in error text" : "rate limit, no reset time"})`);
 	}
 	return named === null ? null : named * 1000;
 }
@@ -68,7 +69,7 @@ export function limitProbeSpawn(env: NodeJS.ProcessEnv = process.env): { cmd: st
 function spawnLimitProbeChild(cfg: Config): void {
 	const p = limitProbeSpawn();
 	const child = spawn(p.cmd, p.args, { detached: true, stdio: "ignore", env: p.env });
-	child.on("error", err => adapterLog(cfg, `RATE-LIMIT probe: could not start: ${err.message}`));
+	child.on("error", err => log(cfg.paths.guard_log, `RATE-LIMIT probe: could not start: ${err.message}`));
 	child.unref();
 }
 
@@ -121,7 +122,7 @@ export function createRateLimitController(pi: ExtensionHost, getCfg: () => Confi
 		const state = readLimitState(cfg);
 		if (state === null) {
 			stopTick();
-			adapterLog(cfg, "RATE-LIMIT give up: episode state gone (max_probes spent or unreadable)");
+			log(cfg.paths.guard_log, "RATE-LIMIT give up: episode state gone (max_probes spent or unreadable)");
 			return;
 		}
 		const now = Date.now();
@@ -132,9 +133,9 @@ export function createRateLimitController(pi: ExtensionHost, getCfg: () => Confi
 			// P4: the finished episode is recorded once and the owner hears one back post; both are
 			// times and counts only — the episode's last_error never reaches chat or ledger.
 			appendMetric(cfg, limitMetric(state, now));
-			adapterLog(cfg, `RATE-LIMIT back: provider limit over (back at ${rateClock(state.back_at)}); new turn sent`);
+			log(cfg.paths.guard_log, `RATE-LIMIT back: provider limit over (back at ${rateClock(state.back_at)}); new turn sent`);
 			void postReply(backPost(state), cfg).then(results => {
-				for (const r of results) if (!r.posted) adapterLog(cfg, `notify: ${r.provider}: ${r.error}`);
+				for (const r of results) if (!r.posted) log(cfg.paths.guard_log, `notify: ${r.provider}: ${r.error}`);
 			});
 			pi.sendUserMessage(`main-guard: the provider limit is over (back at ${rateClock(state.back_at)}). Continue the queue where you stopped.`);
 			return;
@@ -159,14 +160,14 @@ export function createRateLimitController(pi: ExtensionHost, getCfg: () => Confi
 		try {
 			writeLimitState(cfg, state);
 		} catch (err) {
-			adapterLog(cfg, `RATE-LIMIT state write failed: ${err instanceof Error ? err.message : String(err)}`);
+			log(cfg.paths.guard_log, `RATE-LIMIT state write failed: ${err instanceof Error ? err.message : String(err)}`);
 			return;
 		}
-		adapterLog(cfg, `RATE-LIMIT stop: ${state.reset_named ? "named reset" : "probe"} at ${rateClock(state.next_probe_at)} (probes ${state.probes} of ${timing.max_probes})`);
+		log(cfg.paths.guard_log, `RATE-LIMIT stop: ${state.reset_named ? "named reset" : "probe"} at ${rateClock(state.next_probe_at)} (probes ${state.probes} of ${timing.max_probes})`);
 		if (prev === null) {
-			adapterLog(cfg, "notify: posted (rate-limit)");
+			log(cfg.paths.guard_log, "notify: posted (rate-limit)");
 			void postReply(limitedPost(state, timing.probe_interval_s), cfg).then(results => {
-				for (const r of results) if (!r.posted) adapterLog(cfg, `notify: ${r.provider}: ${r.error}`);
+				for (const r of results) if (!r.posted) log(cfg.paths.guard_log, `notify: ${r.provider}: ${r.error}`);
 			});
 		}
 		armLimitTick(c);
@@ -183,7 +184,7 @@ export function createRateLimitController(pi: ExtensionHost, getCfg: () => Confi
 	const onOwnerPrompt = (): void => {
 		if (!limitTickArmed) return;
 		stopTick();
-		adapterLog(getCfg(), "RATE-LIMIT tick cancelled: owner message (probe count kept)");
+		log(getCfg().paths.guard_log, "RATE-LIMIT tick cancelled: owner message (probe count kept)");
 	};
 
 	return {

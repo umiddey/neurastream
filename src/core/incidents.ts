@@ -276,14 +276,6 @@ function writeOwnerStoreUnlocked(messages: OwnerMessage[], answers: OwnerAnswer[
 	);
 }
 
-/** Rewrites the store atomically under a lock: the newest 50 messages, then the newest 20 answers. */
-export function writeOwnerStore(messages: OwnerMessage[], answers: OwnerAnswer[], paths: Pick<q.QueuePaths, "queue_state">): void {
-	const file = ownerMessagesFile(paths);
-	withFileLock(`${file}.lock`, () => {
-		writeOwnerStoreUnlocked(messages, answers, file);
-	});
-}
-
 /**
  * Append one owner message to the owner-messages store under its file lock.
  *

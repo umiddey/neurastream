@@ -9,10 +9,7 @@ import { spawnSync } from "node:child_process";
 import { lock } from "../src/core/file-lock.ts";
 import {
 	GRAPHIFY_VERSION,
-	checkedCite,
-	citedQuotes,
 	freshGraph,
-	hasBareChecked,
 	isMapOrNoneLine,
 	mapLine,
 	noneLine,
@@ -144,12 +141,6 @@ describe("line helpers", () => {
 		expect(isMapOrNoneLine("- new: gate — checked: src/a.ts:1 \"x\"")).toBe(false);
 	});
 
-	test("checkedCite parses back through citedQuotes; a checked: without a quote is bare", () => {
-		const line = `- new: gate — ${checkedCite("src/a.ts", 3, "export const a = 1;")} — reuse: the helper`;
-		expect(citedQuotes(line)).toEqual([{ file: "src/a.ts", n: 3, quote: "export const a = 1;" }]);
-		expect(hasBareChecked(line)).toBe(false);
-		expect(hasBareChecked("- new: gate — checked: src/a.ts:3 — reuse: the helper")).toBe(true);
-	});
 });
 
 describe("freshGraph", () => {

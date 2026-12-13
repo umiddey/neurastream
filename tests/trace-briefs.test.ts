@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runTraces } from "../src/cli/traces.ts";
-import { spawnBriefs, spawnBriefsIn } from "../src/adapters/omp/traces.ts";
+import { spawnBriefsIn } from "../src/adapters/omp/traces.ts";
 import type { TraceEvent, TraceSource } from "../src/core/adapter.ts";
 import { ConfigError, loadConfig } from "../src/core/config.ts";
 import { type BriefFeatures, type BriefRow, type BriefRules, briefFeatures, briefReport, briefRows } from "../src/core/trace-briefs.ts";
@@ -61,10 +61,10 @@ function row(p: Partial<BriefFeatures>, waste: number | null, accepted: boolean)
 	};
 }
 
-describe("spawnBriefs (omp adapter)", () => {
+describe("spawnBriefsIn (omp adapter)", () => {
 	test("keeps each successful spawn once, skips refused ones, joins shared context ahead of task text", () => {
 		const { sessions } = sandbox();
-		const briefs = spawnBriefs(sessions, "MAIN 12-00-00");
+		const briefs = spawnBriefsIn(join(sessions, "briefs-proj/2026-10-25T12-00-00-000Z_briefs-main.jsonl"), "MAIN 12-00-00");
 		expect(briefs.map((b) => b.agent)).toEqual(["NsBriefA", "NsBriefB", "NsBriefC"]);
 		const a = briefs.find((b) => b.agent === "NsBriefA");
 		expect(a?.brief.startsWith("# Goal\nship P1\nPhase: P1\nWorktree: /tmp/wt-briefs\n\nBuild the join in src/core/guards.ts:206.")).toBe(true);
@@ -129,7 +129,7 @@ describe("briefRows join", () => {
 	test("one row per spawned agent with its waste from the agent's own trace and its accept state", async () => {
 		const { H, sessions } = sandbox();
 		const cfg = loadConfig({ home: H });
-		const briefs = spawnBriefs(sessions, "MAIN 12-00-00");
+		const briefs = spawnBriefsIn(join(sessions, "briefs-proj/2026-10-25T12-00-00-000Z_briefs-main.jsonl"), "MAIN 12-00-00");
 		const traces: TraceSource = {
 			events: (runId: string): TraceEvent[] => {
 				if (runId === "NsBriefA") {

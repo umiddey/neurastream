@@ -98,12 +98,6 @@ export function unansweredPrompt(unanswered: readonly OwnerMessage[]): string {
 	].join("\n");
 }
 
-/** The one wrapper for machine prompts — the resume text may be swapped (plan 20261027_1500_limit_probe), the prefix rides either way. Unchanged when nothing is unanswered. */
-export function withUnanswered(resume: string, messages: readonly OwnerMessage[], answers: readonly OwnerAnswer[]): string {
-	const un = unansweredOwnerMessages(messages, answers);
-	return un.length === 0 ? resume : `${unansweredPrompt(un)}\n\n${resume}`;
-}
-
 /** Fixed line above every handoff note: the note is old memory, the system prompt and live banner are current. */
 export const HANDOFF_PRECEDENCE =
 	"Where this note contradicts the system prompt or the live per-prompt banner (tier, push rules, limits), the system prompt wins.";
