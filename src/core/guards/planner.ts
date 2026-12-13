@@ -56,7 +56,7 @@ export function spawnNames(id: string): [string, string] {
 	return [id, id.replace(/-\d+$/, "")];
 }
 
-/** The plan text a planner agent owns: everything outside "## Progress" and the Main-only lines (planner mode P2a, plan 20261102_1515) — minus the two zones Main may still correct (punch list, plan 20261102_2315): a "## Done check" section's body, and the backticked `verify:` span on a "## Phases" checkbox line. */
+/** The plan text a planner agent owns: everything outside "## Progress" and the Main-only lines (planner mode P2a, plan 20261102_1515) — minus the zones Main may still correct (punch list, plan 20261102_2315): a "## Done check" section's body, the backticked `verify:` span on a "## Phases" checkbox line, and that line's tick, so Main can mark a verified phase done. */
 export function plannerBody(text: string): string {
 	const body = q.outsideProgress(text).split("\n");
 	let section = "";
@@ -65,7 +65,7 @@ export function plannerBody(text: string): string {
 		.flatMap((l) => {
 			if (l.startsWith("## ")) section = l;
 			if (/^## +Done check\b/i.test(section) || MAIN_ONLY_LINE.test(l)) return [];
-			if (/^## +Phases\b/i.test(section) && /^- \[[ x]\]/.test(l)) return [l.replace(/`verify:[^`]*`/g, "`verify:`").replace(/verify: `[^`]*`/g, "`verify:`")];
+			if (/^## +Phases\b/i.test(section) && /^- \[[ x]\]/.test(l)) return [l.replace(/^- \[x\]/, "- [ ]").replace(/`verify:[^`]*`/g, "`verify:`").replace(/verify: `[^`]*`/g, "`verify:`")];
 			return [l];
 		})
 		.join("\n");
