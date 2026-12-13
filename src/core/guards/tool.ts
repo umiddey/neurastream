@@ -273,7 +273,7 @@ function plainSegment(words: string[], main: boolean): boolean {
 	if (cmd === "rg" && words.some(w => w === "--pre" || w.startsWith("--pre="))) return false;
 	if (cmd === "neurastream") {
 		if (sub === "brief-lint" || sub === "queue-check" || sub === "claim") return true;
-		return main && (MAIN_PLAN_CMDS[sub] === true || sub === "spawn" || (sub === "team" && (op === "share" || op === "unshare")) || (sub === "reuse" && op === "map"));
+		return main && (MAIN_PLAN_CMDS[sub] === true || sub === "spawn" || (sub === "team" && (op === "share" || op === "unshare")) || (sub === "reuse" && op === "map") || (sub === "queue" && (op === "add" || op === "move")));
 	}
 	if (READ_CMDS[cmd] === true) return true;
 	if (!main) return false;
@@ -295,7 +295,7 @@ function shellPlanProblem(e: ToolEvent, input: Record<string, unknown>, paths: s
 		return words.length === 0 || plainSegment(words, main) || cfg.guards.bypass_spawn.some(entry => bypassRegExp(entry).test(seg));
 	});
 	if (readOnly && dynamic.length === 0) return null;
-	return `plan-guard: ${named} is a plan file: read it with the read tool, change it with edit or write (only Main runs queue-close, queue-cancel, queue-trim, team share and reuse map).`;
+	return `plan-guard: ${named} is a plan file: read it with the read tool, change it with edit or write (only Main runs queue-close, queue-cancel, queue-trim, queue add, queue move, team share and reuse map).`;
 }
 
 /** The shell-plan refusal for one call, logged, or null. Runs after the Main and sub rules, so their own refusals keep their messages. */
