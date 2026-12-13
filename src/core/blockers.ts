@@ -168,14 +168,14 @@ export interface ShellSegment {
 type WordBuf = { text: string; quoted: boolean; start: number };
 type RedirKind = "write" | "dup" | "skip" | "heredoc";
 
-/** Segments of a command in source order; a substitution's segments come before their parent's. */
-export function splitShell(command: string): ShellSegment[] {
+/** Segments of a command in source order; a substitution's segments come before their parent's. The optional callback reports unquoted redirect operators before their targets are consumed. */
+export function splitShell(command: string, onRedirect?: (operator: string) => void): ShellSegment[] {
 	const out: ShellSegment[] = [];
-	scan(command, out);
+	scan(command, out, onRedirect);
 	return out;
 }
 
-function scan(src: string, out: ShellSegment[]): void {
+function scan(src: string, out: ShellSegment[], onRedirect?: (operator: string) => void): void {
 	const n = src.length;
 	const st: {
 		seg: ShellSegment;
@@ -242,11 +242,11 @@ function scan(src: string, out: ShellSegment[]): void {
 				j += 2;
 			} else if (d === "$" && nx === "(") {
 				const end = matchParen(src, j + 2);
-				scan(src.slice(j + 2, end), out);
+				scan(src.slice(j + 2, end), out, onRedirect);
 				j = end + 1;
 			} else if (d === "`") {
 				const end = closeTick(src, j + 1);
-				scan(src.slice(j + 1, end), out);
+				scan(src.slice(j + 1, end), out, onRedirect);
 				j = end + 1;
 			} else {
 				w.text += d;
@@ -283,12 +283,12 @@ function scan(src: string, out: ShellSegment[]): void {
 		} else if (c === "$" && src.charAt(i + 1) === "(") {
 			ensure();
 			const end = matchParen(src, i + 2);
-			scan(src.slice(i + 2, end), out);
+			scan(src.slice(i + 2, end), out, onRedirect);
 			i = end + 1;
 		} else if (c === "`") {
 			ensure();
 			const end = closeTick(src, i + 1);
-			scan(src.slice(i + 1, end), out);
+			scan(src.slice(i + 1, end), out, onRedirect);
 			i = end + 1;
 		} else if (c === "#" && !st.word) {
 			while (i < n && src.charAt(i) !== "\n") i++;
@@ -303,9 +303,11 @@ function scan(src: string, out: ShellSegment[]): void {
 			i += src.charAt(i + 1) === "|" ? 2 : 1;
 		} else if (c === "&") {
 			if (src.charAt(i + 1) === ">") {
+				const end = i + (src.charAt(i + 2) === ">" ? 3 : 2);
+				onRedirect?.(src.slice(i, end));
 				endWord(i);
 				st.redir = "write";
-				i += src.charAt(i + 2) === ">" ? 3 : 2;
+				i = end;
 			} else {
 				endSeg(i);
 				i += src.charAt(i + 1) === "&" ? 2 : 1;
@@ -340,6 +342,7 @@ function scan(src: string, out: ShellSegment[]): void {
 				st.redir = "dup";
 				j++;
 			} else st.redir = "skip";
+			onRedirect?.(src.slice(i, j));
 			i = j;
 		} else {
 			ensure().text += c;

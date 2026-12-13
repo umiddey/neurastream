@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.64
+
+### Fixed
+
+- Review spawns refuse reads that match built-in secret globs or `traces.actions.secret_globs`, including shell filenames with spaces or after `--`. Relative globs match from both the event and tool working directories.
+- Review shell commands refuse input redirects as well as output redirects. Raw ANSI-C (`$'…'`) and locale-translated (`$"…"`) quoting is refused, including in literal text and comments; ordinary quoted `<` text remains allowed.
+
 ## 0.3.63
 
 ### Changed

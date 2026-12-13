@@ -4,12 +4,14 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import type { PlanEditEvent, ToolEvent } from "../adapter.ts";
+import { splitShell } from "../blockers.ts";
 import { nowSec } from "../clock.ts";
 import type { Config } from "../config.ts";
 import { withFileLock, writeAtomicSync } from "../file-lock.ts";
 import { defaultRunner, listOpenMrs, mentioned, type CommandRunner, type OpenMr } from "../mr-sweep.ts";
 import { reviewHash } from "../plan-approval.ts";
 import * as q from "../queue/lib.ts";
+import { actionsRules, globMatch } from "../trace-actions.ts";
 import { unlandedRows } from "../wip-check.ts";
 import { findingsValue, helperPlan, type HelperPlan, log, newProgressEntries, progressEntries, readStaffingEntries, type Spawner } from "./state.ts";
 
@@ -253,14 +255,18 @@ export function recordReviewSpawn(name: string, plan: string | null, paths: Pick
 }
 
 
-/** P4f: the secret-read deny: credential dirs under a home, and env files. Shell text expands `~` to the process home (queue lib) while config points at the sandbox home in tests, so both roots are judged; they are the same directory in production. */
-function secretPath(p: string, cfg: Config, cwd: string): boolean {
-	const abs = path.resolve(cwd, p.startsWith("~/") ? path.join(cfg.paths.home, p.slice(2)) : p);
-	const base = path.basename(abs);
-	if (base.startsWith(".env") || base.endsWith(".env")) return true;
-	return [cfg.paths.home, homedir()].some(home =>
+/** P4f: deny shared secret globs and credential dirs under either home. Relative globs match from the event and tool directories, with or without `./`. */
+function secretPath(p: string, cfg: Config, cwd: string, toolCwd: string, globs: string[]): boolean {
+	const abs = path.resolve(toolCwd, p.startsWith("~/") ? path.join(cfg.paths.home, p.slice(2)) : p);
+	if ([cfg.paths.home, homedir()].some(home =>
 		[".config", ".ssh", ".gnupg", ".aws"].some(d => abs.startsWith(path.join(path.resolve(home), d) + path.sep)),
-	);
+	)) return true;
+	const candidates = [abs];
+	for (const dir of cwd === toolCwd ? [cwd] : [cwd, toolCwd]) {
+		const rel = path.relative(dir, abs);
+		candidates.push(rel, `./${rel}`);
+	}
+	return globs.some(glob => candidates.some(candidate => globMatch(glob, candidate, cfg.paths.home)));
 }
 
 // P7 (plan 20261028_1600): option tokens that write or execute on an otherwise allowed command;
@@ -269,12 +275,14 @@ function secretPath(p: string, cfg: Config, cwd: string): boolean {
 const SHELL_DENY_OPTS = ["--output", "--pre", "--ext-diff", "--textconv", "--open-files-in-pager", "--exec", "-O"];
 
 /** P7 (plan 20261028_1600): why a review spawn's bash command is not allowed, or null. Single
- * line, no `$(`/backtick/`<(`/`>(`, no `>` outside quotes (quoted text stripped the way
- * withoutQuotedRedirects does), and every `|`/`&&`/`||`/`;`/`&` segment starts with a
- * review.shell_allow entry followed by a word boundary. */
+ * line, no substitution or raw ANSI-C/locale quoting, and no `>` outside quotes under
+ * withoutQuotedRedirects. The caller also rejects redirects reported by splitShell before
+ * checking operands. Every `|`/`&&`/`||`/`;`/`&` segment must start with a review.shell_allow
+ * entry followed by a word boundary. */
 function reviewShellProblem(command: string, cfg: Config): string | null {
 	if (/[\r\n]/.test(command)) return "a multi-line command";
 	if (command.includes("`") || command.includes("$(") || command.includes("<(") || command.includes(">(")) return "command substitution";
+	if (command.includes("$'") || command.includes('$"')) return "unsupported shell quoting";
 	if (q.withoutQuotedRedirects(command).includes(">")) return "a shell redirect";
 	for (const raw of command.split(q.SHELL_SEGMENT)) {
 		const seg = raw.trim();
@@ -297,9 +305,11 @@ export function reviewLockProblem(e: ToolEvent, cfg: Config, bound: HelperPlan |
 	if (!plan) return null;
 	const input = e.input ?? {};
 	if (cfg.guards.write_tools.includes(e.tool)) return null;
+	const toolCwd = typeof input.cwd === "string" ? path.resolve(e.cwd, q.expandHome(input.cwd)) : e.cwd;
+	const globs = actionsRules(cfg).secret_globs;
 	if (cfg.guards.read_tools.includes(e.tool) || e.tool === "todo") {
 		const reads = [...(e.paths ?? []), ...q.touchedPaths(e.tool, input, e.cwd)];
-		return reads.some(p => secretPath(p, cfg, e.cwd)) ? `review spawn ${e.agentId} may not read credentials or env files.` : null;
+		return reads.some(p => secretPath(p, cfg, e.cwd, toolCwd, globs)) ? `review spawn ${e.agentId} may not read credentials or env files.` : null;
 	}
 	// P7 (plan 20261028_1600): the reviewer's shell is an allow list, not a ban list — eval never
 	// (it runs code), and bash only when every |/&&/||/;/& segment starts with a review.shell_allow
@@ -309,10 +319,27 @@ export function reviewLockProblem(e: ToolEvent, cfg: Config, bound: HelperPlan |
 	if (cfg.guards.shell_tools.includes(e.tool)) {
 		if (e.tool === "eval")
 			return `review spawn ${e.agentId} may not run eval; use the read tools or a bash command from review.shell_allow.`;
-		const problem = reviewShellProblem(String(input.command ?? ""), cfg);
+		const command = String(input.command ?? "");
+		const problem = reviewShellProblem(command, cfg);
 		if (problem) return `review spawn ${e.agentId} may run only review.shell_allow commands: ${problem}.`;
+		let redirect = false;
+		const segments = splitShell(command, () => { redirect = true; });
+		if (redirect) return `review spawn ${e.agentId} may run only review.shell_allow commands: a shell redirect.`;
 		const reads = [...(e.paths ?? []), ...q.touchedPaths(e.tool, input, e.cwd)];
-		return reads.some(p => secretPath(p, cfg, e.cwd)) ? `review spawn ${e.agentId} may not read credentials or env files.` : null;
+		if (reads.some(p => secretPath(p, cfg, e.cwd, toolCwd, globs))) return `review spawn ${e.agentId} may not read credentials or env files.`;
+		for (const seg of segments) {
+			let options = true;
+			for (let i = 1; i < seg.words.length; i++) {
+				const word = seg.words[i]!.text;
+				if (options && word === "--") {
+					options = false;
+					continue;
+				}
+				if (options && word.startsWith("-")) continue;
+				if (secretPath(word, cfg, e.cwd, toolCwd, globs)) return `review spawn ${e.agentId} may not read credentials or env files.`;
+			}
+		}
+		return null;
 	}
 	return `review spawn ${e.agentId} may only read, use todo, and edit its plan; ${e.tool} is denied.`;
 }
