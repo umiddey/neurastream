@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.61
+
+### Fixed
+
+- Main can run `neurastream queue add <plan>` and `neurastream queue move <plan> <N>`. plan-guard's `tool.shell-plan` rule refused them because the command names a plan file, while `tool.protected` points Main at exactly these commands to change the index. Subagents stay refused.
+
 ## 0.3.60
 
 ### Changed
