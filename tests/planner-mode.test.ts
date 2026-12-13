@@ -264,6 +264,12 @@ test("delegated: a Done check command and a phase verify command are not the pla
 	// Identical once masked: these two zones are Main's to correct.
 	expect(plannerBody(PUNCH_BODY.replace("git log --grep=x -1", "git log --grep=y -1"))).toBe(plannerBody(PUNCH_BODY));
 	expect(plannerBody(PUNCH_BODY.replace("bun test tests/a.test.ts", "bun test tests/b.test.ts"))).toBe(plannerBody(PUNCH_BODY));
+	// Main ticks a phase it verified; the tick is not planner text.
+	expect(plannerBody(PUNCH_BODY.replace("- [ ] P1", "- [x] P1"))).toBe(plannerBody(PUNCH_BODY));
+	const tick = checkPlanEdit({ path: planPath("20261102_1900_punch.md"), before: PUNCH_BODY, after: PUNCH_BODY.replace("- [ ] P1", "- [x] P1"), agent: "main", agentId: "main" }, cfg);
+	expect(tick.reason ?? "").not.toContain("planner is delegated");
+	// The phase text itself stays the planner's.
+	expect(plannerBody(PUNCH_BODY.replace("- [ ] P1 the work", "- [x] P1 other work"))).not.toBe(plannerBody(PUNCH_BODY));
 	// Anything else is still the planner's.
 	expect(plannerBody(PUNCH_BODY.replace("## Phases", "## Phases\nSome new prose."))).not.toBe(plannerBody(PUNCH_BODY));
 	// And the delegated refusal still fires for that prose.

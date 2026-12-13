@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.62
+
+### Fixed
+
+- In `planner delegated` mode Main can tick a phase it verified (`- [ ]` → `- [x]`). plan-guard counted the tick as planner text and restored the plan, so no one could mark a phase done.
+
 ## 0.3.61
 
 ### Fixed
