@@ -108,15 +108,14 @@ const UNKNOWN_TOOL = /^(tool \S+ not found|no such tool|unknown tool)\b/i;
 
 /**
  * Tool calls for tools the session was never shown as offered. The offered set is the config
- * allow-list plus the names parsed from the request's own tool list (an http dump, passed in by
- * the caller) plus every tool the run itself got a result for — except a result refusing the
+ * allow-list plus every tool the run itself got a result for — except a result refusing the
  * call as an unknown tool. The plan wording says "earlier successful tool names"; the check
  * accepts any non-refusal result anywhere in the run on purpose: judging only what came earlier
  * would flag the honest first use of every tool, and an error (a guard refusal, bad arguments)
  * still means the harness ran the tool — the 7-day smoke had 14 such real tools flagged.
  */
-export function unofferedTools(events: TraceEvent[], allowTools: string[], offered: string[] = []): Finding[] {
-	const proven = new Set<string>([...allowTools, ...offered]);
+export function unofferedTools(events: TraceEvent[], allowTools: string[]): Finding[] {
+	const proven = new Set<string>(allowTools);
 	for (const e of events) {
 		if (e.kind !== "toolResult" || !e.tool) continue;
 		if (e.isError === true && UNKNOWN_TOOL.test(e.text ?? "")) continue;
@@ -128,7 +127,7 @@ export function unofferedTools(events: TraceEvent[], allowTools: string[], offer
 		if (e.kind !== "toolCall" || !e.tool || e.tool === "?") continue;
 		if (proven.has(e.tool)) continue;
 		foldFinding(out, seen, "unoffered-tool", `run ${e.runId}: toolCall "${e.tool}" was never offered to the session`,
-			`toolCall "${e.tool}" has no successful result in the run, is not allow-listed and is not in the request's tool list`,
+			`toolCall "${e.tool}" has no successful result in the run and is not allow-listed`,
 			`unoffered-tool:${e.runId}:${e.tool}`);
 	}
 	return out;
@@ -202,11 +201,11 @@ export interface ProviderPrice {
  * Every rule at once over one run's events, in rule order (P1 swaps, P1 ids, P2 tools, P3
  * phantom, P3 cost) — the shape the metrics report summary and the smoke scan both fold.
  */
-export function providerFindings(events: TraceEvent[], rules: ProviderRules, prices: Record<string, ProviderPrice> = {}, offered: string[] = []): Finding[] {
+export function providerFindings(events: TraceEvent[], rules: ProviderRules, prices: Record<string, ProviderPrice> = {}): Finding[] {
 	return [
 		...modelSwaps(events),
 		...oddResponseIds(events, rules.id_patterns),
-		...unofferedTools(events, rules.allow_tools, offered),
+		...unofferedTools(events, rules.allow_tools),
 		...phantomOutput(events),
 		...costMismatch(events, prices),
 	];

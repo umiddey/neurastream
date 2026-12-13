@@ -10,7 +10,7 @@ import { spawnSync } from "node:child_process";
 import { plannerFile } from "../src/core/autonomy.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
 import { checkSpawn } from "../src/core/guards/spawn.ts";
-import { checkedCite, freshGraph, GRAPHIFY_VERSION, mapLine, type GraphifyResult, type ReuseGraph } from "../src/core/reuse-map.ts";
+import { freshGraph, GRAPHIFY_VERSION, mapLine, type GraphifyResult, type ReuseGraph } from "../src/core/reuse-map.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "reuse-spawn-"));
 const REPO = join(TMP, "repo");
@@ -70,8 +70,8 @@ function fakeGraphify(): { graph: ReuseGraph } {
 
 const MAP_BLOCK = [
 	mapLine(["gate"], ["src/a.ts", "src/b.ts"], 2),
-	`- new: the gate — ${checkedCite("src/a.ts", 1, "export const a = 1;")} — reuse: existing a`,
-	`- new: the other half — ${checkedCite("src/b.ts", 1, "export const b = 2;")} — reuse: existing b`,
+	`- new: the gate — checked: src/a.ts:1 "export const a = 1;" — reuse: existing a`,
+	`- new: the other half — checked: src/b.ts:1 "export const b = 2;" — reuse: existing b`,
 ].join("\n");
 
 const brief = (reuse: string): string => `Planner role for ${PLAN}\n\nDraft the plan.\n\n## Reuse\n${reuse}\n`;

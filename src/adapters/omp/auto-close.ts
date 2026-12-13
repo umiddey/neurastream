@@ -17,7 +17,7 @@ import type { RunnerAgentInfo } from "../../core/runner.ts";
 import { getRunner } from "../../runners/index.ts";
 import { defaultListLivePanes, type LivePaneInfo } from "../hook-bridge.ts";
 import { helperBusy } from "../index.ts";
-import { adapterLog } from "./launch.ts";
+import { log } from "../../core/guards.ts";
 import type { ExtensionHost } from "./types.ts";
 import { PACKAGE_ROOT } from "./package-root.ts";
 
@@ -71,7 +71,7 @@ export function spawnSweep(cfg: Config): boolean {
 		closeSync(out);
 		return true;
 	} catch (err) {
-		adapterLog(cfg, `spawn-sweep: could not start: ${err}`);
+		log(cfg.paths.guard_log, `spawn-sweep: could not start: ${err}`);
 		return false;
 	}
 }
@@ -111,10 +111,10 @@ export function autoClose(cfg: Config): string[] {
 			closeSync(out);
 			started.push(p.file);
 		} catch (err) {
-			adapterLog(cfg, `auto-close: could not start for ${p.file}: ${err}`);
+			log(cfg.paths.guard_log, `auto-close: could not start for ${p.file}: ${err}`);
 		}
 	}
-	if (started.length) adapterLog(cfg, `auto-close started: ${started.join(", ")}`);
+	if (started.length) log(cfg.paths.guard_log, `auto-close started: ${started.join(", ")}`);
 	return started;
 }
 
@@ -147,17 +147,17 @@ export async function wakeStuckHelpers(
 		states.clear();
 		for (const [paneId, state] of Object.entries(next)) states.set(paneId, state);
 		for (const w of wakes) pi.sendUserMessage(w.text);
-		if (wakes.length > 0) adapterLog(cfg, `wake: ${wakes.map((w) => `${w.name} is ${w.state}`).join("; ")}`);
+		if (wakes.length > 0) log(cfg.paths.guard_log, `wake: ${wakes.map((w) => `${w.name} is ${w.state}`).join("; ")}`);
 	} catch (err) {
-		adapterLog(cfg, `wake: failed: ${err}`);
+		log(cfg.paths.guard_log, `wake: failed: ${err}`);
 	}
 }
 
 /**
  * SYNC helper for the synchronous session_stop hook (plan 20261207_0543 P3): the recorded helper
  * names whose live pane row says `blocked` — a pane parked on a question cannot wake Main, so
- * checkStop must not count it as live. `defaultListLivePanes` is the only existing pane lister
- * that returns per-pane state (`liveHerdrSubagents` keeps only `working` staffed names — the
+ * checkStop must not count it as live. `defaultListLivePanes` returns per-pane state
+ * (`liveHerdrSubagents` keeps only `working` staffed names — the
  * `blocked` state is exactly what it discards); it already returns `[]` on spawn/parse failure,
  * and no recorded panes means no runner call at all. `list` is the SweepSeams seam for tests.
  */
@@ -173,7 +173,7 @@ export function blockedRecordedHelpers(
 			.filter(([paneId, entry]) => rows.some((r) => r.paneId === paneId && r.name === entry.name && r.state === "blocked"))
 			.map(([, entry]) => entry.name);
 	} catch (err) {
-		adapterLog(cfg, `stop notLive: failed: ${err}`);
+		log(cfg.paths.guard_log, `stop notLive: failed: ${err}`);
 		return [];
 	}
 }

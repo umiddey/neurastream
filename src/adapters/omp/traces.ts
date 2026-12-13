@@ -11,7 +11,9 @@ import type { Config } from "../../core/config.ts";
 import type { DumpRef, RelatedTrace, TraceEvent, TraceRun, TraceSource, TraceUsage } from "../../core/adapter.ts";
 import type { DumpParts, DumpTokens } from "../../core/trace-bloat.ts";
 import type { SpawnBrief } from "../../core/trace-briefs.ts";
-import { asObj, jsonlAt, parseTs, runIdOf, defaultRunSource } from "./sessions.ts";
+import { jsonlAt, parseTs, runIdOf, defaultRunSource } from "./sessions.ts";
+import { asObj } from "../../core/pyjson.ts";
+import { collectTraceRuns, createTraceSource } from "../shared.ts";
 import { readEvents } from "../../core/agent-score.ts";
 import { buildEpisodes, type Episode } from "../../core/episodes.ts";
 
@@ -138,20 +140,7 @@ export function parseTraceFile(file: string, runId: string): TraceEvent[] {
 
 /** Every run id with a trace under the root, each mapped to its newest file. */
 export function ompTraceRuns(root: string): TraceRun[] {
-	const newest: Record<string, { file: string; mtimeSec: number }> = {};
-	for (const file of [...jsonlAt(root, 1), ...jsonlAt(root, 2)]) {
-		let mt: number;
-		try {
-			mt = statSync(file).mtimeMs;
-		} catch {
-			continue;
-		}
-		const mtimeSec = mt / 1000;
-		const id = runIdOf(file);
-		const prev = newest[id];
-		if (!prev || mtimeSec > prev.mtimeSec) newest[id] = { file, mtimeSec };
-	}
-	return Object.entries(newest).map(([runId, v]) => ({ runId, file: v.file, mtimeSec: v.mtimeSec }));
+	return collectTraceRuns([...jsonlAt(root, 1), ...jsonlAt(root, 2)], runIdOf, false);
 }
 
 /** Read only the session banner at the start of a trace; null means it is unreadable. */
@@ -175,30 +164,6 @@ export function ompTraceStart(file: string): number | null {
 	} finally {
 		closeSync(fd);
 	}
-}
-
-/**
- * Tool names one dumped request offered: body.tools[].name of an http-4xx dump. A dump the
- * reader cannot open or parse offers nothing — a broken dump must not widen the offered set.
- */
-export function offeredFromDump(file: string): string[] {
-	let text: string;
-	try {
-		text = readFileSync(file, "utf8");
-	} catch {
-		return [];
-	}
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(text);
-	} catch {
-		return [];
-	}
-	const o = asObj(parsed);
-	const body = asObj(o?.body) ?? o;
-	const tools = body?.tools;
-	if (!Array.isArray(tools)) return [];
-	return tools.map((t) => str(asObj(t)?.name)).filter((n): n is string => n !== undefined);
 }
 
 /** The harness log dir holding the whole failed requests (http-4xx dumps), named by epoch ms. */
@@ -307,12 +272,7 @@ export function dumpPromptTokens(file: string): DumpTokens | null {
 
 /** TraceSource over a sessions root: dated main files at depth 1, subagent files at depth 2. */
 export function ompTraceSource(root: string): TraceSource {
-	return {
-		events(runId: string): TraceEvent[] {
-			const file = ompTraceRuns(root).find((r) => r.runId === runId)?.file;
-			return file ? parseTraceFile(file, runId) : [];
-		},
-	};
+	return createTraceSource(root, ompTraceRuns, parseTraceFile);
 }
 
 /** TraceSource for agent-score, over the config's sessions root (the traces CLI's root rule). */
@@ -337,17 +297,6 @@ export function subagentTraces(root: string, mainRunId: string): RelatedTrace[] 
 		} catch {}
 		return { name, mtimeSec, events: parseTraceFile(file, name) };
 	});
-}
-
-/**
- * The spawn briefs of one Main run (plan 20261024_0305 traces_06): each `task` spawn whose result
- * is a success, one entry per spawned agent. A refused spawn (`main-guard:` error) spawned nothing.
- * The brief is the shared context, then the task's own text, so the task's trailing sections (such as
- * `# Acceptance`) end the brief. guards.briefBudget reads the first `Call budget` line of it.
- */
-export function spawnBriefs(root: string, mainRunId: string): SpawnBrief[] {
-	const main = ompTraceRuns(root).find((r) => r.runId === mainRunId);
-	return main ? spawnBriefsIn(main.file, mainRunId) : [];
 }
 
 /** The spawn briefs in one session file; the CLI calls this per file so it never rescans the root. */

@@ -43,6 +43,14 @@ function iso(ts: number): string {
 	return new Date(ts * 1000).toISOString();
 }
 
+test("BLOCK parsing accepts bare and Main-id lines but not notes mentioning BLOCK", () => {
+	const ts = iso(NOW);
+	expect(parseBlocks(`${ts} BLOCK x\n${ts} [main-2] BLOCK x\n${ts} [a] note BLOCK x`)).toEqual([
+		{ ts: NOW, reason: "x", rule: undefined },
+		{ ts: NOW, reason: "x", rule: undefined },
+	]);
+});
+
 test("windows split the last 2N days into current and previous, half-open", () => {
 	const w = windows(NOW, DAYS);
 	expect(w.cur).toEqual({ from: NOW - 7 * DAY, to: NOW });

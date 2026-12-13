@@ -47,7 +47,7 @@ function yamlQuote(value: string): string {
 	return `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
 }
 
-function packageBinNames(): string[] {
+export function packageBinNames(): string[] {
 	const pkg = JSON.parse(readFileSync(join(PACKAGE_ROOT, "package.json"), "utf8")) as { bin?: Record<string, string> };
 	return Object.keys(pkg.bin ?? {});
 }

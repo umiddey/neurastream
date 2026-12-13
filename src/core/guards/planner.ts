@@ -3,7 +3,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { withFileLock, writeAtomicSync } from "../file-lock.ts";
-import { helperPlan, readStaffingEntries } from "./state.ts";
 import { MAIN_ONLY_LINE } from "../plan-approval.ts";
 import * as q from "../queue/lib.ts";
 
@@ -43,12 +42,6 @@ export function recordPlannerSpawn(name: string, plan: string, paths: Pick<q.Que
 		spawns[name] = plan;
 		writeAtomicSync(file, `${JSON.stringify(spawns, null, 2)}\n`);
 	});
-}
-
-/** The plan a planner agent is bound to: its exact spawn name holds a `planner` role in staffing.json (the one binding record); null when unbound or ambiguous. planner-spawns.json is attribution history and never binds. */
-export function plannerSpawnPlan(agentId: string, paths: Pick<q.QueuePaths, "queue_state">): string | null {
-	const bound = helperPlan(agentId, readStaffingEntries(paths));
-	return bound?.role === "planner" ? (bound.plans[0] ?? null) : null;
 }
 
 /** The names an agent id may display or score under: the id, then the id without a -<digits> suffix. Display and score only; write authority binds the exact name. */

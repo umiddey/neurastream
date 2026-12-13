@@ -4,6 +4,17 @@
 import { describe, expect, test } from "bun:test";
 import { createHerdrRunner, type HerdrExec, type HerdrExecResult } from "../src/runners/herdr/index.ts";
 import { getRunner, knownRunners } from "../src/runners/index.ts";
+import { asObj, isObj } from "../src/core/pyjson.ts";
+
+test("object guards preserve identity and reject non-object list payloads", () => {
+	const row = { result: { agents: [] } };
+	expect(asObj(row)).toBe(row);
+	expect(isObj(row)).toBe(true);
+	for (const value of [null, undefined, [], "text", 0, false]) {
+		expect(asObj(value)).toBeNull();
+		expect(isObj(value)).toBe(false);
+	}
+});
 
 function recordingExec(handler: (args: string[], callIndex: number) => HerdrExecResult | Promise<HerdrExecResult>): {
 	exec: HerdrExec;
@@ -327,6 +338,8 @@ describe("herdr runner", () => {
 test("list: a reply without result.agents throws; an empty agent list is an empty array", async () => {
 	const noAgents = createHerdrRunner({ exec: async () => ({ code: 0, stdout: JSON.stringify({ id: "3", result: {} }), stderr: "" }) });
 	await expect(noAgents.list()).rejects.toThrow("herdr agent list: reply has no result.agents");
+	const topLevel = createHerdrRunner({ exec: async () => ({ code: 0, stdout: '{"agents":[]}', stderr: "" }) });
+	await expect(topLevel.list()).rejects.toThrow("herdr agent list: reply has no result.agents");
 	const empty = createHerdrRunner({ exec: async () => ({ code: 0, stdout: JSON.stringify({ id: "3", result: { type: "agent_list", agents: [] } }), stderr: "" }) });
 	expect(await empty.list()).toEqual([]);
 });

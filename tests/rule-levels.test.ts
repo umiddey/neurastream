@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, type Config } from "../src/core/config.ts";
-import { atomicWrite, levelFor, PINNED, readLevels, writeLevels, type RuleLevels } from "../src/core/rule-levels.ts";
+import { levelFor, PINNED, readLevels, writeLevels, type RuleLevels } from "../src/core/rule-levels.ts";
 
 const DIRS: string[] = [];
 afterAll(() => {
@@ -97,14 +97,13 @@ test("an inherited constructor or __proto__ is block, never the prototype value"
 	expect(levelFor(inherited, "constructor")).toBe("block");
 });
 
-test("writeLevels drops the in-memory corrupt flag and atomicWrite leaves no tmp file", () => {
+test("writeLevels creates missing parents, drops corrupt and leaves no tmp file", () => {
 	const c = cfg();
+	rmSync(c.paths.queue_state, { recursive: true });
 	writeLevels(c, { rules: {}, corrupt: true });
 	const text = readFileSync(levelsFile(c), "utf8");
 	expect(text).not.toContain("corrupt");
 	expect(readLevels(c).corrupt).toBeUndefined();
-	const path = join(c.paths.queue_state, "note.json");
-	atomicWrite(path, "{\"ok\":true}\n");
-	expect(readFileSync(path, "utf8")).toBe("{\"ok\":true}\n");
+	expect(text).toBe("{\"rules\":{}}\n");
 	expect(readdirSync(c.paths.queue_state).filter((name) => name.endsWith(".tmp"))).toEqual([]);
 });

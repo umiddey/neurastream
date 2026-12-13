@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { configFile, loadConfig } from "../src/core/config.ts";
 import { reuseCandidates } from "../src/core/reuse-map.ts";
-import { detect, realSeams, repoDirs, type SetupSeams } from "../src/core/setup-detect.ts";
+import { binOnPath, detect, realSeams, repoDirs, type SetupSeams } from "../src/core/setup-detect.ts";
 import type { Tailscale, TailscaleState } from "../src/core/tailscale.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "setup-detect-"));
@@ -155,6 +155,24 @@ test("(f) a re-run with an existing config.yml proposes its values, not the defa
 	const facts = detect(seams(home, { os: { cores: 8, ramMb: 16384, diskFreeGb: 200 } }));
 	expect(facts.current).not.toBeNull();
 	expect(facts.proposed).toEqual({ load_over_cores: 2, avail_min_mb: 4096, disk_min_gb: 7 });
+});
+
+test("PATH ignores empty entries, accepts files, and rejects directories and missing names", () => {
+	const home = fixtureHome();
+	const name = `path-probe-${process.pid}`;
+	writeFileSync(join(home, name), "binary");
+	mkdirSync(join(home, "directory"));
+	const previous = process.cwd();
+	try {
+		process.chdir(home);
+		expect(binOnPath(name, { PATH: "::" })).toBe(false);
+		expect(binOnPath(name, {})).toBe(false);
+		expect(binOnPath(name, { PATH: `:${home}::` })).toBe(true);
+		expect(binOnPath("directory", { PATH: home })).toBe(false);
+		expect(binOnPath("absent", { PATH: home })).toBe(false);
+	} finally {
+		process.chdir(previous);
+	}
 });
 
 test("realSeams.onPath looks only in the PATH it is given", () => {

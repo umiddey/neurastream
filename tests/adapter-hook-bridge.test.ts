@@ -18,7 +18,7 @@ import {
 } from "../src/adapters/agy/adapter.ts";
 import { claudeAdapter } from "../src/adapters/claude/adapter.ts";
 import { codexAdapter } from "../src/adapters/codex/adapter.ts";
-import { buildSessionStartContext } from "../src/adapters/hook-bridge.ts";
+import { buildSessionStartContext, defaultListLivePanes } from "../src/adapters/hook-bridge.ts";
 import { LIMIT_WAKE_TEXT, startPaneLimitWake } from "../src/adapters/shared.ts";
 import { nowSec } from "../src/core/clock.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
@@ -28,6 +28,19 @@ import { cancelPending } from "../src/core/queue/lib.ts";
 const REPO = join(import.meta.dir, "..");
 const CLI = join(REPO, "src/cli/main.ts");
 const TMP = mkdtempSync("/tmp/neurastream-home-hook-bridge-");
+
+test("pane listing keeps bridge aliases, top-level fallback and nested precedence", () => {
+	const bin = join(TMP, "list-bin");
+	mkdirSync(bin, { recursive: true });
+	const executable = join(bin, "herdr");
+	writeFileSync(executable, '#!/bin/sh\nprintf "%s" "$AGENTS_REPLY"\n');
+	chmodSync(executable, 0o755);
+	const row = { paneId: "p1", name: "worker", kind: "coder", state: "working" };
+	const env = { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}` };
+	expect(defaultListLivePanes({ ...env, AGENTS_REPLY: JSON.stringify({ agents: [row] }) })).toEqual([row]);
+	expect(defaultListLivePanes({ ...env, AGENTS_REPLY: JSON.stringify({ result: { agents: [] }, agents: [row] }) })).toEqual([]);
+	expect(defaultListLivePanes({ ...env, AGENTS_REPLY: JSON.stringify({ result: { agents: [row] }, agents: [] }) })).toEqual([row]);
+});
 
 const savedQueueEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith("QUEUE_")));
 for (const k of Object.keys(savedQueueEnv)) delete process.env[k];

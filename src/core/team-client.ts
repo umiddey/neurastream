@@ -9,20 +9,21 @@
 // is the auth. Requests carry plan ids, never plan text or paths (Forbidden).
 
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, renameSync, writeFileSync, writeSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync, writeSync } from "node:fs";
 import { hostname } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { claimExpired, fileClaimStore, heldByOther, type Claim, type ClaimStore, type Unreachable } from "./claims.ts";
 import { nowSec, strftime } from "./clock.ts";
 import type { Config } from "./config.ts";
-import { lock } from "./file-lock.ts";
+import { withFileLock, writeAtomicSync } from "./file-lock.ts";
 import { mainId } from "./guards.ts";
 import { jaccard } from "./incident-detectors.ts";
 import { defaultRunner, listOpenMrs, remotePath, type CommandRunner } from "./mr-sweep.ts";
 import { activePlans, headerField, parsePlan, planRepo, sha, SUMMARY_CAP, type Plan } from "./queue/lib.ts";
 import { teamPlanId, type TeamView } from "./team-server.ts";
 import { planShare, remoteListed, repoTeam } from "./team-labels.ts";
+import { isObj } from "./pyjson.ts";
 
 /** The server's one-read view, as the server defines it: every client consumer reads it from here. */
 export type { TeamView };
@@ -83,10 +84,6 @@ type TeamRecord = Record<string, RecEntry>;
 const OUTAGE_MEMO_SEC = 60;
 /** One request may block the calling process this long (the guards are synchronous). */
 const REQUEST_TIMEOUT_MS = 5_000;
-
-function isObj(v: unknown): v is Record<string, unknown> {
-	return typeof v === "object" && v !== null && !Array.isArray(v);
-}
 
 /** `Origin` header value for a write to this server (the server compares it to its Host header). */
 function originOf(server: string): string {
@@ -218,18 +215,11 @@ function validId(id: unknown): id is string {
  */
 function writeRecord(cfg: Config, team: TeamEntry, mutate: (rec: TeamRecord) => void): void {
 	const dir = teamDir(cfg, team);
-	mkdirSync(dir, { recursive: true });
-	const held = lock(path.join(dir, "record.lock"));
-	try {
+	withFileLock(path.join(dir, "record.lock"), () => {
 		const rec = readRecord(cfg, team);
 		mutate(rec);
-		const file = path.join(dir, "record.json");
-		const tmp = `${file}.${process.pid}.tmp`;
-		writeFileSync(tmp, JSON.stringify(rec));
-		renameSync(tmp, file);
-	} finally {
-		held.release();
-	}
+		writeAtomicSync(path.join(dir, "record.json"), JSON.stringify(rec));
+	});
 }
 
 // --- path -> id mapping (P2b (2)): the record's id when recorded, else the origin hash ---

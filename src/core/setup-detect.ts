@@ -98,7 +98,8 @@ export function detect(seams: SetupSeams): SetupFacts {
 	};
 }
 
-function binOnPath(bin: string, env: NodeJS.ProcessEnv): boolean {
+/** Check files on PATH. Args: binary name and environment. Returns: true for a matching file. */
+export function binOnPath(bin: string, env: NodeJS.ProcessEnv): boolean {
 	for (const dir of (env.PATH ?? "").split(":")) {
 		if (dir === "") continue;
 		try {

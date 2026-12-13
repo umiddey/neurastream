@@ -232,11 +232,11 @@ export function reasonKey(text: string): string {
 	return at === -1 ? shaped : `${shaped.slice(0, at)}open: <list>`;
 }
 
-/** BLOCK lines of one guard log, each `<ISO UTC> BLOCK <reason>`. Other lines are ignored. */
+/** BLOCK lines of one guard log, with an optional Main id before BLOCK. Other lines are ignored. */
 export function parseBlocks(text: string): GuardBlock[] {
 	const out: GuardBlock[] = [];
 	for (const line of text.split("\n")) {
-		const m = /^(\S+) BLOCK (.*)$/.exec(line);
+		const m = /^(\S+) (?:\[[^\]]+\] )?BLOCK (.*)$/.exec(line);
 		if (!m) continue;
 		const ts = Date.parse(m[1] ?? "") / 1000;
 		if (Number.isNaN(ts)) continue;

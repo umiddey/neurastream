@@ -3,9 +3,11 @@
 // with no incident, `off` is dropped. A missing file is empty (every rule blocks). A file
 // that cannot be parsed is corrupt in memory only: every level still reads as block, and
 // nothing here logs — the daily step and the rules command each write that one line.
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { writeAtomicSync } from "./file-lock.ts";
 import type { Config } from "./config.ts";
+import { isObj } from "./pyjson.ts";
 
 export type Level = "block" | "tell" | "off";
 
@@ -52,10 +54,6 @@ export const TUNABLE = [
 ] as const;
 
 const LEVELS: readonly Level[] = ["block", "tell", "off"];
-
-function isObj(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function isLevel(value: unknown): value is Level {
 	return typeof value === "string" && (LEVELS as readonly string[]).includes(value);
@@ -121,20 +119,12 @@ export function levelFor(levels: RuleLevels, id: string): Level {
 	return entry && isLevel(entry.level) ? entry.level : "block";
 }
 
-/** Temp file in the same directory, then rename, so a reader never sees a half-written file. */
-export function atomicWrite(path: string, text: string): void {
-	const tmp = `${path}.${process.pid}.tmp`;
-	writeFileSync(tmp, text);
-	renameSync(tmp, path);
-}
-
 /** Writes the levels file. The in-memory `corrupt` flag is never stored. */
 export function writeLevels(cfg: Config, levels: RuleLevels): void {
 	const path = join(cfg.paths.queue_state, "rule-levels.json");
-	mkdirSync(dirname(path), { recursive: true });
 	const stored: Omit<RuleLevels, "corrupt"> = { rules: levels.rules };
 	if (levels.date !== undefined) stored.date = levels.date;
 	if (levels.checked !== undefined) stored.checked = levels.checked;
 	if (levels.tuner !== undefined) stored.tuner = levels.tuner;
-	atomicWrite(path, `${JSON.stringify(stored)}\n`);
+	writeAtomicSync(path, `${JSON.stringify(stored)}\n`);
 }

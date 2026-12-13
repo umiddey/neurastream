@@ -7,13 +7,14 @@
 // `workspace:` in loadConfig's migrateLegacy, and `on` retires the old neurastream-ui unit.)
 
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ConfigError, type Config, configFile, loadConfig } from "./config.ts";
 import { realTailscale, type Tailscale } from "./tailscale.ts";
 import { checkEdited, setConfigKeys } from "./config-edit.ts";
+import { writeAtomicSync } from "./file-lock.ts";
 import { TEAM_NAME_HINT, TEAM_NAME_RE, repoListError } from "./team-labels.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -125,11 +126,7 @@ export function readTeamServerFile(home: string, name: string): TeamServerFile |
 
 /** Writes one team's settings through a tmp file and a rename, so a crash never leaves half a file. */
 export function writeTeamServerFile(home: string, name: string, data: TeamServerFile): void {
-	const file = teamServerFile(home, name);
-	mkdirSync(dirname(file), { recursive: true });
-	const tmp = `${file}.tmp`;
-	writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
-	renameSync(tmp, file);
+	writeAtomicSync(teamServerFile(home, name), `${JSON.stringify(data, null, 2)}\n`, 0o600);
 }
 
 /** The team's queue database: one SQLite file per team under the queue state dir, kept across off/on. */

@@ -10,6 +10,7 @@ import { configFile, loadConfig, type Config } from "./config.ts";
 import { checkEdited, setConfigKeys, yamlValue } from "./config-edit.ts";
 import { isBusy, writeAtomicSync, withFileLock } from "./file-lock.ts";
 import { repoDirs } from "./setup-detect.ts";
+import { gitOut } from "./labels.ts";
 
 /** The only pinned mapping tool (PyPI `graphifyy`; other `graphify*` names are typosquats). */
 export const GRAPHIFY_VERSION = "0.9.100";
@@ -86,11 +87,6 @@ export function mapLine(terms: string[], files: string[], minCited: number): str
 /** `- new: none to reuse — searched: "t1", "t2", "t3"` */
 export function noneLine(terms: string[]): string {
 	return `- new: none to reuse — searched: ${terms.map((w) => `"${w}"`).join(", ")}`;
-}
-
-/** `checked: <path>:<n> "<exact text>"` — the citation every `new:` line carries under the map gate. */
-export function checkedCite(file: string, n: number, text: string): string {
-	return `checked: ${file}:${n} "${text}"`;
 }
 
 // --- parsers (text only; never a graphify run) ---
@@ -232,11 +228,6 @@ function graphMtime(repo: string): number {
 }
 
 // --- freshGraph: the map, rebuilt on demand under the graphify-out lock ---
-
-function gitOut(repo: string, args: string[]): string | null {
-	const r = spawnSync("git", args, { cwd: repo, encoding: "utf8" });
-	return r.status === 0 ? (r.stdout ?? "") : null;
-}
 
 /**
  * The freshness stamp: HEAD sha + sha256 of `git diff HEAD` and the untracked names — both

@@ -5,10 +5,10 @@
 // kernel frees the lock when a holder dies. Claim files are written to a temp file in the
 // same directory and renameSync over the target, so a reader never sees a half-written claim.
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
-import { lock } from "./file-lock.ts";
+import { withFileLock, writeAtomicSync } from "./file-lock.ts";
 
 /** A plan one Main is working on. */
 export interface Claim {
@@ -74,9 +74,7 @@ function readClaim(path: string): Claim | null {
 }
 
 function writeClaim(path: string, claim: Claim): void {
-	const tmp = `${path}.${process.pid}.tmp`;
-	writeFileSync(tmp, JSON.stringify(claim));
-	renameSync(tmp, path);
+	writeAtomicSync(path, JSON.stringify(claim));
 }
 
 /**
@@ -90,13 +88,7 @@ export function fileClaimStore(stateDir: string, clock: () => number, ttlMin: nu
 	const lockPath = join(dir, ".lock");
 
 	function run<T>(fn: () => T): T {
-		mkdirSync(dir, { recursive: true });
-		const held = lock(lockPath);
-		try {
-			return fn();
-		} finally {
-			held.release();
-		}
+		return withFileLock(lockPath, fn);
 	}
 
 	function fileFor(plan: string): string {

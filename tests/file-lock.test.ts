@@ -1,6 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { closeSync, fstatSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isBusy, tryLock, withFileLock, writeAtomicSync } from "../src/core/file-lock.ts";
@@ -54,7 +54,8 @@ test("release() is idempotent and never closes a reused file descriptor", () => 
 test("writeAtomicSync applies mode before rename and leaves no temp file; withFileLock releases on throw", () => {
   const dir = mkdtempSync(join(tmpdir(), "file-lock-atomic-"));
   DIRS.push(dir);
-  const target = join(dir, "ro.txt");
+  const parent = join(dir, "missing");
+  const target = join(parent, "ro.txt");
   writeAtomicSync(target, "v1\n", 0o444);
   expect(readFileSync(target, "utf8")).toBe("v1\n");
   expect(statSync(target).mode & 0o777).toBe(0o444);
@@ -62,7 +63,7 @@ test("writeAtomicSync applies mode before rename and leaves no temp file; withFi
   writeAtomicSync(target, "v2\n", 0o444);
   expect(readFileSync(target, "utf8")).toBe("v2\n");
   expect(statSync(target).mode & 0o777).toBe(0o444);
-  expect(readdirSync(dir).filter(n => n.endsWith(".tmp"))).toEqual([]);
+  expect(readdirSync(parent).filter(n => n.endsWith(".tmp"))).toEqual([]);
 
   // Raw bytes are written as-is (no UTF-8 round trip), with the requested mode.
   const bin = join(dir, "blob.bin");
@@ -71,7 +72,13 @@ test("writeAtomicSync applies mode before rename and leaves no temp file; withFi
   expect(new Uint8Array(readFileSync(bin))).toEqual(raw);
   expect(statSync(bin).mode & 0o777).toBe(0o600);
 
-  const lockPath = join(dir, "err.lock");
+  const blocked = join(parent, "directory");
+  mkdirSync(blocked);
+  expect(() => writeAtomicSync(blocked, "cannot rename onto a directory", 0o600)).toThrow();
+  expect(statSync(blocked).isDirectory()).toBe(true);
+  expect(readdirSync(parent).filter(n => n.endsWith(".tmp"))).toEqual([]);
+
+  const lockPath = join(dir, "missing-lock", "err.lock");
   expect(() =>
     withFileLock(lockPath, () => {
       throw new Error("boom");

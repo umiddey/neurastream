@@ -8,6 +8,7 @@ import { authenticate, hostAllowlist, inboxPath, originIsHost, type UiHttpServer
 import { appendPageNotes, openNoteIds, QUOTE_RELAY_SCRIPT, stripInteractiveChrome } from "./page-notes.ts";
 import { approvePlanFile, readPagePlan, type PagePlan } from "./plan-approval.ts";
 import type { Tailscale } from "./tailscale.ts";
+import { esc } from "./owner-ui/auth.ts";
 
 export interface PagesServer {
 	stop(): void;
@@ -41,16 +42,6 @@ const MIME: Record<string, string> = {
 	".woff2": "font/woff2",
 	".map": "application/json",
 };
-
-/** Escape HTML special characters for safe interpolation into text or attributes. */
-function esc(text: string): string {
-	return text
-		.replaceAll("&", "&amp;")
-		.replaceAll("<", "&lt;")
-		.replaceAll(">", "&gt;")
-		.replaceAll('"', "&quot;")
-		.replaceAll("'", "&#39;");
-}
 
 /** Percent-encode a filename for safe inclusion in URL paths and Content-Disposition headers. */
 function urlPart(value: string): string {

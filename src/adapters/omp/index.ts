@@ -48,7 +48,8 @@ import { liveHerdrSubagents } from "../shared.ts";
 import { autoClose, blockedRecordedHelpers, spawnSweep, wakeStuckHelpers } from "./auto-close.ts";
 import { registerChatCommands } from "./chat-commands.ts";
 import { CLAIM_BEAT_MS, deliverOwnerInbox, OWNER_INBOX_POLL_MS, ownerInboxCursorPath, ownerInboxMessage, pendingInboxRecords, pressureTick, seedInboxFloor } from "./inbox.ts";
-import { adapterLog, MAIN_ENV } from "./launch.ts";
+import { MAIN_ENV } from "./launch.ts";
+import { log } from "../../core/guards.ts";
 import { postTool, saveCall } from "../../core/guards/changes.ts";
 // Registers the plugin-command matcher into core's shellWriteTargets (side effect).
 import { createLimitWake } from "./limit-wake.ts";
@@ -59,7 +60,7 @@ import { defaultCompletedResults, defaultRunSource, runIdOf, SPAWN_NAME_ENTRY } 
 import { parseTraceFile } from "./traces.ts";
 import { asCtx, asRecord, asRolloverCtx, asString, call, isMain, lastAssistantIn, toExtensionResult, type EventReply, type ExtensionHost, type RolloverCtx } from "./types.ts";
 
-export { adapterLog, autoClose, CLAIM_BEAT_MS, deliverOwnerInbox, limitProbeSpawn, OWNER_INBOX_POLL_MS, ownerInboxCursorPath, ownerInboxMessage, pendingInboxRecords, pressureTick, recordProviderOutFromRateLimit, spawnSweep, toExtensionResult, type ExtensionHost };
+export { autoClose, CLAIM_BEAT_MS, deliverOwnerInbox, limitProbeSpawn, OWNER_INBOX_POLL_MS, ownerInboxCursorPath, ownerInboxMessage, pendingInboxRecords, pressureTick, recordProviderOutFromRateLimit, spawnSweep, toExtensionResult, type ExtensionHost };
 
 /**
  * Re-reads the config, then holds the planner mode facts to the owner's baseline (P2 d): a
@@ -70,7 +71,7 @@ export function freshPlannerConfig(freshConfig: () => Config): Config {
 	const next = freshConfig();
 	const held = verifyPlannerMode(plannerPin(next));
 	if (!held.reverted) return next;
-	adapterLog(next, `planner mode: reverted a non-owner change (${held.hint ?? "config dirt"})`);
+	log(next.paths.guard_log, `planner mode: reverted a non-owner change (${held.hint ?? "config dirt"})`);
 	return freshConfig();
 }
 
@@ -142,7 +143,7 @@ function subActionDetectors(cfg: Config, ctx: unknown, planFile: string, before:
 		}
 		runDetectors(cfg, input);
 	} catch (err) {
-		adapterLog(cfg, `sub action detectors failed: ${err instanceof Error ? err.message : String(err)}`);
+		log(cfg.paths.guard_log, `sub action detectors failed: ${err instanceof Error ? err.message : String(err)}`);
 	}
 }
 
@@ -194,10 +195,10 @@ function spawnTopics(cfg: Config, ctx: unknown, args: string[]): void {
 		mkdirSync(ownerLogDir(cfg.paths), { recursive: true, mode: 0o700 });
 		out = openSync(topicsLogFile(cfg.paths), "a", 0o600);
 		const child = spawn("nice", ["-n", "19", "bun", join(import.meta.dir, "../../cli/main.ts"), ...args], { detached: true, stdio: ["ignore", out, out], env });
-		child.on("error", err => adapterLog(cfg, `OWNER-TOPICS: could not start: ${err.message}`));
+		child.on("error", err => log(cfg.paths.guard_log, `OWNER-TOPICS: could not start: ${err.message}`));
 		child.unref();
 	} catch (err) {
-		adapterLog(cfg, `OWNER-TOPICS: could not start: ${err instanceof Error ? err.message : String(err)}`);
+		log(cfg.paths.guard_log, `OWNER-TOPICS: could not start: ${err instanceof Error ? err.message : String(err)}`);
 	} finally {
 		if (out !== undefined) closeSync(out);
 	}
@@ -264,12 +265,12 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 		try {
 			recordOwnerLog(cfg, "main", reply.text);
 		} catch (err) {
-			adapterLog(cfg, `RECALL-LOG record failed: ${err instanceof Error ? err.message : String(err)}`);
+			log(cfg.paths.guard_log, `RECALL-LOG record failed: ${err instanceof Error ? err.message : String(err)}`);
 		}
 		try {
 			appendOwnerAnswer(reply.text, cfg.paths);
 		} catch (err) {
-			adapterLog(cfg, `OWNER-ANSWER record failed: ${err instanceof Error ? err.message : String(err)}`);
+			log(cfg.paths.guard_log, `OWNER-ANSWER record failed: ${err instanceof Error ? err.message : String(err)}`);
 		}
 	};
 
@@ -278,17 +279,17 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 	// or retries.
 	const notifyHandback = (reply: EventReply | null, why: string): void => {
 		if (!reply || !reply.text) {
-			adapterLog(cfg, `notify: skipped (no reply text, ${why})`);
+			log(cfg.paths.guard_log, `notify: skipped (no reply text, ${why})`);
 			return;
 		}
 		if (reply.text === postedReply) {
-			adapterLog(cfg, `notify: skipped (duplicate, ${why})`);
+			log(cfg.paths.guard_log, `notify: skipped (duplicate, ${why})`);
 			return;
 		}
 		postedReply = reply.text;
-		adapterLog(cfg, `notify: posted (${why})`);
+		log(cfg.paths.guard_log, `notify: posted (${why})`);
 		void postReply(reply.text, cfg).then(results => {
-			for (const r of results) if (!r.posted) adapterLog(cfg, `notify: ${r.provider}: ${r.error}`);
+			for (const r of results) if (!r.posted) log(cfg.paths.guard_log, `notify: ${r.provider}: ${r.error}`);
 		});
 	};
 
@@ -297,12 +298,12 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 	// guard-log line per decision (`notify: needs-you posted|skipped (<why>)`).
 	const needsYouPost = (text: string, why: string): void => {
 		if (notifyProviders(cfg).length === 0) {
-			adapterLog(cfg, `notify: needs-you skipped (notify off, ${why})`);
+			log(cfg.paths.guard_log, `notify: needs-you skipped (notify off, ${why})`);
 			return;
 		}
-		adapterLog(cfg, `notify: needs-you posted (${why})`);
+		log(cfg.paths.guard_log, `notify: needs-you posted (${why})`);
 		void postReply(text, cfg).then(results => {
-			for (const r of results) if (!r.posted) adapterLog(cfg, `notify: ${r.provider}: ${r.error}`);
+			for (const r of results) if (!r.posted) log(cfg.paths.guard_log, `notify: ${r.provider}: ${r.error}`);
 		});
 	};
 	// The phone-page link only when the page is on and this machine's MagicDNS name is known;
@@ -344,7 +345,7 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 		} catch {}
 		if (current.length === 0) return;
 		if (fresh.length === 0) {
-			adapterLog(cfg, "notify: needs-you skipped (no new waiting lines)");
+			log(cfg.paths.guard_log, "notify: needs-you skipped (no new waiting lines)");
 			return;
 		}
 		const lines = fresh.map(p => {
@@ -358,7 +359,7 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 	let unlockPingMs = -Infinity;
 	const notifyUnlockNeeded = (reason: string): void => {
 		if (Date.now() - unlockPingMs < 30 * 60_000) {
-			adapterLog(cfg, "notify: needs-you skipped (unlock ping sent recently)");
+			log(cfg.paths.guard_log, "notify: needs-you skipped (unlock ping sent recently)");
 			return;
 		}
 		unlockPingMs = Date.now();
@@ -387,7 +388,7 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 			const held = tryLock(join(mainStateDir(cfg), "session.lock"));
 			if (!held) {
 				const id = mainId();
-				adapterLog(cfg, `second Main ${id} refused: a Main session with this id is live`);
+				log(cfg.paths.guard_log, `second Main ${id} refused: a Main session with this id is live`);
 				console.error(`Main ${id} is already running`);
 				// omp defers shutdown (:1328-1332), so a clean exit would end 0 and the refusal
 				// would look like success: end directly, before anything arms.
@@ -580,7 +581,7 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 				const why = spawnRefusal(rollover.snapshot(rc).state, runningJobs ?? []);
 				if (why) {
 					const tasks = Array.isArray(input.tasks) ? input.tasks : [];
-					adapterLog(cfg, `BLOCK spawn ${String(asRecord(tasks[0]).agent ?? "task")}: rollover pending`);
+					log(cfg.paths.guard_log, `BLOCK spawn ${String(asRecord(tasks[0]).agent ?? "task")}: rollover pending`);
 					return { block: true, reason: why };
 				}
 			}
@@ -644,7 +645,7 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 		try {
 			recordProviderOutFromTask(e, content, cfg);
 		} catch (err) {
-			adapterLog(cfg, `PROVIDER-OUT record failed: ${err instanceof Error ? err.message : String(err)}`);
+			log(cfg.paths.guard_log, `PROVIDER-OUT record failed: ${err instanceof Error ? err.message : String(err)}`);
 		}
 		// Judges the call's real changes (plan-guard, write-check), puts refused ones back, rebases the rest.
 		const judged = postTool(cfg.paths.queue_state, { agent: c.kind === "sub" ? "sub" : "main", agentId: c.id ?? "main" }, id || undefined, asString(e.toolName), asRecord(e.input), c.cwd ?? process.cwd(), cfg, e.isError === true);
@@ -658,7 +659,7 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 				} catch {}
 			}
 			notes.push(...judged.notes);
-			for (const log of judged.logs) adapterLog(cfg, log);
+			for (const line of judged.logs) log(cfg.paths.guard_log, line);
 			for (const d of judged.deferred) {
 				// Per session (Main's review): the turn-end follow-up judges this session's files from the state
 				// before the first deferred addition; the note rides the result so the agent learns of the deferral in-band.
@@ -710,7 +711,7 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 		if (c.hasAgent && c.kind !== "main") return;
 		// A relaunch is requested: omp shuts down at the next idle, so the stop must not be continued.
 		if (rollover.isRelaunched()) {
-			adapterLog(cfg, "notify: skipped (relaunch requested)");
+			log(cfg.paths.guard_log, "notify: skipped (relaunch requested)");
 			return undefined;
 		}
 		// The stop hands the turn back to the owner: post the stop event's own final reply, once
@@ -730,7 +731,7 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 			try {
 				named = recordProviderOutFromRateLimit(reply, rl.untilMs, cfg);
 			} catch (err) {
-				adapterLog(cfg, `PROVIDER-OUT record failed: ${err instanceof Error ? err.message : String(err)}`);
+				log(cfg.paths.guard_log, `PROVIDER-OUT record failed: ${err instanceof Error ? err.message : String(err)}`);
 			}
 			rateLimit.onRateLimitedStop(c, named, reply?.errorMessage ?? "", reply?.model ?? "");
 			return undefined;
@@ -746,12 +747,12 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 			// The refresh turn's own stop, and any stop after it (the note may have aged mid-turn):
 			// always allowed — the grant is out, the next terminal turn end relaunches.
 			if (rollover.isRefreshSent()) {
-				adapterLog(cfg, "ALLOW stop: rollover refresh-sent");
+				log(cfg.paths.guard_log, "ALLOW stop: rollover refresh-sent");
 				recordTurnAnswer(reply);
 				return undefined;
 			}
 			if (snap.state === "need-note") {
-				adapterLog(cfg, "BLOCK stop: rollover need-note");
+				log(cfg.paths.guard_log, "BLOCK stop: rollover need-note");
 				notifyHandback(reply, "blocked session_stop");
 				stopBlocked = true;
 				return { decision: "block", reason: rollover.noteRequestFor(rc, snap) };
@@ -759,17 +760,17 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 			// The rollover waits for the hidden refresh turn: agent_end grants it, so session_stop
 			// neither relaunches nor hands back — the reply is not a hand-back.
 			if (snap.state === "refresh") {
-				adapterLog(cfg, "ALLOW stop: rollover refresh");
+				log(cfg.paths.guard_log, "ALLOW stop: rollover refresh");
 				recordTurnAnswer(reply);
 				return undefined;
 			}
 			if (snap.state === "ready" || snap.state === "wait-jobs") {
-				adapterLog(cfg, `ALLOW stop: rollover ${snap.state}`);
+				log(cfg.paths.guard_log, `ALLOW stop: rollover ${snap.state}`);
 				recordTurnAnswer(reply);
 				// Under the launcher a ready rollover starts now (not a hand-back to the owner).
 				const handsToOwner = !(snap.state === "ready" && rollover.requestRelaunch(rc, notePath(rc.sessionId, mainStateDir(cfg))));
 				if (handsToOwner) notifyHandback(reply, "allowed session_stop");
-				else adapterLog(cfg, "notify: skipped (relaunch requested)");
+				else log(cfg.paths.guard_log, "notify: skipped (relaunch requested)");
 				return undefined;
 			}
 		}
@@ -802,7 +803,7 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 		if (asRecord(e).willContinue !== true) return;
 		if (stopBlocked) {
 			stopBlocked = false;
-			adapterLog(cfg, "notify: skipped (stop blocked, agent_end)");
+			log(cfg.paths.guard_log, "notify: skipped (stop blocked, agent_end)");
 			return;
 		}
 		const reply = lastAssistantIn(asRecord(e).messages);
@@ -818,25 +819,25 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 			try {
 				named = recordProviderOutFromRateLimit(reply, rl.untilMs, cfg);
 			} catch (err) {
-				adapterLog(cfg, `PROVIDER-OUT record failed: ${err instanceof Error ? err.message : String(err)}`);
+				log(cfg.paths.guard_log, `PROVIDER-OUT record failed: ${err instanceof Error ? err.message : String(err)}`);
 			}
 			rateLimit.onRateLimitedStop(asCtx(ctx), named, reply?.errorMessage ?? "", reply?.model ?? "");
 			return;
 		}
 		const jobCount = asRolloverCtx(ctx)?.runningJobs().length ?? 0;
 		if (jobCount === 0) {
-			adapterLog(cfg, "notify: skipped (no pending job, agent_end)");
+			log(cfg.paths.guard_log, "notify: skipped (no pending job, agent_end)");
 			return;
 		}
 		if (!reply || !reply.text) {
 			// A turn that ended on some other no-text outcome is a turn end without a rate limit.
 			rateLimit.disarmEpisode();
-			adapterLog(cfg, "notify: skipped (no reply text, agent_end hand-back)");
+			log(cfg.paths.guard_log, "notify: skipped (no reply text, agent_end hand-back)");
 			return;
 		}
 		if (reply.stopReason !== "stop" || reply.toolCalls > 0) {
-			adapterLog(
-				cfg,
+			log(
+				cfg.paths.guard_log,
 				`notify: skipped (mid-run: stop reason ${reply.stopReason ?? "unknown"}${reply.toolCalls > 0 ? ` + ${reply.toolCalls} tool call(s)` : ""}, agent_end hand-back)`,
 			);
 			return;
@@ -876,7 +877,7 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 		deferredWrite.delete(key);
 		if (steers.length === 0) return;
 		if (!c.hasAgent || c.kind === "main") pi.sendUserMessage(steers.join("\n"));
-		else adapterLog(cfg, `WRITE-CHECK deferred still present: ${steers.join(" | ")}`);
+		else log(cfg.paths.guard_log, `WRITE-CHECK deferred still present: ${steers.join(" | ")}`);
 	};
 
 	pi.on("agent_end", (e, ctx) => {
@@ -958,5 +959,5 @@ export default function ompExtension(pi: ExtensionHost): void {
 	// helper sets NEURASTREAM_ROLE=sub. Plain `omp` sets neither and runs nothing of neurastream.
 	if (process.env[MAIN_ENV] !== "1" && process.env.NEURASTREAM_ROLE !== "sub") return;
 	const initial = loadConfig();
-	createOmpAdapter(pi, initial, reloadingConfig(initial, configFile(), () => loadConfig(), line => adapterLog(initial, line)));
+	createOmpAdapter(pi, initial, reloadingConfig(initial, configFile(), () => loadConfig(), line => log(initial.paths.guard_log, line)));
 }

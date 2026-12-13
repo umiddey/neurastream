@@ -4,7 +4,7 @@ import type { Config } from "../../core/config.ts";
 import type { MainSession, OwnerTurn, Run, RunMessage, RunSource, RunStatus, TaskResult } from "../../core/adapter.ts";
 import { bootSec, nowSec } from "../../core/clock.ts";
 import { readBudgets } from "../../core/guards.ts";
-import { pyDumps } from "../../core/pyjson.ts";
+import { asObj, pyDumps } from "../../core/pyjson.ts";
 import { readLines } from "../../core/owner-log.ts";
 
 function walk(dir: string, depth: number, out: string[]): void {
@@ -51,10 +51,6 @@ export function parseTs(ts: string): number | null {
 	const local = new Date(Y!, M! - 1, D, h, m, sec);
 	if (Number.isNaN(local.getTime())) return null;
 	return local.getTime() / 1000;
-}
-
-export function asObj(v: unknown): Record<string, unknown> | null {
-	return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 }
 
 function costOf(m: Record<string, unknown>): number {

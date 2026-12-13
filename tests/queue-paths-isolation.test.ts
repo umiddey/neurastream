@@ -6,7 +6,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createOmpAdapter, reset as resetAdapter, type ExtensionHost } from "../src/adapters/omp/index.ts";
 import { configFile, loadConfig, reloadingConfig, type Config } from "../src/core/config.ts";
@@ -14,6 +14,8 @@ import { chatTier, currentTier } from "../src/core/autonomy.ts";
 import { checkInject, checkStop, checkTool, readWindow, writeWindow } from "../src/core/guards.ts";
 import {
 	activePlans,
+	currentHome,
+	expandHome,
 	chatUnlock,
 	protectedHit,
 	protectedPaths,
@@ -25,6 +27,22 @@ import {
 const REPO = dirname(dirname(import.meta.path));
 const CLI = join(REPO, "src/cli/main.ts");
 const TMP = mkdtempSync(join(tmpdir(), "queue-paths-isolation-"));
+
+test("HOME is resolved at call time, with blank and unset values falling back", () => {
+	const previous = process.env.HOME;
+	try {
+		for (const home of [join(TMP, "one"), join(TMP, "two"), "", "   ", undefined]) {
+			if (home === undefined) delete process.env.HOME;
+			else process.env.HOME = home;
+			const expected = home?.trim() ? home : homedir();
+			expect(currentHome()).toBe(expected);
+			expect(expandHome("~/file")).toBe(`${expected}/file`);
+		}
+	} finally {
+		if (previous === undefined) delete process.env.HOME;
+		else process.env.HOME = previous;
+	}
+});
 
 afterAll(() => {
 	resetAdapter();
