@@ -55,6 +55,18 @@ describe("splitShell", () => {
 		expect(segs[1]?.words.map((w) => w.text)).toEqual(["echo", "done"]);
 	});
 
+	test("reports redirect operators without mistaking quoted, escaped or commented text", () => {
+		const redirects: string[] = [];
+		splitShell(String.raw`grep "'<" README < inputSample 2>&1 &>> outputSample # < ignoredSample`, op => redirects.push(op));
+		expect(redirects).toEqual(["<", ">&", "&>>"]);
+		redirects.length = 0;
+		splitShell(String.raw`grep "\"<" README | grep '<' | grep \<`, op => redirects.push(op));
+		expect(redirects).toEqual([]);
+		redirects.length = 0;
+		splitShell('echo "$(cat < inputSample)" `cat &> outputSample`', op => redirects.push(op));
+		expect(redirects).toEqual(["<", "&>"]);
+	});
+
 	test("does not treat fd duplication (2>&1) as a write", () => {
 		const segs = splitShell("make 2>&1 | tail -n 3");
 		expect(segs.length).toBe(2);

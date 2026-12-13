@@ -264,7 +264,7 @@ function subRules(e: ToolEvent, input: Record<string, unknown>, paths: string[],
 // command that is not made only of these is refused (shellPlanProblem). Main alone adds the
 // plan CLIs, `neurastream spawn` (its own spawn checks gate it) and the git reads below.
 const READ_CMDS: Record<string, true> = { cat: true, head: true, tail: true, wc: true, rg: true, grep: true, ls: true, stat: true, diff: true, cmp: true, cut: true, nl: true, jq: true, echo: true, printf: true, test: true, true: true, cd: true, "brief-lint": true, "queue-check": true };
-const MAIN_PLAN_CMDS: Record<string, true> = { "queue-close": true, "queue-cancel": true, "queue-trim": true };
+const MAIN_PLAN_CMDS: Record<string, true> = { "queue-close": true, "queue-cancel": true, "queue-trim": true, "agent-score": true };
 const GIT_READS: Record<string, true> = { add: true, log: true, show: true, status: true, blame: true, diff: true };
 
 /** One shell segment's words: read-only, or (Main only) a plan CLI or a git read that writes no --output file. */
@@ -295,7 +295,7 @@ function shellPlanProblem(e: ToolEvent, input: Record<string, unknown>, paths: s
 		return words.length === 0 || plainSegment(words, main) || cfg.guards.bypass_spawn.some(entry => bypassRegExp(entry).test(seg));
 	});
 	if (readOnly && dynamic.length === 0) return null;
-	return `plan-guard: ${named} is a plan file: read it with the read tool, change it with edit or write (only Main runs queue-close, queue-cancel, queue-trim, queue add, queue move, team share and reuse map).`;
+	return `plan-guard: ${named} is a plan file: read it with the read tool, change it with edit or write (only Main runs queue-close, queue-cancel, queue-trim, agent-score, queue add, queue move, team share and reuse map).`;
 }
 
 /** The shell-plan refusal for one call, logged, or null. Runs after the Main and sub rules, so their own refusals keep their messages. */

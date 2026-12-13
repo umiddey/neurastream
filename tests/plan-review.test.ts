@@ -658,10 +658,52 @@ test("a review spawn's read, grep and todo calls are allowed", () => {
 
 test("a review spawn may not read credentials or env files", () => {
 	registerReviewer();
-	for (const p of [join(GHOME, ".config/gateforge/x/pin.env"), join(GHOME, ".ssh/id_ed25519"), join(REPO, ".env.local")]) {
-		const d = checkTool(spawnedAs("read", { path: p }, "rev1", { paths: [p] }), gcfg);
+	for (const p of [join(GHOME, ".config/sample/pin.env"), join(GHOME, ".ssh/id_sample"), join(REPO, ".env.local"), "~/.npmrc"]) {
+		const d = checkTool(spawnedAs("read", { path: p }, "rev1"), gcfg);
 		expect(`${p}: ${d.allow}`).toBe(`${p}: false`);
-		expect(d.reason).toMatch(/review spawn/);
+		expect(d.reason).toMatch(/credentials or env files/);
+	}
+});
+
+test("review reads and todo use shared secret globs from both event and tool directories", () => {
+	registerReviewer();
+	for (const cwd of [".", "sub"]) {
+		const target = join(REPO, cwd, "private/sample.dat");
+		const globs = ["private/*.dat", "./private/*.dat", join(REPO, cwd, "private/*.dat")];
+		if (cwd === "sub") globs.push("sub/private/*.dat", "./sub/private/*.dat");
+		for (const glob of globs) {
+			const cfg = { ...gcfg, traces: { ...gcfg.traces, actions: { ...gcfg.traces.actions, secret_globs: [glob] } } };
+			for (const tool of ["read", "grep", "glob", "find", "todo"]) {
+				for (const p of ["private/sample.dat", "./private/sample.dat", target]) {
+					const d = checkTool(spawnedAs(tool, { path: p, cwd }, "rev1"), cfg);
+					expect(`${tool} ${cwd} ${glob} ${p}: ${d.allow}`).toBe(`${tool} ${cwd} ${glob} ${p}: false`);
+					expect(d.reason).toMatch(/credentials or env files/);
+				}
+				expect(checkTool(spawnedAs(tool, { path: "README.md", cwd }, "rev1"), cfg).allow).toBe(true);
+				expect(checkTool(spawnedAs(tool, { path: "README.md", cwd }, "rev1", { paths: [target] }), cfg).reason).toMatch(/credentials or env files/);
+			}
+			for (const p of ["private/sample.dat", "./private/sample.dat", target]) {
+				const d = checkTool(spawnedAs("bash", { command: `cat ${p}`, cwd }, "rev1"), cfg);
+				expect(d).toMatchObject({ allow: false, reason: expect.stringContaining("credentials or env files") });
+			}
+		}
+	}
+});
+
+test("review shell operands preserve quoted paths and leading-dash filenames after each --", () => {
+	const cfg = { ...gcfg, traces: { ...gcfg.traces, actions: { ...gcfg.traces.actions, secret_globs: ["private sample.dat"] } } };
+	for (const command of [
+		"cat credentialsSample",
+		"cat -- -sample.secret",
+		'cat "private sample.dat"',
+		"cat README | cat -- -sample.secret",
+		"cat -- README | cat -- -sample.secret",
+	]) {
+		const d = revShell(command, cfg);
+		expect(d).toMatchObject({ allow: false, reason: expect.stringContaining("credentials or env files") });
+	}
+	for (const command of ["cat README", "cat -- -sample.txt", 'cat "public sample.dat"', "cat -- README | cat -n README"]) {
+		expect(revShell(command, cfg).allow).toBe(true);
 	}
 });
 
@@ -877,6 +919,53 @@ test("a review spawn's bash runs only review.shell_allow commands, single-line a
 	for (const command of ["git show origin/main:x | head", "wc -w x", "cat src/a.ts", "git status --short"]) {
 		const d = revShell(command);
 		expect(`${command}: ${d.allow}`).toBe(`${command}: true`);
+	}
+});
+
+test("review shell input redirects are refused before secret operand checks", () => {
+	for (const command of [
+		"cat < credentialsSample",
+		"wc -l < README",
+		`grep "'" < credentialsSample # "'"`,
+		"cat 0<README",
+		"cat <<sample",
+		"cat <<<sample",
+		"cat <>README",
+		"cat <&0",
+		"cat README | cat < README",
+	]) {
+		expect(revShell(command)).toMatchObject({ allow: false, reason: expect.stringContaining("a shell redirect") });
+	}
+});
+
+test("review shell refuses raw unsupported quoting even in literals and comments", () => {
+	for (const command of [
+		"cat $'x' < credentialsSample",
+		'cat $"x" < credentialsSample',
+		String.raw`grep $'\'' < credentialsSample # '`,
+		String.raw`grep $'\'' README`,
+		'grep $"needle" README',
+		`grep "literal$'text" README`,
+		`grep '$"text"' README`,
+		"cat README # $'x'",
+		'cat README # $"x"',
+		String.raw`grep \$'x' README`,
+		String.raw`grep \$"x" README`,
+	]) {
+		expect(revShell(command)).toMatchObject({ allow: false, reason: expect.stringContaining("unsupported shell quoting") });
+	}
+});
+
+test("review shell allows ordinary quoted and escaped less-than text", () => {
+	for (const command of [
+		'grep "<" README',
+		"grep '<' README",
+		`grep "'<" README`,
+		String.raw`grep "\"<" README`,
+		String.raw`grep \< README`,
+		"cat README # < credentialsSample",
+	]) {
+		expect(`${command}: ${revShell(command).allow}`).toBe(`${command}: true`);
 	}
 });
 
