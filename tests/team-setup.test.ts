@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { loadConfig } from "../src/core/config.ts";
 import { listTeamMembers, startTeamServer, type TeamServer } from "../src/core/team-server.ts";
-import { readTeamServerFile, teamDbPath, teamServerFile, uiOff, uiOn, type Runner, type Scope } from "../src/core/ui-setup.ts";
+import { readTeamServerFile, teamDbPath, teamServerFile, uiOff, uiOn, writeTeamServerFile, type Runner, type Scope } from "../src/core/ui-setup.ts";
 import type { Tailscale } from "../src/core/tailscale.ts";
 import { runWorkspace, type WorkspaceDeps } from "../src/cli/workspace.ts";
 import { runTeam } from "../src/cli/team.ts";
@@ -113,6 +113,19 @@ test("team on installs its own unit and writes the team file, and leaves the per
 	expect(statSync(teamServerFile(HOME, "acme")).mode & 0o777).toBe(0o600);
 	expect(readConfig()).toBeNull();
 	expect(s.out.at(-1)).toContain("team acme: admin");
+});
+
+test("team settings create missing parents and replace permissive files with private formatted data", () => {
+	const settings = { team: "acme", admin: LOGIN, leader: LOGIN, repos: REPOS, members: [], port: 7800 };
+	writeTeamServerFile(HOME, "acme", settings);
+	const file = teamServerFile(HOME, "acme");
+	expect(readFileSync(file, "utf8")).toBe(`${JSON.stringify(settings, null, 2)}\n`);
+	expect(statSync(file).mode & 0o777).toBe(0o600);
+	rmSync(file);
+	writeFileSync(file, "old", { mode: 0o644 });
+	writeTeamServerFile(HOME, "acme", settings);
+	expect(readTeamServerFile(HOME, "acme")).toEqual(settings);
+	expect(statSync(file).mode & 0o777).toBe(0o600);
 });
 
 test("bad team names and bad team arguments refuse before anything is read or run", () => {

@@ -7,10 +7,7 @@ import type { Config } from "./config.ts";
 import { defaultRunner, remotePath, type CommandRunner } from "./mr-sweep.ts";
 import { headerField, type Plan } from "./queue/lib.ts";
 import { globMatch } from "./trace-actions.ts";
-
-function isObj(v: unknown): v is Record<string, unknown> {
-	return typeof v === "object" && v !== null && !Array.isArray(v);
-}
+import { isObj } from "./pyjson.ts";
 
 /** Host lowercased, no trailing slash, so `GitLab.com/acme/*` and `gitlab.com/acme/*` are one pattern. */
 function normPattern(p: string): string {

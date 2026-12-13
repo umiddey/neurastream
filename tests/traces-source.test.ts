@@ -3,11 +3,12 @@
 // sandbox sessions root under real-looking file names so run-id derivation (MAIN <HH-MM-SS> for
 // dated depth-1 files, bare stem for depth-2 subagent files) is exercised end to end.
 
-import { afterAll, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { afterAll, expect, spyOn, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { ompTraceSource } from "../src/adapters/omp/traces.ts";
+import { ompTraceRuns, ompTraceSource } from "../src/adapters/omp/traces.ts";
+import { collectTraceRuns } from "../src/adapters/shared.ts";
 
 const REPO = dirname(dirname(import.meta.path));
 const FIX = join(REPO, "tests", "fixtures", "traces");
@@ -69,4 +70,39 @@ test("subagent run one level deeper: found by stem, isError flag carried", () =>
 
 test("unknown run id: empty list, no throw", () => {
 	expect(src.events("nope-never")).toEqual([]);
+});
+
+test("single-run lookup keeps newest files across depths, first on ties, without sorting", () => {
+	const root = join(TMP, "duplicates");
+	const project = join(root, "project");
+	const sub = join(project, "parent");
+	mkdirSync(sub, { recursive: true });
+	const first = join(project, "z-run.jsonl");
+	const newer = join(sub, "z-run.jsonl");
+	const last = join(sub, "a-run.jsonl");
+	for (const [file, text] of [[first, "old"], [newer, "new"], [last, "last"]]) {
+		writeFileSync(file!, JSON.stringify({ message: { role: "assistant", content: [{ type: "text", text }] } }) + "\n");
+		utimesSync(file!, 100, 100);
+	}
+	utimesSync(newer, 200, 200);
+	const sort = spyOn(Array.prototype, "sort");
+	const toSorted = spyOn(Array.prototype, "toSorted");
+	let runs;
+	let events;
+	try {
+		runs = ompTraceRuns(root);
+		events = ompTraceSource(root).events("z-run");
+		expect(sort).not.toHaveBeenCalled();
+		expect(toSorted).not.toHaveBeenCalled();
+	} finally {
+		sort.mockRestore();
+		toSorted.mockRestore();
+	}
+	expect(runs!.map(r => r.runId)).toEqual(["z-run", "a-run"]);
+	expect(runs![0]!.file).toBe(newer);
+	expect(events![0]!.text).toBe("new");
+	utimesSync(first, 200, 200);
+	expect(ompTraceRuns(root)[0]!.file).toBe(first);
+	expect(ompTraceSource(root).events("z-run")[0]!.text).toBe("old");
+	expect(collectTraceRuns([first, last], f => f === first ? "z" : "a").map(r => r.runId)).toEqual(["a", "z"]);
 });

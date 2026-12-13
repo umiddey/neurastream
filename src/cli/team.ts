@@ -9,7 +9,7 @@
 // server does not answer this login (down, or not a member).
 // `team pause <name>` and `team resume <name>` (P6b1): pause stops this login's claims on the team, and also gives up this Main's own claims there (see pauseTeam). resume only lifts the stop.
 
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { heldByOther, type ClaimStore } from "../core/claims.ts";
@@ -17,6 +17,7 @@ import { nowSec, strftime } from "../core/clock.ts";
 import { ConfigError, configFile, loadConfig, type Config } from "../core/config.ts";
 import { setConfigKeys } from "../core/config-edit.ts";
 import { mainId } from "../core/guards.ts";
+import { writeAtomicSync } from "../core/file-lock.ts";
 import { defaultRunner, type CommandRunner } from "../core/mr-sweep.ts";
 import { headerField, planRepo, withProgress } from "../core/queue/lib.ts";
 import { deleteRecordEntries, claimStoreFor, postTeamPause, pushTeamPlan, recordPath, releaseTeamClaim, sameGoalCheck, syncTeam, teamViews, type TeamEntry } from "../core/team-client.ts";
@@ -174,9 +175,7 @@ export function pauseTeam(team: TeamEntry, cfg: Config, paused: boolean, opts: {
 		if (file && existsSync(file)) {
 			const stamp = strftime(nowSec(), "%Y-%m-%d %H:%M");
 			const next = withProgress(readFileSync(file, "utf8"), `- ${stamp} ${me}: team ${team.name} paused by this member; claim released.`);
-			const tmp = `${file}.${process.pid}.tmp`;
-			writeFileSync(tmp, next);
-			renameSync(tmp, file);
+			writeAtomicSync(file, next);
 			pushTeamPlan(team, cfg, file, next, run);
 		}
 		releaseTeamClaim(team, claim.plan, me, { send: opts.send });

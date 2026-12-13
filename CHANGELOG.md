@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.63
+
+### Changed
+
+- Removed dead code and duplicate helpers for agent lists, traces, file writes, object checks, HTML escaping and environment lookups.
+- Removed the unread `queue.background_max_lines`, `queue.priority_id`, `queue.cancel_min_words`, `queue.repo_index` and `queue.cancelled_rel` settings. Existing configs still load and show a removal notice.
+
+### Fixed
+
+- Metrics now count BLOCK lines that carry a Main id.
+- Guard logs create a missing parent directory instead of dropping the first line.
+- Private team settings stay private from temporary file creation through replacement.
+
 ## 0.3.62
 
 ### Fixed

@@ -1,4 +1,5 @@
-import { lstatSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, unlinkSync } from "node:fs";
+import { writeAtomicSync } from "./file-lock.ts";
 import { join } from "node:path";
 import { byText } from "./knowledge.ts";
 
@@ -38,9 +39,7 @@ export function readExpiry(dir: string): ExpiryMap {
 }
 
 function writeExpiry(dir: string, map: ExpiryMap): void {
- const tmp = join(dir, `.expiry.${process.pid}.${Date.now()}.tmp`);
- writeFileSync(tmp, `${JSON.stringify(map)}\n`);
- renameSync(tmp, join(dir, RECORD));
+ writeAtomicSync(join(dir, RECORD), `${JSON.stringify(map)}\n`);
 }
 
 export function recordPublish(dir: string, name: string, keep: boolean, keepDays: number, now: Date, repo?: string): ExpiryRecord {

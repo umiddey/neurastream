@@ -5,11 +5,11 @@ import { basename, join } from "node:path";
 import type { OwnerTurn, Run, RunSource, TraceEvent, TraceRun, TraceSource, TraceUsage } from "../../core/adapter.ts";
 import type { Config } from "../../core/config.ts";
 import type { SpawnProfile } from "../../core/runner.ts";
+import { asObj } from "../../core/pyjson.ts";
 import { LEGACY_PRE_TOOL_CMD, LEGACY_STOP_CMD } from "../hook-bridge.ts";
 import type { HarnessAdapter } from "../index.ts";
 import {
 	addUsageTotals,
-	asObj,
 	buildRunRecord,
 	collectOwnerTurns,
 	collectTraceRuns,

@@ -1,3 +1,13 @@
+/** Test for a non-null, non-array object. Args: candidate value. Returns: object type guard. */
+export function isObj(v: unknown): v is Record<string, unknown> {
+	return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/** Preserve object identity. Args: candidate value. Returns: the object or null. */
+export function asObj(v: unknown): Record<string, unknown> | null {
+	return isObj(v) ? v : null;
+}
+
 export class PyFloat {
 	constructor(public value: number) {}
 }

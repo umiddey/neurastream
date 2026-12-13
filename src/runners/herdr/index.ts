@@ -1,6 +1,7 @@
 // AgentRunner implementation backed by the `herdr` 0.9.1 CLI.
 // All command execution flows through an injectable `HerdrExec` seam so tests never touch a live daemon.
 
+import { asObj } from "../../core/pyjson.ts";
 import type {
 	AgentLifecycleState,
 	AgentRunner,
@@ -61,10 +62,6 @@ export async function defaultHerdrExec(args: string[], opts: { env?: NodeJS.Proc
 		proc.exited,
 	]);
 	return { code, stdout, stderr };
-}
-
-function asObj(v: unknown): Record<string, unknown> | null {
-	return v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 }
 
 /** The mandatory nested list; top-level compatibility belongs only to the hook bridge. */

@@ -7,6 +7,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlink
 import { dirname, join } from "node:path";
 import type { Config } from "./config.ts";
 import { expandHome } from "./queue/lib.ts";
+import { esc } from "./owner-ui/auth.ts";
 
 /** Marks the injected block, so a second publish (or a page that already carries one) stays single. */
 export const NOTES_MARK = "data-ns-page-notes";
@@ -159,10 +160,6 @@ function approveBlock(chrome: ApproveChrome): string {
   btn.addEventListener("click",function(){btn.disabled=true;fetch("/_approve?page="+page,{method:"POST",headers:{"content-type":"application/json"},body:"{}"}).then(function(r){return r.json().then(function(d){return {ok:r.ok,body:d};});}).then(function(res){status.textContent=res.ok?res.body.approved:"Not approved: "+res.body.error;btn.disabled=!res.ok;}).catch(function(){status.textContent="Not approved: the pages server did not answer.";btn.disabled=false;});});
  })();</script>
 </section>`;
-}
-
-function esc(text: string): string {
-	return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 }
 
 function answeredBlock(notes: AnsweredNote[]): string {

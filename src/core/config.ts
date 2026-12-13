@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import type { WriteCheckConfig } from "./write-check.ts";
 import { SPAWN_DIRECTIONS, SPAWN_ROLES, type SpawnDirection, type SpawnProfileConfig, type SpawnRole } from "./runner.ts";
 import { teamConfigError } from "./team-labels.ts";
+import { isObj } from "./pyjson.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const TEMPLATE_PATH = join(HERE, "../../templates/config.yml");
@@ -468,10 +469,6 @@ export function reloadingConfig(
 		}
 		return cfg;
 	};
-}
-
-function isObj(v: unknown): v is Record<string, unknown> {
-	return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
 function parseYaml(text: string, where: string): Record<string, unknown> {

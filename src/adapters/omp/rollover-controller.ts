@@ -1,7 +1,8 @@
 // Session rollover state machine (src/core/rollover.ts): size/version snapshot, note requests,
 // relaunch requests and the exit-grace shutdown retry.
 
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { writeAtomicSync } from "../../core/file-lock.ts";
 import { dirname } from "node:path";
 import type { Config } from "../../core/config.ts";
 import { log, mainStateDir } from "../../core/guards.ts";
@@ -169,9 +170,7 @@ export function createRolloverController(pi: ExtensionHost, getCfg: () => Config
 		try {
 			const req = asRecord(JSON.parse(readFileSync(reqFile, "utf8")));
 			const draft = [asString(req.draft), text].filter(s => s !== "").join("\n");
-			const tmp = `${reqFile}.tmp`;
-			writeFileSync(tmp, `${JSON.stringify({ ...req, draft })}\n`);
-			renameSync(tmp, reqFile);
+			writeAtomicSync(reqFile, `${JSON.stringify({ ...req, draft })}\n`);
 			return true;
 		} catch (err) {
 			log(cfg.paths.guard_log, `rollover: owner message not added to the relaunch request: ${String(err)}`);

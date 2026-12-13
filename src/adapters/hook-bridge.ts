@@ -11,6 +11,7 @@ import { providersLine, reachableAgentsLine } from "../core/provider-state.ts";
 import { burdenRule, repoRules } from "../core/repo-rules.ts";
 import { allAdapters, type HarnessAdapter } from "./index.ts";
 import { parseAgentList } from "../runners/herdr/index.ts";
+import { asObj } from "../core/pyjson.ts";
 
 /** Legacy pre-tool command replaced by `neurastream adapter hook <name> pre-tool`. */
 export const LEGACY_PRE_TOOL_CMD = "neurastream guard pre-tool --json";
@@ -27,10 +28,6 @@ interface HookRule {
 	matcher?: string;
 	command?: string;
 	hooks?: HookLeaf[];
-}
-
-function asObj(v: unknown): Record<string, unknown> | null {
-	return v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 }
 
 /**

@@ -3,7 +3,6 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { OwnerTurn, Run, RunSource, TraceRun, TraceSource, TraceUsage } from "../core/adapter.ts";
 import { chatGo, chatPlanner, chatTier, currentTier } from "../core/autonomy.ts";
@@ -39,19 +38,9 @@ import {
 } from "./hook-bridge.ts";
 import type { HarnessAdapter } from "./index.ts";
 import { parseAgentList } from "../runners/herdr/index.ts";
-
-/**
- * Narrows an unknown value to a plain string-keyed object, excluding null and arrays.
- *
- * Args:
- *     v (unknown): Candidate value
- *
- * Returns:
- *     Record<string, unknown> | null: Plain object record or null
- */
-export function asObj(v: unknown): Record<string, unknown> | null {
-	return v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
-}
+import { asObj } from "../core/pyjson.ts";
+import { currentHome } from "../core/queue/lib.ts";
+import { binOnPath } from "../core/setup-detect.ts";
 
 /**
  * Returns `v` when it is a non-empty trimmed string, otherwise `undefined`.
@@ -105,36 +94,6 @@ export function parseIsoSec(raw: unknown): number | null {
 	if (typeof raw !== "string" || !raw.trim()) return null;
 	const ms = Date.parse(raw);
 	return Number.isFinite(ms) ? ms / 1000 : null;
-}
-
-/**
- * Resolves the active home directory, preferring `process.env.HOME` over `os.homedir()`.
- *
- * Returns:
- *     string: Home directory path
- */
-export function currentHome(): string {
-	return process.env.HOME && process.env.HOME.trim() !== "" ? process.env.HOME : homedir();
-}
-
-/**
- * Checks whether an executable file named `bin` exists in any directory on `env.PATH`.
- *
- * Args:
- *     bin (string): Executable name to locate
- *     env (NodeJS.ProcessEnv): Environment providing `PATH`
- *
- * Returns:
- *     boolean: True if `bin` exists on `PATH`
- */
-export function binOnPath(bin: string, env: NodeJS.ProcessEnv): boolean {
-	for (const dir of (env.PATH ?? "").split(":")) {
-		if (!dir) continue;
-		try {
-			if (statSync(join(dir, bin)).isFile()) return true;
-		} catch {}
-	}
-	return false;
 }
 
 /**
@@ -288,16 +247,17 @@ export function addUsageTotals(
 }
 
 /**
- * Deduplicates candidate trace files by `runId` (keeping the newest mtime) and sorts by `runId`.
+ * Deduplicates candidate trace files by `runId` (keeping the newest mtime), optionally sorting.
  *
  * Args:
  *     files (string[]): Discovered transcript file paths
  *     idForFile ((file: string) => string): Function resolving the run id for a file
+ *     sortById (boolean): Sort by run id; false preserves discovery order
  *
  * Returns:
- *     TraceRun[]: Deduplicated trace runs sorted ascending by `runId`
+ *     TraceRun[]: Deduplicated trace runs
  */
-export function collectTraceRuns(files: string[], idForFile: (file: string) => string): TraceRun[] {
+export function collectTraceRuns(files: string[], idForFile: (file: string) => string, sortById = true): TraceRun[] {
 	const byId = new Map<string, TraceRun>();
 	for (const file of files) {
 		const mtimeSec = statMtimeSec(file);
@@ -308,7 +268,8 @@ export function collectTraceRuns(files: string[], idForFile: (file: string) => s
 			byId.set(runId, { runId, file, mtimeSec });
 		}
 	}
-	return [...byId.values()].toSorted((a, b) => (a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : 0));
+	const runs = [...byId.values()];
+	return sortById ? runs.toSorted((a, b) => (a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : 0)) : runs;
 }
 
 /**

@@ -79,8 +79,8 @@ export function autoCloseCandidate(p: Plan): boolean {
 }
 
 /** Resolve the current home directory dynamically so runtime `process.env.HOME` changes take effect. */
-function currentHome(): string {
-	return process.env.HOME || os.homedir();
+export function currentHome(): string {
+	return process.env.HOME && process.env.HOME.trim() !== "" ? process.env.HOME : os.homedir();
 }
 
 /** Explicit filesystem paths for queue operations (structurally satisfied by `Config["paths"]`). */

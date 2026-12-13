@@ -7,6 +7,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { writeAtomicSync } from "./file-lock.ts";
 import type { Config } from "./config.ts";
+import { isObj } from "./pyjson.ts";
 
 export type Level = "block" | "tell" | "off";
 
@@ -53,10 +54,6 @@ export const TUNABLE = [
 ] as const;
 
 const LEVELS: readonly Level[] = ["block", "tell", "off"];
-
-function isObj(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function isLevel(value: unknown): value is Level {
 	return typeof value === "string" && (LEVELS as readonly string[]).includes(value);

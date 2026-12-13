@@ -2,7 +2,7 @@
 // it parses months of sessions (over a minute, GBs of memory), which froze the page when the server
 // did it itself (I-20261030-121). Writes the numbers to resultsCachePath(); the page only reads them.
 
-import { renameSync, writeFileSync } from "node:fs";
+import { writeAtomicSync } from "../core/file-lock.ts";
 import { getAdapter } from "../adapters/index.ts";
 import { nowSec } from "../core/clock.ts";
 import { loadConfig } from "../core/config.ts";
@@ -12,6 +12,4 @@ const cfg = loadConfig();
 const at = nowSec();
 const data = computeResults(cfg, getAdapter(cfg).runSource(cfg), at);
 const path = resultsCachePath(cfg.paths);
-// Write then rename: the page never reads a half-written file.
-writeFileSync(`${path}.tmp`, JSON.stringify({ at, data }));
-renameSync(`${path}.tmp`, path);
+writeAtomicSync(path, JSON.stringify({ at, data }));

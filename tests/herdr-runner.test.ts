@@ -4,6 +4,17 @@
 import { describe, expect, test } from "bun:test";
 import { createHerdrRunner, type HerdrExec, type HerdrExecResult } from "../src/runners/herdr/index.ts";
 import { getRunner, knownRunners } from "../src/runners/index.ts";
+import { asObj, isObj } from "../src/core/pyjson.ts";
+
+test("object guards preserve identity and reject non-object list payloads", () => {
+	const row = { result: { agents: [] } };
+	expect(asObj(row)).toBe(row);
+	expect(isObj(row)).toBe(true);
+	for (const value of [null, undefined, [], "text", 0, false]) {
+		expect(asObj(value)).toBeNull();
+		expect(isObj(value)).toBe(false);
+	}
+});
 
 function recordingExec(handler: (args: string[], callIndex: number) => HerdrExecResult | Promise<HerdrExecResult>): {
 	exec: HerdrExec;

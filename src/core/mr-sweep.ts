@@ -5,6 +5,7 @@
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { cmd } from "./proc.ts";
+import { asObj } from "./pyjson.ts";
 import { activePlans, gitTop, type QueuePaths } from "./queue/lib.ts";
 
 export const MR_SWEEP_NO_CLI = "mr-sweep: skipped (no forge CLI)";
@@ -125,10 +126,6 @@ export function mentioned(token: string, branch: string, texts: string[]): boole
 	return false;
 }
 
-function asRecord(v: unknown): Record<string, unknown> | null {
-	return v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
-}
-
 function asNumber(v: unknown): number | null {
 	if (typeof v === "number" && Number.isInteger(v) && v > 0) return v;
 	if (typeof v === "string" && /^[0-9]+$/.test(v)) return Number(v);
@@ -140,12 +137,12 @@ export function parseList(stdout: string): Record<string, unknown>[] | null {
 	const t = stdout.trim();
 	if (!t) return [];
 	const from = (v: unknown): Record<string, unknown>[] | null => {
-		if (Array.isArray(v)) return v.map(asRecord).filter((x): x is Record<string, unknown> => x !== null);
-		const rec = asRecord(v);
+		if (Array.isArray(v)) return v.map(asObj).filter((x): x is Record<string, unknown> => x !== null);
+		const rec = asObj(v);
 		if (!rec) return null;
 		for (const key of ["merge_requests", "items", "pull_requests"]) {
 			const inner = rec[key];
-			if (Array.isArray(inner)) return inner.map(asRecord).filter((x): x is Record<string, unknown> => x !== null);
+			if (Array.isArray(inner)) return inner.map(asObj).filter((x): x is Record<string, unknown> => x !== null);
 		}
 		return null;
 	};

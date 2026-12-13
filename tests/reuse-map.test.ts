@@ -7,6 +7,13 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { lock } from "../src/core/file-lock.ts";
+import { gitOut } from "../src/core/labels.ts";
+
+test("git stdout keeps whitespace and failures return null", () => {
+	const repo = sandboxRepo();
+	expect(gitOut(repo, ["rev-parse", "--show-prefix"])).toBe("\n");
+	expect(gitOut(repo, ["rev-parse", "--verify", "refs/heads/missing"])).toBeNull();
+});
 import {
 	GRAPHIFY_VERSION,
 	freshGraph,

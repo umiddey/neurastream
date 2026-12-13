@@ -6,6 +6,7 @@ import type { OwnerTurn, Run, RunSource, TraceEvent, TraceRun, TraceSource, Trac
 import type { Config } from "../../core/config.ts";
 import { checkInject, checkStop, checkTool } from "../../core/guards.ts";
 import type { SpawnProfile } from "../../core/runner.ts";
+import { asObj } from "../../core/pyjson.ts";
 import {
 	buildSessionStartContext,
 	canonicalHookTool,
@@ -22,7 +23,6 @@ import {
 import type { HarnessAdapter } from "../index.ts";
 import {
 	addUsageTotals,
-	asObj,
 	buildRunRecord,
 	collectOwnerTurns,
 	collectTraceRuns,
