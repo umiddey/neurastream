@@ -19,8 +19,10 @@ export interface PlanNode {
 	stem: string;
 	file: string;
 	repo: string;
-	/** Earlier stems this plan's Goal names that exist. */
+	/** Earlier stems this plan's Goal names that exist in the same repo. */
 	parents: string[];
+	/** Goal stems only other repos hold: real links loadPlans cannot resolve locally, flagged rather than followed. */
+	ambiguous: string[];
 	archived: boolean;
 	closed: boolean;
 	/** Newest dated Progress entry, unix seconds; null when none parses. */
@@ -89,6 +91,7 @@ export function loadPlans(cfg: Config): PlanNode[] {
 				file,
 				repo: realRepo(gitTop(file)?.repo ?? repo),
 				parents: [],
+				ambiguous: [],
 				archived,
 				closed: archived || status === "complete" || status === "cancelled",
 				closedAt: closeTime(text),
@@ -99,8 +102,14 @@ export function loadPlans(cfg: Config): PlanNode[] {
 		}
 	}
 	const nodes = [...best.values()].map(b => b.node);
-	const stems = new Set(nodes.map(n => n.stem));
+	// A Goal parent resolves inside the plan's own repo: the same stem in another repo is a
+	// different plan, and joining it by basename alone would merge unrelated products. A stem
+	// no local node holds is flagged instead of followed.
+	const byStem = new Map<string, PlanNode[]>();
+	for (const n of nodes) byStem.set(n.stem, [...(byStem.get(n.stem) ?? []), n]);
 	for (const n of nodes) {
+		n.parents = [];
+		n.ambiguous = [];
 		let text = "";
 		try {
 			text = readFileSync(n.file, "utf8");
@@ -108,26 +117,36 @@ export function loadPlans(cfg: Config): PlanNode[] {
 			continue;
 		}
 		const goal = parsePlan(n.repo, n.file, text).goal.join("\n");
-		n.parents = [...stems].filter(s => s !== n.stem && goal.includes(s));
+		for (const [s, copies] of byStem) {
+			if (s !== n.stem && goal.includes(s)) {
+				if (copies.some(m => m.repo === n.repo)) n.parents.push(s);
+				else n.ambiguous.push(s);
+			}
+		}
 	}
 	return nodes;
 }
 
-/** Connected chains: B joins A when B's Goal names A's stem; the root is the oldest member. */
+/** Connected chains: B joins A when B's Goal names A's stem and both live in one repo; the root is the oldest member. Nodes are keyed by canonical repo + stem, so the same stem in two repos is never a join; an edge whose parent the caller dropped, or one that would close a cycle, is not followed. */
 export function chains(plans: PlanNode[], selfRepo: string | null): Chain[] {
 	if (selfRepo !== null) selfRepo = realRepo(selfRepo);
+	const key = (p: PlanNode): string => `${p.repo}/${p.stem}`;
 	const up = new Map<string, string>();
-	const find = (s: string): string => {
-		let root = s;
+	const find = (k: string): string => {
+		let root = k;
 		while (up.get(root) !== root) root = up.get(root)!;
 		return root;
 	};
-	for (const p of plans) up.set(p.stem, p.stem);
-	const known = new Set(plans.map(p => p.stem));
-	for (const p of plans) for (const parent of p.parents) if (known.has(parent)) up.set(p.stem, parent);
+	for (const p of plans) up.set(key(p), key(p));
+	for (const p of plans)
+		for (const parent of p.parents) {
+			const pk = `${p.repo}/${parent}`;
+			if (!up.has(pk) || find(pk) === key(p)) continue;
+			up.set(key(p), pk);
+		}
 	const members = new Map<string, PlanNode[]>();
 	for (const p of plans) {
-		const root = find(p.stem);
+		const root = find(key(p));
 		members.set(root, [...(members.get(root) ?? []), p]);
 	}
 	const out: Chain[] = [];
@@ -166,12 +185,17 @@ function namedStems(text: string, stems: string[]): string[] {
 }
 
 /**
- * Main message cost is bucketed per hour; an hour's cost splits evenly over the plan stems that
- * hour's messages name (none → overhead). A sub run's whole cost goes to the stem in its first
+ * Main message cost is bucketed per hour; an hour's cost splits evenly over the plan keys that
+ * hour's messages name (none → overhead). A sub run's whole cost goes to the key in its first
  * user message (none → overhead). A message without ts is not bucketable and counts nowhere.
+ * Keys are `repo/stem` and must carry unique stems: which repo a bare mention belongs to is
+ * the caller's resolution, not a text match.
  */
-export function attributeCosts(runs: Run[], stems: string[], from: number, to: number): Attribution {
+export function attributeCosts(runs: Run[], keys: string[], from: number, to: number): Attribution {
 	const byPlan = new Map<string, number>();
+	const keyOf = new Map<string, string>();
+	for (const k of keys) keyOf.set(k.slice(k.lastIndexOf("/") + 1), k);
+	const stems = [...keyOf.keys()];
 	const inWindow = (t: number) => t >= from && t < to;
 	const hours = new Map<number, { cost: number; text: string }>();
 	let overhead = 0;
@@ -193,13 +217,18 @@ export function attributeCosts(runs: Run[], stems: string[], from: number, to: n
 		if (!first) continue;
 		if (!inWindow(first.ts ?? run.lastWriteAt)) continue;
 		const named = namedStems(first.text, stems)[0];
-		if (named) byPlan.set(named, (byPlan.get(named) ?? 0) + run.cost);
+		const key = named ? keyOf.get(named) : undefined;
+		if (key) byPlan.set(key, (byPlan.get(key) ?? 0) + run.cost);
 		else overhead += run.cost;
 	}
 	for (const h of hours.values()) {
 		const named = namedStems(h.text, stems);
 		if (!named.length) overhead += h.cost;
-		else for (const s of named) byPlan.set(s, (byPlan.get(s) ?? 0) + h.cost / named.length);
+		else
+			for (const s of named) {
+				const k = keyOf.get(s)!;
+				byPlan.set(k, (byPlan.get(k) ?? 0) + h.cost / named.length);
+			}
 	}
 	return { byPlan, overhead, mainTotal };
 }
@@ -238,9 +267,21 @@ const KINDS = ["product", "neurastream"] as const;
 /** One row per finished chain closed in [from, to), plus a per-kind summary. A closed chain with no dated Progress entry has no place in a window and is left out. */
 export function featuresReport(runs: Run[], plans: PlanNode[], selfRepo: string | null, from: number, to: number): FeaturesReport {
 	const days = (to - from) / DAY;
+	if (selfRepo !== null) selfRepo = realRepo(selfRepo);
 	const all = chains(plans, selfRepo);
-	const att = attributeCosts(runs, all.flatMap(c => c.stems), from, to);
-	const chainCost = (c: Chain) => c.stems.reduce((sum, s) => sum + (att.byPlan.get(s) ?? 0), 0);
+	// One cost key per stem: a stem several repos hold prices the self repo's copy, else the
+	// lexicographically first repo's; the other copies stay unpriced so costs never merge
+	// across repos by basename alone.
+	const stemKey = new Map<string, string>();
+	for (const c of all)
+		for (const s of c.stems) {
+			const k = `${c.repo}/${s}`;
+			const cur = stemKey.get(s);
+			const curRepo = cur === undefined ? "" : cur.slice(0, cur.lastIndexOf("/"));
+			if (cur === undefined || (selfRepo !== null && c.repo === selfRepo && curRepo !== selfRepo) || (curRepo !== selfRepo && c.repo < curRepo)) stemKey.set(s, k);
+		}
+	const att = attributeCosts(runs, [...stemKey.values()], from, to);
+	const chainCost = (c: Chain) => c.stems.reduce((sum, s) => sum + (att.byPlan.get(`${c.repo}/${s}`) ?? 0), 0);
 	const rows: ChainRow[] = all
 		.filter(c => c.closed && c.closedAt !== null && c.closedAt >= from && c.closedAt < to)
 		.map(c => ({
@@ -249,7 +290,7 @@ export function featuresReport(runs: Run[], plans: PlanNode[], selfRepo: string 
 			plans: c.stems.length,
 			fixPlans: c.fixPlans,
 			total: chainCost(c),
-			first: att.byPlan.get(c.stem) ?? 0,
+			first: att.byPlan.get(`${c.repo}/${c.stem}`) ?? 0,
 			closedAt: c.closedAt!,
 		}))
 		.sort((a, b) => a.closedAt - b.closedAt);
