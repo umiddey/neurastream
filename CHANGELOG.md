@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.66
+
+### Fixed
+
+- `queue-close` now runs non-cached, non-cancelled done checks through `heavy-run` so concurrent closes serialize instead of colliding on shared test roots. `heavyRun` also enforces a canonical-path `NEURASTREAM_HEAVY_LOCK` re-entrancy guard so nested `heavy-run` ↔ `queue-close` invocations do not self-deadlock while different lock paths still serialize.
+
 ## 0.3.65
 
 ### Fixed

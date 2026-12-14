@@ -9,6 +9,7 @@ import { tryLock } from "./file-lock.ts";
 import { deleteSpawnRecord, mainId } from "./guards.ts";
 import { activePlans, cancelledFile, cancelledLine, closeLog, expandHome, finishedEntry, finishedPath, gitOut as git, landed, prependFinished, sha, updateIndex } from "./queue/lib.ts";
 import { readEvents, scorePlanOnClose } from "./agent-score.ts";
+import { heavyRun } from "./heavy-run.ts";
 import { fixedIncident } from "./incidents.ts";
 
 // P4 (plan 20261031_0911): the landing check lives in queue/lib.ts (queueProblems' landed lock
@@ -177,26 +178,26 @@ export function queueClose(args: string[], cfg: Config, source?: RunSource): num
 				}
 			}
 			console.log(`queue-close: done check in ${detached ? `${base} (temporary worktree)` : runIn}: ${plan.doneCheck}`);
-			const dc = spawnSync("bash", ["-lc", plan.doneCheck!], { cwd: scratch ?? runIn, stdio: "inherit", timeout: 3600_000 });
+			const dcStatus = heavyRun(["queue-close", path.basename(file), "--", "bash", "-lc", plan.doneCheck!], cfg, { cwd: scratch ?? runIn, timeout: 3600_000 });
 			if (scratch) {
 				// Whatever the check left behind stays: a dirty scratch is kept for inspection, a clean
 				// one equals the base commit and is deleted outright.
 				if (git(scratch, "status", "--porcelain").out) console.log(`queue-close: kept the check scratch ${scratch}: the done check left changes in it`);
 				else rmSync(scratch, { recursive: true, force: true });
 			}
-			if (dc.status !== 0) {
+			if (dcStatus !== 0) {
 				rmSync(doneCache, { force: true });
 				if (!auto) {
 					const text = readFileSync(file, "utf8")
 						.replace(/^Status:\s*complete\s*$/m, "Status: open")
-						.replace(/^(## Progress[^\n]*\n(?:Status:[^\n]*\n)?)/m, `$1- ${today} queue-close: done check failed (exit ${dc.status ?? "timeout"}); reopened.\n`);
+						.replace(/^(## Progress[^\n]*\n(?:Status:[^\n]*\n)?)/m, `$1- ${today} queue-close: done check failed (exit ${dcStatus}); reopened.\n`);
 					writeFileSync(file, text);
-					die(`done check failed (exit ${dc.status ?? "timeout"}); plan reopened (Status: open)`);
+					die(`done check failed (exit ${dcStatus}); plan reopened (Status: open)`);
 				}
 				// --auto keeps the open plan as it is — no reopen text; the refusal lands in the close
 				// log for the landed lock (P5) to report, and the cache is dropped so the next attempt
 				// reruns the check.
-				die(`done check failed (exit ${dc.status ?? "timeout"})`);
+				die(`done check failed (exit ${dcStatus})`);
 			}
 			writeFileSync(doneCache, `${doneKey}\n`);
 		}
