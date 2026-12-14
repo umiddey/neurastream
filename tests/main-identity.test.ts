@@ -11,6 +11,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { loadConfig } from "../src/core/config.ts";
+import { renderBlock } from "../src/core/agents-md.ts";
 import { mainId, mainStateDir, log, readWindow, writeWindow } from "../src/core/guards.ts";
 import { notePath, relaunchPath } from "../src/core/rollover.ts";
 import { runMainLauncher, stripNameFlag } from "../src/adapters/omp/launch.ts";
@@ -155,10 +156,10 @@ test("the launcher strips --name from the harness args and sets the id env", asy
 	const runsLog = join(dir, "runs.log");
 	process.env.FAKE_LOG = runsLog;
 	expect(await runMainLauncher(["--name", "strip1", "--model", "m", "hi"], cfg, { harness: FAKE })).toBe(0);
-	expect(JSON.parse(readFileSync(runsLog, "utf8"))).toEqual({ argv: ["--model", "m", "hi"], id: "strip1" });
+	expect(JSON.parse(readFileSync(runsLog, "utf8"))).toEqual({ argv: ["--model", "m", "--append-system-prompt", renderBlock(cfg), "hi"], id: "strip1" });
 	rmSync(runsLog);
 	expect(await runMainLauncher(["--name=strip2", "--model=m"], cfg, { harness: FAKE })).toBe(0);
-	expect(JSON.parse(readFileSync(runsLog, "utf8"))).toEqual({ argv: ["--model=m"], id: "strip2" });
+	expect(JSON.parse(readFileSync(runsLog, "utf8"))).toEqual({ argv: ["--model=m", "--append-system-prompt", renderBlock(cfg)], id: "strip2" });
 	delete process.env.FAKE_LOG;
 }, 30_000);
 
@@ -197,6 +198,6 @@ test("a second launcher with the same id refuses while the first holds the lock,
 	child.stdin.end();
 	await once(child, "exit");
 	expect(await runMainLauncher(["--name", "locktest", "hi"], cfg, { harness: FAKE })).toBe(0);
-	expect(JSON.parse(readFileSync(runsLog, "utf8"))).toEqual({ argv: ["hi"], id: "locktest" });
+	expect(JSON.parse(readFileSync(runsLog, "utf8"))).toEqual({ argv: ["--append-system-prompt", renderBlock(cfg), "hi"], id: "locktest" });
 	delete process.env.FAKE_LOG;
 }, 30_000);

@@ -19,14 +19,14 @@ import { execFileSync, spawn } from "node:child_process";
 import { closeSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import type { TraceEvent } from "../../core/adapter.ts";
-import { AGENTS_TEMPLATE, renderBlock } from "../../core/agents-md.ts";
+import { AGENTS_TEMPLATE, BEGIN_MARK, renderBlock } from "../../core/agents-md.ts";
 import { plannerPin, stampPlannerMode, verifyPlannerMode } from "../../core/autonomy.ts";
 import { briefPaths } from "../../core/brief-lint.ts";
 import { fileClaimStore, type ClaimStore } from "../../core/claims.ts";
 import { nowSec } from "../../core/clock.ts";
 import { configFile, loadConfig, reloadingConfig, type Config } from "../../core/config.ts";
 import { tryLock, type HeldLock } from "../../core/file-lock.ts";
-import { checkInject, checkStop, checkTool, findingsValue, mainId, mainStateDir, newProgressEntries, planReadNote, recordMainResult, rekeySpawnFile, resetMainCalls, reviewSpawnEnd, STOP_PLAN_OFFER_REFUSAL } from "../../core/guards.ts";
+import { checkInject, checkStop, checkTool, findingsValue, liveSubagents, mainId, mainStateDir, newProgressEntries, planReadNote, recordMainResult, rekeySpawnFile, resetMainCalls, reviewSpawnEnd, STOP_PLAN_OFFER_REFUSAL } from "../../core/guards.ts";
 import { runDetectors, type DetectorInput } from "../../core/incident-detectors.ts";
 import { appendOwnerAnswer } from "../../core/incidents.ts";
 import { mainDetectors } from "../../core/main-start.ts";
@@ -58,7 +58,7 @@ import { createRateLimitController, limitProbeSpawn, recordProviderOutFromRateLi
 import { createRolloverController } from "./rollover-controller.ts";
 import { defaultCompletedResults, defaultRunSource, runIdOf, SPAWN_NAME_ENTRY } from "./sessions.ts";
 import { parseTraceFile } from "./traces.ts";
-import { asCtx, asRecord, asRolloverCtx, asString, call, isMain, lastAssistantIn, toExtensionResult, type EventReply, type ExtensionHost, type RolloverCtx } from "./types.ts";
+import { asCtx, asRecord, asRolloverCtx, asString, call, isMain, lastAssistantIn, toExtensionResult, type EventReply, type ExtensionHost, type HostCtx, type RolloverCtx } from "./types.ts";
 
 export { autoClose, CLAIM_BEAT_MS, deliverOwnerInbox, limitProbeSpawn, OWNER_INBOX_POLL_MS, ownerInboxCursorPath, ownerInboxMessage, pendingInboxRecords, pressureTick, recordProviderOutFromRateLimit, spawnSweep, toExtensionResult, type ExtensionHost };
 
@@ -242,6 +242,7 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 	let callsSinceStop = 0;
 	let idleStops = 0;
 	let timer: unknown;
+	let latestSessionCtx: HostCtx | null = null;
 	const calls = new Map<string, number>(); // subagent call budget, by agent id
 	const deferredWrite = new Map<string, Map<string, string | null>>(); // agent id -> files that added deferred findings this turn -> text before the first one (null: new file); judged at that session's own agent_end
 	const pendingRules = new Set<string>(); // repos Main worked in, rules to hand over at the next prompt
@@ -380,6 +381,7 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 		}
 		// Original: proceed only when no agent is set or it is the main session.
 		if (c.hasAgent && c.kind !== "main") return;
+		latestSessionCtx = c;
 		// One live Main session per id (plan 20261103_1146 P2): the first session_start in this
 		// process locks mains/<id>/session.lock for the process lifetime. A second session_start
 		// in the SAME process (omp's /new re-entering) finds its own lock and goes on. Busy means a
@@ -399,18 +401,35 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 		// The Main tick: queue auto-close, then the done-pane sweep — the sweep child starts only
 		// when some pane is recorded (revautoc2: an empty allow-list costs no child, no runner
 		// list, no log line), at session start and every queue.auto_close_min alike.
-		const tick = (): void => {
+		const runIdleWake = (): void => {
+			if (!latestSessionCtx) return;
+			limitWake.idleTick(latestSessionCtx, {
+				relaunched: rollover.isRelaunched(),
+				liveHelpers: () => {
+					const herdr = liveHerdrSubagents(process.env, cfg);
+					if (herdr.length > 0) return herdr;
+					const ledger = liveSubagents(ledgerText(cfg));
+					if (ledger.length === 0) return ledger;
+					const blocked = blockedRecordedHelpers(cfg);
+					return ledger.filter(name => !blocked.includes(name));
+				},
+			});
+		};
+		const tick = (allowIdleWake: boolean): void => {
 			autoClose(cfg);
 			if (Object.keys(readSweepPanes(cfg)).length > 0) {
-				void wakeStuckHelpers(pi, cfg).finally(() => spawnSweep(cfg));
-			}
+				void wakeStuckHelpers(pi, cfg).finally(() => {
+					spawnSweep(cfg);
+					if (allowIdleWake) runIdleWake();
+				});
+			} else if (allowIdleWake) runIdleWake();
 		};
-		tick();
+		tick(false);
 		if (timer) return;
 		const every = cfg.queue.auto_close_min * 60_000;
 		const t: unknown = c.setInterval
-			? c.setInterval(() => tick(), every)
-			: setInterval(() => tick(), every);
+			? c.setInterval(() => tick(true), every)
+			: setInterval(() => tick(true), every);
 		if (t && typeof t === "object" && "unref" in t && typeof t.unref === "function") t.unref();
 		timer = t;
 		// The owner-inbox poll (P3b): Main's session only — this handler returned for every other.
@@ -499,6 +518,7 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 		}
 		rateLimit.onOwnerPrompt();
 		limitWake.cancel();
+		if (!prompt.trimStart().startsWith("main-guard:")) limitWake.onActivity();
 		const d = checkInject({ inject: prompt, agent: "main" }, cfg, process.env.HERDR_ENV === "1" ? "herdr" : null);
 		callsSinceStop = d.state?.callsSinceStop ?? callsSinceStop;
 		idleStops = d.state?.idleStops ?? idleStops;
@@ -517,8 +537,10 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 		pendingRules.clear();
 		const reviewNotes = isMain(ctx) ? pendingReviewNotes.splice(0) : [];
 		const hostPrompt = asRecord(event).systemPrompt;
+		const hasMainRules = typeof hostPrompt === "string" ? hostPrompt.includes(BEGIN_MARK)
+			: Array.isArray(hostPrompt) && hostPrompt.some(part => typeof part === "string" && part.includes(BEGIN_MARK));
 		return {
-			systemPrompt: [...(Array.isArray(hostPrompt) ? hostPrompt : []), mainRules],
+			...(!hasMainRules ? { systemPrompt: [...(Array.isArray(hostPrompt) ? hostPrompt : []), mainRules] } : {}),
 			message: {
 				customType: "main-guard.queue",
 				content: [d.inject, notice, ...reviewNotes, ...rules].filter(Boolean).join("\n\n"),
@@ -566,7 +588,10 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 		let n = 0;
 		if (isSub && !cfg.guards.skip_tools.includes(tool)) n = (calls.get(id) ?? 0) + 1;
 		if (isSub) calls.set(id, n);
-		if (!isSub) callsSinceStop++;
+		if (!isSub) {
+			callsSinceStop++;
+			limitWake.onActivity();
+		}
 		const cwd = c.cwd ?? process.cwd();
 		// Drain (src/core/rollover.ts): while a rollover is pending no new subagent starts; the
 		// running ones finish first. Subagents' own tool calls are unaffected. Main's task calls
@@ -778,6 +803,7 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 		callsSinceStop = d.state?.callsSinceStop ?? 0;
 		idleStops = d.state?.idleStops ?? idleStops;
 		if (d.allow) {
+			if (d.valveOpened) limitWake.onStopValve();
 			recordTurnAnswer(reply);
 			limitWake.arm(asCtx(ctx));
 			notifyHandback(reply, "allowed session_stop");

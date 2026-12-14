@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { CompleteRequest, CompleteResult, LaunchOptions } from "../../core/adapter.ts";
 import type { Config } from "../../core/config.ts";
+import { BEGIN_MARK, renderBlock } from "../../core/agents-md.ts";
 import { readOwnerAnswers, readOwnerMessages } from "../../core/incidents.ts";
 import { mainStartText } from "../../core/main-start.ts";
 import { appendMetric } from "../../core/metrics.ts";
@@ -102,6 +103,39 @@ export function carriedArgs(args: string[]): string[] {
 		}
 		if (valued) i++;
 	}
+	return out;
+}
+
+/** Merge the owner's last append prompt only at the harness boundary, never into carried args. */
+export function withMainRules(args: string[], rules: string): string[] {
+	const out: string[] = [];
+	let owner = "";
+	let insert: number | undefined;
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i] ?? "";
+		if (arg === "--") {
+			insert ??= out.length;
+			out.push(...args.slice(i));
+			break;
+		}
+		const eq = arg.indexOf("=");
+		const flag = eq === -1 ? arg : arg.slice(0, eq);
+		const valued = eq === -1 && takesValue(flag, args[i + 1]);
+		if (flag === "--append-system-prompt") {
+			owner = eq === -1 ? (valued ? args[++i] ?? "" : "") : arg.slice(eq + 1);
+			continue;
+		}
+		if (!arg.startsWith("-")) insert ??= out.length;
+		out.push(arg);
+		if (valued) out.push(args[++i] ?? "");
+	}
+	if (owner && !owner.includes("\n")) {
+		try {
+			if (statSync(owner).isFile()) owner = readFileSync(owner, "utf8");
+		} catch { /* Inline owner text is not a file. */ }
+	}
+	const merged = owner.includes(BEGIN_MARK) ? owner : owner ? `${owner}\n\n${rules}` : rules;
+	out.splice(insert ?? out.length, 0, "--append-system-prompt", merged);
 	return out;
 }
 
@@ -225,7 +259,7 @@ export async function runMainLauncher(args: string[], cfg: Config, opts: LaunchO
 		for (;;) {
 			const started = Date.now();
 			// The env, not a flag: the child inherits it, so an omp started from inside Main stays guarded.
-			const code = await runChild(proxy.cmd, [...proxy.prefix, ...runArgs], {
+			const code = await runChild(proxy.cmd, [...proxy.prefix, ...withMainRules(runArgs, renderBlock(cfg))], {
 				...process.env,
 				[MAIN_ENV]: "1",
 				NEURASTREAM_HARNESS: "omp",

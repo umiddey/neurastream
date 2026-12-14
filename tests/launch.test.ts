@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { LaunchOptions } from "../src/core/adapter.ts";
 import { carriedArgs, runMainLauncher } from "../src/adapters/omp/launch.ts";
+import { renderBlock } from "../src/core/agents-md.ts";
 import { loadConfig } from "../src/core/config.ts";
 import { mainStateDir } from "../src/core/guards.ts";
 import { ownerMessagesFile } from "../src/core/incidents.ts";
@@ -138,10 +139,10 @@ test("a relaunch request starts a second run: the owner's flags, then the handof
 	const runs = runsOf(dir);
 	expect(runs.length).toBe(2);
 	expect(runs.map(r => r.flag)).toEqual(["1", "1"]);
-	expect(runs[0]?.argv).toEqual(["--model", "m", "-r", "old", "hi"]);
-	expect(runs[1]?.argv.slice(0, 2)).toEqual(["--model", "m"]);
-	expect(runs[1]?.argv.length).toBe(3);
-	const handoff = runs[1]?.argv[2] ?? "";
+	expect(runs[0]?.argv).toEqual(["--model", "m", "-r", "old", "--append-system-prompt", renderBlock(cfg), "hi"]);
+	expect(runs[1]?.argv.slice(0, 4)).toEqual(["--model", "m", "--append-system-prompt", renderBlock(cfg)]);
+	expect(runs[1]?.argv.length).toBe(5);
+	const handoff = runs[1]?.argv[4] ?? "";
 	expect(handoff).toContain("Note: continue the parser work");
 	expect(handoff).toContain("Owner away");
 	expect(handoff).toContain("Owner's messages during the rollover (and any unsent draft): half typed");
@@ -149,6 +150,47 @@ test("a relaunch request starts a second run: the owner's flags, then the handof
 	expect(code).toBe(7);
 	expect(existsSync(relaunchPath(mainStateDir(cfg)))).toBe(false);
 }, 60_000);
+
+for (const mode of ["inline", "equal", "file", "last", "marked"]) {
+	test(`owner append prompt (${mode}) survives launch and relaunch without entering carried args`, async () => {
+		const dir = newCase();
+		const file = join(dir, "owner-rules.md");
+		writeFileSync(file, "owner file rules\nsecond line");
+		const rules = renderBlock(cfg);
+		const owner = mode === "file" ? "owner file rules\nsecond line" : mode === "marked" ? `owner\n${rules}` : "owner";
+		const flags = mode === "equal" ? ["--append-system-prompt=owner"]
+			: mode === "last" ? ["--append-system-prompt", "ignored", "--append-system-prompt=owner"]
+			: ["--append-system-prompt", mode === "file" ? file : owner];
+		const args = ["--model", "m", ...flags, "hello"];
+		const original = [...args];
+		const carried = carriedArgs(args);
+		expect(await launch(args, dir, {}, { mainStart: async () => "state" })).toBe(7);
+		expect(args).toEqual(original);
+		expect(carriedArgs(args)).toEqual(carried);
+		if (mode !== "marked") expect(carried.join("\n")).not.toContain(rules);
+		const merged = mode === "marked" ? owner : `${owner}\n\n${rules}`;
+		const runs = runsOf(dir);
+		expect(runs[0]?.argv).toEqual(["--model", "m", "--append-system-prompt", merged, "hello"]);
+		expect(runs[1]?.argv.slice(0, 4)).toEqual(["--model", "m", "--append-system-prompt", merged]);
+		expect(runs[1]?.argv).toHaveLength(5);
+	});
+}
+
+for (const args of [
+	["--model", "m", "--", "--append-system-prompt", "literal"],
+	["hello", "--append-system-prompt=owner"],
+	["--system-prompt", "--append-system-prompt", "hello"],
+]) {
+	test(`rules precede positionals/separator and preserve flag values: ${args.join(" ")}`, async () => {
+		const dir = newCase();
+		writeFileSync(join(dir, "mark"), "");
+		expect(await launch(args, dir)).toBe(7);
+		const expected = args[0] === "hello"
+			? ["--append-system-prompt", `owner\n\n${renderBlock(cfg)}`, "hello"]
+			: [args[0]!, args[1]!, "--append-system-prompt", renderBlock(cfg), ...args.slice(2)];
+		expect(runsOf(dir)[0]?.argv).toEqual(expected);
+	});
+}
 
 test("owner messages typed during a pending relaunch all reach the second run, in order", async () => {
 	const dir = newCase();
@@ -201,7 +243,7 @@ test("a handoff over 100000 bytes goes to a file and the argument points at it",
 	const code = await launch([], dir, { FAKE_NOTE_TEXT: "n".repeat(120_000) });
 	const runs = runsOf(dir);
 	expect(runs.length).toBe(2);
-	const arg = runs[1]?.argv[0] ?? "";
+	const arg = runs[1]?.argv.at(-1) ?? "";
 	const file = join(dirname(NOTE), `${basename(NOTE, ".md")}.handoff.md`);
 	expect(arg).toBe(`Read ${file} first: it is the handoff from your previous session (too long for one message).`);
 	expect(readFileSync(file, "utf8").length).toBeGreaterThan(100_000);
@@ -322,7 +364,7 @@ test("an interrupted rollover older than an hour is left alone: the run starts p
 	utimesSync(relaunchPath(mainStateDir(cfg)), old, old);
 	writeFileSync(join(dir, "mark"), "");
 	const code = await launch([], dir);
-	expect(runsOf(dir)[0]?.argv).toEqual([]);
+	expect(runsOf(dir)[0]?.argv).toEqual(["--append-system-prompt", renderBlock(cfg)]);
 	expect(existsSync(relaunchPath(mainStateDir(cfg)))).toBe(true);
 	expect(code).toBe(7);
 }, 60_000);
@@ -332,7 +374,7 @@ test("an unreadable interrupted request is left alone: the run starts plain", as
 	writeFileSync(relaunchPath(mainStateDir(cfg)), "{not json");
 	writeFileSync(join(dir, "mark"), "");
 	const code = await launch([], dir);
-	expect(runsOf(dir)[0]?.argv).toEqual([]);
+	expect(runsOf(dir)[0]?.argv).toEqual(["--append-system-prompt", renderBlock(cfg)]);
 	expect(existsSync(relaunchPath(mainStateDir(cfg)))).toBe(true);
 	expect(code).toBe(7);
 });
@@ -347,7 +389,7 @@ test("a fresh launcher with a positional message does not continue an interrupte
 	utimesSync(relaunchPath(mainStateDir(cfg)), past, past);
 	writeFileSync(join(dir, "mark"), "");
 	const code = await launch(["hello"], dir);
-	expect(runsOf(dir)[0]?.argv).toEqual(["hello"]);
+	expect(runsOf(dir)[0]?.argv).toEqual(["--append-system-prompt", renderBlock(cfg), "hello"]);
 	expect(existsSync(relaunchPath(mainStateDir(cfg)))).toBe(true);
 	expect(code).toBe(7);
 }, 60_000);
@@ -376,7 +418,7 @@ test("(b) a legacy relaunch older than since is ignored and left in place", asyn
 	utimesSync(LEGACY_RELAUNCH, old, old);
 	writeFileSync(join(dir, "mark"), "");
 	const code = await launch([], dir);
-	expect(runsOf(dir)[0]?.argv).toEqual([]);
+	expect(runsOf(dir)[0]?.argv).toEqual(["--append-system-prompt", renderBlock(cfg)]);
 	expect(existsSync(LEGACY_RELAUNCH)).toBe(true);
 	expect(code).toBe(7);
 }, 60_000);
@@ -446,7 +488,7 @@ test("(f) a non-main launcher never reads the legacy file", async () => {
 	process.env.NEURASTREAM_MAIN_ID = "worker-a";
 	try {
 		const code = await launch(["--name", "worker-a"], dir);
-		expect(runsOf(dir)[0]?.argv).toEqual([]);
+		expect(runsOf(dir)[0]?.argv).toEqual(["--append-system-prompt", renderBlock(cfg)]);
 		expect(existsSync(LEGACY_RELAUNCH)).toBe(true);
 		expect(code).toBe(7);
 	} finally {

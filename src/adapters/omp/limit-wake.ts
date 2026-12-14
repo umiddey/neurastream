@@ -5,6 +5,7 @@
 
 import type { Config } from "../../core/config.ts";
 import { log, nextLimitResetMs, openQueue } from "../../core/guards.ts";
+import { readLimitState } from "../../core/limit-probe.ts";
 import { LIMIT_WAKE_TEXT } from "../shared.ts";
 import { LIMIT_TICK_MS } from "./rate-limit-controller.ts";
 import type { ExtensionHost, HostCtx } from "./types.ts";
@@ -14,6 +15,10 @@ export interface LimitWake {
 	arm(c: HostCtx): void;
 	/** An owner prompt, or a reset of the adapter, drops the wake. */
 	cancel(): void;
+	/** Reuse Main's queue interval, bounded until genuine activity occurs. */
+	idleTick(ctx: HostCtx, deps: { relaunched: boolean; liveHelpers: () => string[] }): void;
+	onActivity(): void;
+	onStopValve(): void;
 }
 
 /** Plans still open; none when the queue cannot be read (logged: the stop path reports that itself). */
@@ -31,6 +36,8 @@ export function createLimitWake(pi: ExtensionHost, getCfg: () => Config): LimitW
 	// the window, because the terminal hand-back zeroes mainCalls right after session_stop.
 	let wakeAt: number | null = null;
 	let tick: NodeJS.Timeout | null = null;
+	let idleWakes = 0;
+	let stopValveOpen = false;
 
 	const cancel = (): void => {
 		wakeAt = null;
@@ -64,5 +71,22 @@ export function createLimitWake(pi: ExtensionHost, getCfg: () => Config): LimitW
 			tick = t as NodeJS.Timeout;
 		},
 		cancel,
+		idleTick(ctx, deps) {
+			const cfg = getCfg();
+			if (deps.relaunched || stopValveOpen || cfg.guards.idle_stops <= 0 || idleWakes >= cfg.guards.idle_stops
+				|| ctx.isIdle?.() !== true || ctx.hasPendingMessages?.() === true || (ctx.runningJobs?.().length ?? 0) > 0
+				|| wakeAt !== null || readLimitState(cfg) !== null || nextLimitResetMs(cfg, Date.now()) !== null
+				|| openPlans(cfg).length === 0 || deps.liveHelpers().length > 0) return;
+			idleWakes++;
+			log(cfg.paths.guard_log, "IDLE-WAKE sent: idle Main with open plans and no live helper");
+			pi.sendUserMessage("main-guard: you are idle with open unblocked plan(s) and no live helper — check the queue and continue.");
+		},
+		onActivity() {
+			idleWakes = 0;
+			stopValveOpen = false;
+		},
+		onStopValve() {
+			stopValveOpen = true;
+		},
 	};
 }

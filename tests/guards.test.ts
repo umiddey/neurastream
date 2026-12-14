@@ -12,11 +12,11 @@ import { dirname, join } from "node:path";
 import { existsSync, utimesSync } from "node:fs";
 import { helpText } from "../src/cli/dispatch.ts";
 import type { Run, RunSource, ToolEvent } from "../src/core/adapter.ts";
-import { CANCEL_TODO, MAIN_PLAN_FILE, checkTool, planGate, reviewHash } from "../src/core/guards.ts";
+import { CANCEL_TODO, MAIN_PLAN_FILE, checkStop, checkTool, planGate, reviewHash, writeWindow } from "../src/core/guards.ts";
 import { autoClose } from "../src/adapters/omp/index.ts";
 import { ompRunSource, SPAWN_NAME_ENTRY } from "../src/adapters/omp/sessions.ts";
 import { readSweepPanes, recordSweepPane, sweepPanesFile } from "../src/core/spawn-panes.ts";
-import { lastCloseResult, protectedHit, touchedPaths } from "../src/core/queue/lib.ts";
+import { closeLog, lastCloseResult, protectedHit, touchedPaths } from "../src/core/queue/lib.ts";
 import { loadConfig } from "../src/core/config.ts";
 import { recordPagePlan } from "../src/core/plan-approval.ts";
 
@@ -34,6 +34,7 @@ const UNLOCK = join(AGENT, ".guard-unlock");
 
 interface Decision {
 	allow: boolean;
+	valveOpened?: boolean;
 	reason: string;
 	inject?: string;
 	restore?: { path: string; text: string | null };
@@ -547,21 +548,27 @@ test("inject: the guard's own stop continuation keeps the idle streak (no endles
 test("stop: keep working while the queue is open; live sub or idle stops allow; sub stop always allowed", () => {
 	fresh();
 	const stop = (p: Record<string, unknown>) => guardCli("stop", p);
-	expect(stop({ agent: "sub", callsSinceStop: 0, idleStops: 0, ledgerText: "" }).code).toBe(0);
+	expect(stop({ agent: "sub", callsSinceStop: 0, idleStops: 0, ledgerText: "" }).d.valveOpened).toBeUndefined();
 	const live = stop({ agent: "main", callsSinceStop: 5, idleStops: 0, ledgerText: "MAIN x RUNNING\nSUB w1 RUNNING zai/glm 3m idle 0 $0.01\n" });
 	expect(live.code).toBe(0);
+	expect(live.d.valveOpened).toBeUndefined();
 	// a stop with zero tool calls since the last one counts toward the idle streak
 	const idleStop = stop({ agent: "main", callsSinceStop: 0, idleStops: 0, ledgerText: "" });
 	expect(idleStop.code).toBe(2);
+	expect(idleStop.d.valveOpened).toBeUndefined();
 	expect(idleStop.d.reason).toContain("keep working while the queue has items");
 	expect(idleStop.d.state).toEqual({ callsSinceStop: 0, idleStops: 1 });
 	// tool calls between stops reset the streak (original rule)
 	const reset = stop({ agent: "main", callsSinceStop: 5, idleStops: 2, ledgerText: "" });
 	expect(reset.code).toBe(2);
 	expect(reset.d.state).toEqual({ callsSinceStop: 0, idleStops: 0 });
-	expect(stop({ agent: "main", callsSinceStop: 0, idleStops: 3, ledgerText: "" }).code).toBe(0);
+	const released = stop({ agent: "main", callsSinceStop: 0, idleStops: 3, ledgerText: "" });
+	expect(released.code).toBe(0);
+	expect(released.d.valveOpened).toBe(true);
 	writeFileSync(join(AGENT, "INDEX.md"), "");
-	expect(stop({ agent: "main", callsSinceStop: 1, idleStops: 0, ledgerText: "" }).code).toBe(0);
+	const empty = stop({ agent: "main", callsSinceStop: 1, idleStops: 0, ledgerText: "" });
+	expect(empty.code).toBe(0);
+	expect(empty.d.valveOpened).toBeUndefined();
 });
 
 // 20261031_2320 P2: the landed lock had no idle-stop valve — 0.2.60 froze Main's chat input on
@@ -615,6 +622,16 @@ test("stop valve: the landed lock lets Main out after idle_stops empty stops; a 
 		expect(second.d.reason).toContain("1 idle stop attempt left");
 		const third = stop(0, 2);
 		expect(third.code).toBe(0);
+		expect(third.d.valveOpened).toBe(true);
+		expect(first.d.valveOpened).toBeUndefined();
+		cfg.guards.idle_stops = 1;
+		const event = { agent: "main" as const, callsSinceStop: 0, idleStops: 0, ledgerText: "unrelated RUNNING idle 0m" };
+		expect(checkStop(event, cfg).valveOpened).toBe(true);
+		// The CLI exposes the same authoritative landed-lock release, even with a live helper.
+		const configPath = join(HOME, ".config/neurastream/config.yml");
+		writeFileSync(configPath, readFileSync(configPath, "utf8").replace("guards:\n", "guards:\n  idle_stops: 1\n"));
+		expect(guardCli("stop", event).d.valveOpened).toBe(true);
+		writeFileSync(configPath, readFileSync(configPath, "utf8").replace("  idle_stops: 1\n", ""));
 		// a stop with tool calls in between resets the streak and blocks again
 		const busy = stop(5, 0);
 		expect(busy.code).toBe(2);
@@ -624,6 +641,30 @@ test("stop valve: the landed lock lets Main out after idle_stops empty stops; a 
 		if (closeBin === undefined) delete process.env.QUEUE_CLOSE_BIN;
 		else process.env.QUEUE_CLOSE_BIN = closeBin;
 	}
+});
+
+test("only the two idle-stop valves mark an allow, never ordinary allows or blocks", () => {
+	fresh();
+	const cfg = loadConfig({ home: HOME, env: {} });
+	cfg.guards.idle_stops = 1;
+	const e = { agent: "main" as const, callsSinceStop: 0, idleStops: 0, ledgerText: "" };
+	expect(checkStop(e, cfg).valveOpened).toBe(true);
+	expect(checkStop({ ...e, callsSinceStop: 1 }, cfg).valveOpened).toBeUndefined();
+	expect(checkStop({ ...e, ledgerText: "worker RUNNING idle 0m" }, cfg).valveOpened).toBeUndefined();
+	expect(checkStop({ ...e, agent: "sub" }, cfg).valveOpened).toBeUndefined();
+	writeWindow({ used: [], windowStart: 0, mainCalls: cfg.guards.main_max_calls, mainCallsStart: Math.floor(Date.now() / 1000) }, cfg.paths);
+	const capped = checkStop(e, cfg);
+	expect(capped.allow).toBe(true);
+	expect(capped.valveOpened).toBeUndefined();
+	expect(guardCli("stop", e).d.valveOpened).toBeUndefined();
+	writeWindow({ used: [], windowStart: 0, mainCalls: 0 }, cfg.paths);
+	writeFileSync(join(AGENT, "INDEX.md"), "");
+	expect(checkStop(e, cfg).valveOpened).toBeUndefined();
+	// A seeded close failure avoids running a close command for this decision-only proof.
+	writeFileSync(PLAN, TOY_PLAN.replace("- [ ] P1", "- [x] P1").replace("Branch: feat/toy", ""));
+	writeFileSync(join(AGENT, "INDEX.md"), `${PLAN}\n`);
+	writeFileSync(closeLog(PLAN, cfg.paths), "queue-close: REFUSED done check failed\n");
+	expect(checkStop({ ...e, ledgerText: "unrelated RUNNING idle 0m" }, cfg).valveOpened).toBe(true);
 });
 
 test("guard CLI surface: unknown event and bad JSON exit 2", () => {

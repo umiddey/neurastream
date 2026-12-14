@@ -227,7 +227,7 @@ export function checkStop(e: StopEvent, cfg: Config): Decision {
 			state.callsSinceStop = 0;
 			if (state.idleStops >= cfg.guards.idle_stops) {
 				log(cfg.paths.guard_log, `ALLOW stop after ${state.idleStops} idle stop attempts; locked: ${unworked.map(s => s.file).join(", ")}`);
-				return { allow: true, reason: "", state: { callsSinceStop: 0, idleStops: 0 } };
+				return { allow: true, reason: "", state: { callsSinceStop: 0, idleStops: 0 }, valveOpened: true };
 			}
 			const left = cfg.guards.idle_stops - state.idleStops;
 			log(cfg.paths.guard_log, `BLOCK stop: landed but not closed: ${unworked.map(s => s.file).join(", ")}`);
@@ -251,7 +251,7 @@ export function checkStop(e: StopEvent, cfg: Config): Decision {
 	state.callsSinceStop = 0;
 	if (state.idleStops >= cfg.guards.idle_stops) {
 		log(cfg.paths.guard_log, `ALLOW stop after ${state.idleStops} idle stop attempts; open: ${open.join(" | ")}`);
-		return { allow: true, reason: "", state: { callsSinceStop: 0, idleStops: 0 } };
+		return { allow: true, reason: "", state: { callsSinceStop: 0, idleStops: 0 }, valveOpened: true };
 	}
 	// P5b (plan 20261031_1207): the refusal repeats on every blocked stop; name the first 10 only.
 	const listed = open.slice(0, q.SUMMARY_CAP);
