@@ -146,12 +146,12 @@ brief:
   path_prefixes: ["$HOME/"]
   method_read: ""  # text of the missing-method line
   heavy_path: "heavy-run"  # text of the missing-heavy-run line
-  repo_rules: []   # optional repo-specific lint rules; each fires when `match` (regex, whole brief) hits and the body lacks `require`:
-  # - match: 'legacy-api'            # trigger anywhere in the brief (case-insensitive)
+  repo_rules: []   # optional repo-specific lint rules; each fires when `match` (regex, bounded task words on the title line or in ## Goal) hits and the body lacks `require`:
+  # - match: 'test-map|obligation|gateforge check|coverage'  # task words, word-bounded, on the title line or in Goal; a `- map:` line in Goal never fires
   #   first: 'Refactor'              # optional: also require this on the title line
   #   unless: 'plan only|read-only'  # optional: skip when the title matches this
-  #   require: 'regression test'     # the brief must contain this when the rule fires
-  #   message: 'legacy-api work must name its regression test'
+  #   require: 'regression test'     # the brief must contain this anywhere when the rule fires
+  #   message: 'coverage work must name its Gate-before line and before->after count'
 
 oc:
   model_prefix: "opencode/"
