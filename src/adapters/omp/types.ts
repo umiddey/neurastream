@@ -20,6 +20,9 @@ export interface HostCtx {
 	cwd?: string;
 	setInterval?: (cb: () => void, ms: number) => unknown;
 	spawnLimitProbe?: () => void;
+	isIdle?: () => boolean;
+	hasPendingMessages?: () => boolean;
+	runningJobs?: () => string[];
 }
 
 /** The last assistant message of an omp event's `messages` array, as the adapter needs it: its
@@ -84,6 +87,12 @@ export function lastAssistantIn(messages: unknown): EventReply | null {
 	return null;
 }
 
+/** Both context views read the same live snapshot, preserving the host method's receiver. */
+function readRunningJobs(r: Record<string, unknown>): string[] {
+	const running = asRecord(call(r, "getAsyncJobSnapshot")).running;
+	return Array.isArray(running) ? running.map(j => asString(asRecord(j).label, "job")) : [];
+}
+
 export function asCtx(v: unknown): HostCtx {
 	const r = asRecord(v);
 	// The agent envelope only ever carries kind/id strings (original extensions read just those);
@@ -107,6 +116,9 @@ export function asCtx(v: unknown): HostCtx {
 	// Harness-injected probe spawner (tests); the default starts the niced probe child.
 	const probe = r.spawnLimitProbe as (() => void) | undefined;
 	if (typeof probe === "function") out.spawnLimitProbe = probe;
+	if (typeof r.isIdle === "function") out.isIdle = () => call(r, "isIdle") === true;
+	if (typeof r.hasPendingMessages === "function") out.hasPendingMessages = () => call(r, "hasPendingMessages") === true;
+	if (typeof r.getAsyncJobSnapshot === "function") out.runningJobs = () => readRunningJobs(r);
 	return out;
 }
 
@@ -119,10 +131,7 @@ export function asRolloverCtx(v: unknown): RolloverCtx | null {
 	return {
 		sessionId,
 		sessionFile,
-		runningJobs: () => {
-			const running = asRecord(call(r, "getAsyncJobSnapshot")).running;
-			return Array.isArray(running) ? running.map(j => asString(asRecord(j).label, "job")) : [];
-		},
+		runningJobs: () => readRunningJobs(r),
 		notify: message => call(asRecord(r.ui), "notify", [message]),
 		draft: () => {
 			const text = call(asRecord(r.ui), "getEditorText");

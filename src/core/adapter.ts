@@ -155,6 +155,8 @@ export interface Decision {
 	restore?: { path: string; text: string | null }; // null: the file did not exist before; delete it
 	/** Next keep-working counters for the caller to feed back into later StopEvents. */
 	state?: { callsSinceStop: number; idleStops: number };
+	/** An idle-stop valve released Main; suppress automatic idle wakes until real activity. */
+	valveOpened?: boolean;
 }
 
 export interface ToolEvent {

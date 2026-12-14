@@ -12,6 +12,8 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { CANCEL_TODO } from "../src/core/guards.ts";
+import { loadConfig } from "../src/core/config.ts";
+import { closeLog } from "../src/core/queue/lib.ts";
 
 // The port under test is the checkout these tests ship in (worktree-safe: never a hardcoded path).
 const REPO = dirname(dirname(import.meta.path));
@@ -427,6 +429,118 @@ console.log(JSON.stringify(out));
 	expect(reasonOf(out[4])).toContain("keep working while the queue has items");
 	expect(out[5]).toBeUndefined(); // third idle stop in a row passes
 });
+
+test("idle tick respects the landed-lock valve through helper completion and machine continuations", () => {
+	fresh();
+	const config = join(HOME, ".config/neurastream/config.yml");
+	writeFileSync(config, readFileSync(config, "utf8").replace("guards:\n", "guards:\n  idle_stops: 1\n"));
+	writeFileSync(PLAN, TOY_PLAN.replace("- [ ] P1", "- [x] P1").replace("Branch: feat/toy", ""));
+	const cfg = loadConfig({ home: HOME, env: {} });
+	writeFileSync(closeLog(PLAN, cfg.paths), "queue-close: REFUSED done check failed\n");
+	writeFileSync(join(HOME, "close-stub"), "#!/bin/sh\nexit 1\n");
+	chmodSync(join(HOME, "close-stub"), 0o755);
+	writeFileSync(LEDGER_OUT, "unrelated RUNNING idle 0m\n");
+	const out = adapterRun(`
+const h = {}, sent = [], ticks = new Map();
+// Runtime-built child exercises adapter loading with sandbox HOME; static parent import cannot do that.
+const mod = await import(${JSON.stringify(ADAPTER)});
+mod.default({ on: (ev, cb) => { h[ev] = cb; }, registerCommand() {}, sendUserMessage(m) { sent.push(m); }, sendMessage() {} });
+const ctx = { ...${MAIN_CTX}, isIdle: () => true, setInterval: (cb, ms) => { ticks.set(ms, cb); return 1; } };
+await h.session_start({}, ctx);
+const out = [[...sent]];
+out.push(await h.session_stop({}, ctx));
+import * as fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(LEDGER_OUT)}, "");
+ticks.get(15 * 60000)();
+out.push([...sent]);
+await h.before_agent_start({ prompt: "main-guard: continue the queue" }, ctx);
+ticks.get(15 * 60000)();
+out.push([...sent]);
+await h.before_agent_start({ prompt: "owner asks to continue" }, ctx);
+ticks.get(15 * 60000)();
+out.push([...sent]);
+console.log(JSON.stringify(out));
+`);
+	expect(out[0]).toEqual([]); // t=0 never wakes
+	expect(out[1]).toBeUndefined(); // landed valve opens despite unrelated live helper
+	expect(out[2]).toEqual([]);
+	expect(out[3]).toEqual([]);
+	expect(out[4]).toEqual([expect.stringContaining("main-guard: you are idle")]);
+});
+
+test("ordinary idle interval wakes once; continuations and sub tools do not reset, Main tools do", () => {
+	fresh();
+	const config = join(HOME, ".config/neurastream/config.yml");
+	writeFileSync(config, readFileSync(config, "utf8").replace("guards:\n", "guards:\n  idle_stops: 1\n"));
+	const out = adapterRun(`
+const h = {}, sent = [], ticks = new Map();
+// Runtime-built child exercises adapter loading with sandbox HOME; static parent import cannot do that.
+const mod = await import(${JSON.stringify(ADAPTER)});
+mod.default({ on: (ev, cb) => { h[ev] = cb; }, registerCommand() {}, sendUserMessage(m) { sent.push(m); }, sendMessage() {} });
+let idle = false;
+const ctx = { ...${MAIN_CTX}, isIdle: () => idle, setInterval: (cb, ms) => { ticks.set(ms, cb); return 1; } };
+await h.session_start({}, ctx);
+const out = [[...sent]];
+ticks.get(15 * 60000)();
+out.push([...sent]);
+idle = true;
+ticks.get(15 * 60000)();
+out.push([...sent]);
+await h.before_agent_start({ prompt: "main-guard: continue" }, ctx);
+await h.tool_call({ toolName: "read", input: { path: ${JSON.stringify(join(TOY, "src/a.ts"))} } }, ${SUB_CTX});
+ticks.get(15 * 60000)();
+out.push([...sent]);
+await h.tool_call({ toolName: "read", input: { path: ${JSON.stringify(join(TOY, "src/a.ts"))} } }, ctx);
+ticks.get(15 * 60000)();
+out.push([...sent]);
+console.log(JSON.stringify(out));
+`);
+	expect(out[0]).toEqual([]);
+	expect(out[1]).toEqual([]);
+	expect(out[2]).toEqual([expect.stringContaining("main-guard: you are idle")]);
+	expect(out[3]).toEqual(out[2]);
+	expect(out[4]).toEqual([expect.stringContaining("main-guard: you are idle"), expect.stringContaining("main-guard: you are idle")]);
+});
+
+for (const mode of ["herdr-working", "ledger-empty", "ledger-working", "ledger-blocked"]) {
+	test(`idle helper lookup short-circuits: ${mode}`, () => {
+		fresh();
+		const config = join(HOME, ".config/neurastream/config.yml");
+		const ledgerCalls = join(HOME, "ledger-calls");
+		const herdrCalls = join(HOME, "herdr-calls");
+		const herdr = join(HOME, "herdr");
+		writeFileSync(herdr, `#!/bin/sh\necho call >> "${herdrCalls}"\necho '{"result":{"agents":[{"pane_id":"p1","name":"helper","agent_status":"${mode === "herdr-working" ? "working" : "blocked"}"}]}}'\n`);
+		chmodSync(herdr, 0o755);
+		writeFileSync(join(STATE, "staffing.json"), JSON.stringify({ [PLAN]: { names: ["helper"], at: 1 } }));
+		writeFileSync(LEDGER_OUT, mode.startsWith("ledger-") && mode !== "ledger-empty" ? "helper RUNNING idle 0m\n" : "");
+		writeFileSync(config, readFileSync(config, "utf8").replace(`ledger_command: "cat ${LEDGER_OUT}"`, `ledger_command: "echo call >> ${ledgerCalls}; cat ${LEDGER_OUT}"`));
+		const out = adapterRun(`
+import * as fs from "node:fs";
+import { spyOn } from "bun:test";
+// Isolate unrelated sweep work; exercise the real synchronous helper lookups and subprocesses.
+const ac = await import(${JSON.stringify(join(REPO, "src/adapters/omp/auto-close.ts"))}); // child sandbox module boundary
+spyOn(ac, "wakeStuckHelpers").mockResolvedValue(undefined);
+spyOn(ac, "spawnSweep").mockImplementation(() => {});
+const { recordSweepPane } = await import(${JSON.stringify(join(REPO, "src/core/spawn-panes.ts"))}); // child sandbox module boundary
+const { loadConfig } = await import(${JSON.stringify(join(REPO, "src/core/config.ts"))}); // child sandbox module boundary
+if (${JSON.stringify(mode)} !== "ledger-working") recordSweepPane(loadConfig(), "p1", "helper", 1);
+const h = {}, sent = [], ticks = new Map();
+const mod = await import(${JSON.stringify(ADAPTER)}); // adapter must load in the child sandbox, not the parent
+mod.default({ on: (ev, cb) => { h[ev] = cb; }, registerCommand() {}, sendUserMessage(m) { sent.push(m); }, sendMessage() {} });
+const ctx = { ...${MAIN_CTX}, isIdle: () => true, setInterval: (cb, ms) => { ticks.set(ms, cb); return 1; } };
+await h.session_start({}, ctx);
+await Promise.resolve(); // finish t=0 sweep
+fs.writeFileSync(${JSON.stringify(ledgerCalls)}, "");
+fs.writeFileSync(${JSON.stringify(herdrCalls)}, "");
+ticks.get(15 * 60000)();
+await Promise.resolve(); // idle wake runs after the sweep's finally
+console.log(JSON.stringify([sent, fs.readFileSync(${JSON.stringify(ledgerCalls)}, "utf8"), fs.readFileSync(${JSON.stringify(herdrCalls)}, "utf8")]));
+`, { ...envFor(), HERDR_ENV: "1", HERDR_BIN_PATH: herdr, PATH: `${HOME}:${process.env.PATH}` });
+		expect(out[0]).toEqual(mode === "ledger-empty" || mode === "ledger-blocked" ? [expect.stringContaining("main-guard: you are idle")] : []);
+		expect(out[1]).toBe(mode === "herdr-working" ? "" : "call\n");
+		expect(out[2]).toBe(mode === "ledger-blocked" ? "call\ncall\n" : "call\n");
+	});
+}
 
 test("a working herdr helper staffed on a plan keeps Main's stop allowed (I-20261211-1)", () => {
 	fresh();

@@ -3,13 +3,15 @@
 // leaving it parked until the owner speaks. The tick is a snapshot taken at arm time: it never
 // re-reads the window, because the terminal hand-back zeroes mainCalls after session_stop.
 import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLimitWake } from "../src/adapters/omp/limit-wake.ts";
-import type { ExtensionHost, HostCtx } from "../src/adapters/omp/types.ts";
+import { asCtx, asRolloverCtx, type ExtensionHost, type HostCtx } from "../src/adapters/omp/types.ts";
 import { type Config, loadConfig } from "../src/core/config.ts";
-import { mainCallsResetMs, readWindow, writeWindow } from "../src/core/guards.ts";
+import { mainCallsResetMs, openQueue, readWindow, writeWindow } from "../src/core/guards.ts";
+import { isOwnerProse } from "../src/core/guards/state.ts";
+import { ownerText } from "../src/core/rollover.ts";
 
 const roots: string[] = [];
 const originalQueueEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith("QUEUE_")));
@@ -53,11 +55,13 @@ beforeEach(() => {
 	agent = join(root, "agent");
 	repo = join(root, "repo");
 	const state = join(root, "state");
-	for (const d of [agent, state, repo, join(root, ".config/neurastream")]) mkdirSync(d, { recursive: true });
+	for (const d of [agent, join(agent, "blockers"), state, repo, join(root, ".config/neurastream")]) mkdirSync(d, { recursive: true });
+	copyFileSync(join(import.meta.dir, "../blockers/no-push"), join(agent, "blockers/no-push"));
+	chmodSync(join(agent, "blockers/no-push"), 0o755);
 	plan = join(repo, "plan.md");
 	writeFileSync(
 		plan,
-		`# Open\n\nWorktree: ${repo}\nBranch: fix/test\n\n## Goal\n- Test.\n\n## Forbidden\n- None.\n\n## Blockers\n- no-push\n\n## Phases\n- [ ] P1 test — verify: \`true\`\n\n## Done check\n\`true\`\n\n## Progress\nStatus: open\n- Started.\n`,
+		`# Open\n\nWorktree: ${repo}\nBranch: fix/test\n\n## Goal\n- Test.\n\n## Forbidden\n- None.\n\n## Blockers\n- no-push\n\n## Phases\n- [ ] P1 test — verify: \`true\`\n\n## Done check\n\`true\`\n\n## Reuse\n- new: none — checked: plan.md:1 — reuse: existing plan fixture\n\n## Progress\nStatus: open\n- Started.\n`,
 	);
 	writeFileSync(join(agent, "INDEX.md"), `${plan}\n`);
 	writeFileSync(join(agent, "CANCELLED.md"), "");
@@ -159,4 +163,86 @@ test("owner prompt cancels: a fire after cancel sends nothing", () => {
 	now = (S + 900) * 1000;
 	fire();
 	expect(sent).toEqual([]);
+});
+
+test("idle wakes are bounded across cancellation; only activity clears the streak and stop valve", () => {
+	cfg.guards.idle_stops = 2;
+	const wake = createLimitWake(pi, () => cfg);
+	const idle = { ...ctx, isIdle: () => true };
+	const deps = { relaunched: false, liveHelpers: () => [] };
+	wake.idleTick(idle, deps);
+	expect(sent).toHaveLength(1);
+	expect(sent[0]).toContain("main-guard: you are idle with open unblocked plan(s)");
+	expect(isOwnerProse(sent[0]!)).toBe(false);
+	expect(ownerText(sent[0]!)).toBeUndefined();
+	wake.cancel();
+	wake.idleTick(idle, deps);
+	wake.cancel();
+	wake.idleTick(idle, deps);
+	expect(sent).toHaveLength(2);
+	expect(readFileSync(cfg.paths.guard_log, "utf8").match(/IDLE-WAKE sent/g)).toHaveLength(2);
+	wake.onActivity();
+	wake.idleTick(idle, deps);
+	expect(sent).toHaveLength(3);
+	wake.onStopValve();
+	wake.cancel();
+	wake.idleTick(idle, deps);
+	expect(sent).toHaveLength(3);
+	wake.onActivity();
+	wake.idleTick(idle, deps);
+	expect(sent).toHaveLength(4);
+	expect(installs).toBe(0);
+});
+
+for (const suppression of ["busy", "absent", "pending", "jobs", "helpers", "rate", "armed", "calls", "edits", "relaunch", "valve", "disabled", "empty", "waiting"]) {
+	test(`idle wake suppression: ${suppression}`, () => {
+		cfg.guards.idle_stops = 2;
+		const wake = createLimitWake(pi, () => cfg);
+		const idle: HostCtx = { ...ctx, isIdle: () => true };
+		let helperReads = 0;
+		const deps = { relaunched: suppression === "relaunch", liveHelpers: () => { helperReads++; return suppression === "helpers" ? ["helper"] : []; } };
+		if (suppression === "busy") idle.isIdle = () => false;
+		if (suppression === "absent") delete idle.isIdle;
+		if (suppression === "pending") idle.hasPendingMessages = () => true;
+		if (suppression === "jobs") idle.runningJobs = () => ["async"];
+		if (suppression === "rate") writeFileSync(join(cfg.paths.queue_state, "main-limit.json"), "{}");
+		if (suppression === "calls" || suppression === "armed") {
+			writeWindow({ used: [], windowStart: 0, mainCalls: 3, mainCallsStart: S }, cfg.paths);
+			if (suppression === "armed") {
+				wake.arm(ctx);
+				writeWindow({ used: [], windowStart: 0, mainCalls: 0 }, cfg.paths);
+			}
+		}
+		if (suppression === "edits") writeWindow({ used: ["a", "b", "c", "d", "e"], windowStart: T0, mainCalls: 0 }, cfg.paths);
+		if (suppression === "valve") wake.onStopValve();
+		if (suppression === "disabled") cfg.guards.idle_stops = 0;
+		if (suppression === "empty") writeFileSync(join(agent, "INDEX.md"), "");
+		if (suppression === "waiting") {
+			writeFileSync(plan, readFileSync(plan, "utf8") + "\nWAITING on owner: approval — blocked: launch — why you: owner choice\n");
+			expect(openQueue(cfg.paths, cfg.review.agents)).toEqual([]);
+		}
+		wake.idleTick(idle, deps);
+		expect(sent).toEqual([]);
+		expect(helperReads).toBe(suppression === "helpers" ? 1 : 0);
+		wake.cancel();
+	});
+}
+
+test("host idle and async-job methods preserve their receiver without a sessionManager", () => {
+	const raw = {
+		idle: true,
+		isIdle() { return this.idle; },
+		hasPendingMessages() { return !this.idle; },
+		getAsyncJobSnapshot() { return { running: this.idle ? [{ label: "worker" }, {}] : [] }; },
+	};
+	const c = asCtx(raw);
+	expect(c.isIdle?.()).toBe(true);
+	expect(c.hasPendingMessages?.()).toBe(false);
+	expect(c.runningJobs?.()).toEqual(["worker", "job"]);
+	const rc = asRolloverCtx({ ...raw, sessionManager: { getSessionId: () => "s", getSessionFile: () => "f" } });
+	expect(rc?.runningJobs()).toEqual(c.runningJobs?.());
+	raw.idle = false;
+	expect(c.isIdle?.()).toBe(false);
+	expect(c.runningJobs?.()).toEqual([]);
+	expect(asCtx({ isIdle: true, hasPendingMessages: true, getAsyncJobSnapshot: [] }).isIdle).toBeUndefined();
 });

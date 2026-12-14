@@ -158,6 +158,12 @@ test("Main mode: the Main rules join the systemPrompt once, after the host's par
 		const main = { agent: { kind: "main", id: "main" }, cwd: TMP };
 		const result = (await onStart({ prompt: "hello", systemPrompt: ["host rules"] }, main)) as { systemPrompt?: string[] };
 		expect(result.systemPrompt).toEqual(["host rules", renderBlock(loadConfig({ home: TMP }))]);
+		const rules = renderBlock(loadConfig({ home: TMP }));
+		const injected = await onStart({ prompt: "hello", systemPrompt: ["host rules", rules] }, main) as { message: { customType: string } };
+		expect("systemPrompt" in injected).toBe(false);
+		expect(injected.message.customType).toBe("main-guard.queue");
+		const stringPrompt = await onStart({ prompt: "hello", systemPrompt: `host rules\n${rules}` }, main) as object;
+		expect("systemPrompt" in stringPrompt).toBe(false);
 		const sub = { agent: { kind: "sub", id: "s1" }, cwd: TMP };
 		const subResult = (await onStart({ prompt: "brief", systemPrompt: ["host rules"] }, sub)) as { systemPrompt?: string[] } | undefined;
 		expect(subResult?.systemPrompt).toBeUndefined();

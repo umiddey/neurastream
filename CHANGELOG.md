@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.67
+
+### Fixed
+
+- After a rollover, the relaunched Main gets its rules through `--append-system-prompt` at the harness spawn (merged with the owner's own append prompt), so the handoff is no longer left unsent in the chat box.
+- An idle Main with open plans and no live helper, job or pending message is woken from the `queue.auto_close_min` tick, at most `guards.idle_stops` times until real Main activity; never after the stop valve opened (`Decision.valveOpened`).
+
 ## 0.3.66
 
 ### Fixed
