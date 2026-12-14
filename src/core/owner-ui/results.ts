@@ -5,9 +5,10 @@ import { basename } from "node:path";
 import type { RunSource } from "../adapter.ts";
 import { nowSec, strftime } from "../clock.ts";
 import type { Config } from "../config.ts";
+import { readEvents } from "../agent-score.ts";
 import { readMetricEvents } from "../metrics.ts";
 import { gitTop, type QueuePaths } from "../queue/lib.ts";
-import { featuresReport, gatherTags, loadPlans, releasesReport, type FeaturesReport, type ReleaseRow, type ReleaseSideStats, type ReleasesReport } from "../results.ts";
+import { featuresReport, gatherTags, loadPlans, prepareLedger, releasesReport, type FeaturesReport, type ReleaseRow, type ReleaseSideStats, type ReleasesReport } from "../results.ts";
 import { esc, na } from "./auth.ts";
 
 export interface ResultsData {
@@ -43,12 +44,12 @@ export function computeResults(cfg: Config, source: RunSource, now: number): Res
 	const selfRepo = gitTop(import.meta.dir)?.repo ?? null;
 	const tags = gatherTags(selfRepo);
 	const events = readMetricEvents(cfg);
-	const oldest = Math.min(now, ...tags.map(t => t.ts), ...events.filter(e => e.type === "ci").map(e => Number(e.ts)));
-	const runs = source.listRuns(oldest - days * 86400);
+	const runs = source.listRuns(0);
 	const plans = loadPlans(cfg);
+	const ledger = prepareLedger(runs, plans, selfRepo, readEvents(cfg));
 	return {
-		features: featuresReport(runs, plans, selfRepo, now - cfg.metrics.report_days * 86400, now),
-		releases: releasesReport(runs, plans, selfRepo, days, now, tags, events),
+		features: featuresReport(runs, plans, selfRepo, now - cfg.metrics.report_days * 86400, now, ledger),
+		releases: releasesReport(runs, plans, selfRepo, days, now, tags, events, ledger),
 	};
 }
 
@@ -236,7 +237,29 @@ function resultsTable(releases: ReleasesReport, all: YMetric[]): string {
 	return `<div class="tscroll"><table><thead>${head}</thead><tbody>${body}</tbody></table></div>`;
 }
 
-const RESULTS_CAVEAT = "Fixes inside the same plan are not split out; plans that do not cite an earlier stem are not linked. Product numbers carry no better/worse color.";
+const RESULTS_CAVEAT = "Chains are selected by close date in the window and sum retained attempts before the window end (not lifetime totals); calls, tokens, and overhead stay windowed. Plans without a cited earlier stem are not linked; product numbers carry no better/worse color.";
+
+function resultsCoverageHtml(features: FeaturesReport): string {
+	const c = features.coverage;
+	if (!c) return "";
+	const history = c.historyFrom === null ? "none" : strftime(c.historyFrom, "%Y-%m-%d %H:%M");
+	const reasons: string[] = [];
+	if (c.historyFrom === null) reasons.push("no retained run history");
+	if (c.missingPrices > 0) reasons.push(`${c.missingPrices} unpriced message(s)`);
+	if (c.unknownBeginnings > 0) reasons.push(`${c.unknownBeginnings} chain(s) with unknown beginning`);
+	const incomplete = reasons.length ? `<p class="sub">Incomplete history: ${esc(reasons.join("; "))}.</p>` : "";
+	return `<p class="sub">Totals (closed in window, retained &lt; end): product $${c.totals.product.toFixed(2)} · maintenance $${c.totals.maintenance.toFixed(2)} · overhead $${c.totals.overhead.toFixed(2)} (windowed).</p>` +
+		`<p class="sub">Coverage: history from ${esc(history)} · direct $${c.direct.toFixed(2)} · estimated $${c.estimated.toFixed(2)} · unattributed $${c.unattributed.toFixed(2)} · undated $${c.undated.toFixed(2)} · missing prices: ${c.missingPrices} · unknown beginnings: ${c.unknownBeginnings}.</p>` +
+		incomplete;
+}
+
+function resultsFeaturesTable(features: FeaturesReport): string {
+	const head = "<tr><th>stem</th><th>kind</th><th>plans</th><th>fix</th><th>$total</th><th>$first</th><th>closed</th></tr>";
+	const body = features.rows
+		.map(r => `<tr><td>${esc(r.stem)}</td><td>${esc(r.kind)}</td><td>${r.plans}</td><td>${r.fixPlans}</td><td>$${r.total.toFixed(2)}</td><td>$${r.first.toFixed(2)}</td><td>${esc(strftime(r.closedAt, "%m-%d %H:%M"))}</td></tr>`)
+		.join("");
+	return `<div class="tscroll"><table><thead>${head}</thead><tbody>${body}</tbody></table></div>`;
+}
 
 export function resultsTabHtml(view: ResultsView | null | undefined, params: URLSearchParams): string {
 	const d = view?.data;
@@ -245,8 +268,10 @@ export function resultsTabHtml(view: ResultsView | null | undefined, params: URL
 		return `<h1>Results</h1>${na("Results")}`;
 	}
 	if (!d.releases.rows.length) {
-		const empty = d.features.rows.length ? "No releases recorded yet" : "No finished features yet";
-		return `<h1>Results</h1><div class="card"><p class="empty">${empty}</p></div><p class="sub">${RESULTS_CAVEAT}</p>`;
+		if (!d.features.rows.length) {
+			return `<h1>Results</h1><div class="card"><p class="empty">No finished features yet</p></div>${resultsCoverageHtml(d.features)}<p class="sub">${RESULTS_CAVEAT}</p>`;
+		}
+		return `<h1>Results</h1><div class="card"><p class="empty">No releases recorded yet</p></div><h2>Features <small>last ${d.features.days} days</small></h2><div class="card">${resultsFeaturesTable(d.features)}</div>${resultsCoverageHtml(d.features)}<p class="sub">${RESULTS_CAVEAT}</p>`;
 	}
 	const x = params.get("x") === "feature" ? "feature" : "time";
 	const all = [...LEDGER_METRICS, ...productMetrics(d.releases)];
@@ -262,5 +287,6 @@ ${resultsChart(d.releases, y, x)}
 <div class="card">
 ${resultsTable(d.releases, all)}
 </div>
+${resultsCoverageHtml(d.features)}
 <p class="sub">${RESULTS_CAVEAT}</p>`;
 }

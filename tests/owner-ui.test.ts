@@ -20,7 +20,7 @@ import { createOmpAdapter, reset as resetAdapter, ownerInboxCursorPath, ownerInb
 import { fileClaimStore } from "../src/core/claims.ts";
 import { tryLock } from "../src/core/file-lock.ts";
 import { recordPublish } from "../src/core/pages-expiry.ts";
-import { inboxPath, agentRows, buildPageData, ciRows, dropSlot, edgeScrollStep, incidentRows, machineRow, nowStats, questionRows, queueRows, renderPage, resultsCachePath, scoresData, startOwnerUi, teamSections, type OwnerUiOptions, type OwnerUiServer, type PageData, type QueueRow, type ResultsData } from "../src/core/owner-ui.ts";
+import { inboxPath, agentRows, buildPageData, ciRows, computeResults, dropSlot, edgeScrollStep, incidentRows, machineRow, nowStats, questionRows, queueRows, renderPage, resultsCachePath, scoresData, startOwnerUi, teamSections, type OwnerUiOptions, type OwnerUiServer, type PageData, type QueueRow, type ResultsData } from "../src/core/owner-ui.ts";
 import type { TeamView } from "../src/core/team-client.ts";
 import type { ChainRow, FeaturesReport, ReleaseRow, ReleaseSideStats } from "../src/core/results.ts";
 import { runWorkspace } from "../src/cli/workspace.ts";
@@ -2269,6 +2269,112 @@ test("results tab: unreadable data renders unavailable and never fails the page"
 	const html = resultsPage("tab=results", null);
 	expect(html).toContain("Results unavailable");
 	expect(html).toContain("<h1>Results</h1>");
+});
+
+test("P4: computeResults calls listRuns(0) once, handles pre-window attempt + in-window fix with no tags, and labels coverage", () => {
+	const dir = mkdtempSync(join(tmpdir(), "owner-p4-"));
+	try {
+		const work = join(dir, "work");
+		const plansDir = join(work, "proj", "docs", "plans");
+		mkdirSync(plansDir, { recursive: true });
+		const now = Date.UTC(2026, 9, 30, 12) / 1000;
+		const day = 86400;
+		const stem = "20261001_0900_alpha";
+		const fix = "20261028_0900_fix_alpha";
+		const stamp = (ts: number) => {
+			const d = new Date(ts * 1000);
+			const two = (n: number) => String(n).padStart(2, "0");
+			return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
+		};
+		writeFileSync(join(plansDir, `${stem}.md`), `# Alpha\n## Goal\n- build alpha\n## Progress\nStatus: complete\n- ${stamp(now - 20 * day)} Main: initial. Findings: none\n`);
+		writeFileSync(join(plansDir, `${fix}.md`), `# Fix\n## Goal\n- fix ${stem}\n## Progress\nStatus: complete\n- ${stamp(now - 2 * day)} Main: fixed. Findings: none\n`);
+
+		const cfg: Config = {
+			...CFG,
+			paths: { ...CFG.paths, work_roots: [work], queue_state: join(dir, "state"), score_state: join(dir, "score") },
+		};
+		const asked: number[] = [];
+		const pre = now - 20 * day;
+		const inWin = now - 2 * day;
+		const runs = [
+			{
+				id: "m-pre",
+				kind: "main" as const,
+				model: "m",
+				calls: 1,
+				tokens: 10,
+				cacheRead: 0,
+				cost: 4,
+				inputTokens: 0,
+				prefillTokens: 0,
+				status: "done" as const,
+				statusDetail: "",
+				startedAt: pre,
+				lastWriteAt: pre,
+				endedAt: pre,
+				messages: [{ role: "assistant", cost: 4, text: `work ${stem}`, ts: pre }],
+				scoreModel: "m",
+				scoreCost: 4,
+				scoreHours: 0,
+				scoreRunning: false,
+				scoreSurvived: false,
+				scoreEnd: "done",
+			},
+			{
+				id: "m-in",
+				kind: "main" as const,
+				model: "m",
+				calls: 1,
+				tokens: 10,
+				cacheRead: 0,
+				cost: 3,
+				inputTokens: 0,
+				prefillTokens: 0,
+				status: "done" as const,
+				statusDetail: "",
+				startedAt: inWin,
+				lastWriteAt: inWin,
+				endedAt: inWin,
+				messages: [
+					{ role: "assistant", cost: 3, text: `work ${fix}`, ts: inWin },
+					{ role: "assistant", cost: null, text: "unpriced", ts: inWin + 60 },
+					{ role: "assistant", cost: 1.5, text: "bare overhead", ts: inWin + 7200 },
+				],
+				scoreModel: "m",
+				scoreCost: 3,
+				scoreHours: 0,
+				scoreRunning: false,
+				scoreSurvived: false,
+				scoreEnd: "done",
+			},
+		];
+		const source = {
+			listRuns(since: number) {
+				asked.push(since);
+				return runs;
+			},
+			mainSession: () => null,
+		};
+		const data = computeResults(cfg, source, now);
+		expect(asked).toEqual([0]);
+		expect(data.features.rows.find(r => r.stem === stem)?.total).toBeCloseTo(7);
+		expect(data.features.coverage?.missingPrices).toBe(1);
+		expect(data.features.coverage?.unknownBeginnings).toBe(1);
+		expect(data.features.coverage?.totals).toEqual({ product: 7, maintenance: 0, overhead: 1.5 });
+
+		// With no releases/tags, the Results tab still renders finished features, totals, and coverage labels.
+		const html = resultsPage("tab=results", { features: data.features, releases: { days: 7, rows: [] } });
+		expect(html).toContain("No releases recorded yet");
+		expect(html).toContain(stem);
+		expect(html).toContain("$7.00");
+		expect(html).toContain("overhead $1.50");
+		expect(html).toContain("missing prices: 1");
+		expect(html).toContain("unknown beginnings: 1");
+		expect(html).toContain("Incomplete history:");
+		expect(html).toContain("not lifetime totals");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 // --- Base lists published pages under their repo (plan 20261029_1436 P2): one card per repo

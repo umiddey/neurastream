@@ -13,7 +13,8 @@ import { buildReport, type BloatSummary, type ProviderSummary } from "../core/re
 import { providerFindings } from "../core/trace-provider.ts";
 import { bloatRules } from "../core/trace-bloat.ts";
 import { getAdapter } from "../adapters/index.ts";
-import { featuresReport, gatherTags, loadPlans, releasesReport, type FeaturesReport, type ReleasesReport } from "../core/results.ts";
+import { readEvents } from "../core/agent-score.ts";
+import { featuresReport, gatherTags, loadPlans, prepareLedger, releasesReport, type FeaturesReport, type ReleasesReport } from "../core/results.ts";
 import { activePlans, gitTop } from "../core/queue/lib.ts";
 import { recheckHolds, spawnHoldRunner, staleHoldLines, type HoldRunner } from "../core/waiting-check.ts";
 import { assignDumps, bloatReport } from "./traces.ts";
@@ -146,8 +147,16 @@ function localStamp(ts: number): string {
 	return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
 }
 
+function incompleteReasons(c: { historyFrom: number | null; missingPrices: number; unknownBeginnings: number }): string[] {
+	const reasons: string[] = [];
+	if (c.historyFrom === null) reasons.push("no retained run history");
+	if (c.missingPrices > 0) reasons.push(`${c.missingPrices} unpriced message(s)`);
+	if (c.unknownBeginnings > 0) reasons.push(`${c.unknownBeginnings} chain(s) with unknown beginning`);
+	return reasons;
+}
+
 function featuresTable(r: FeaturesReport): string {
-	const out = [`Results: last ${r.days} days [${localStamp(r.from)} to ${localStamp(r.to)})`];
+	const out = [`Results: last ${r.days} days [${localStamp(r.from)} to ${localStamp(r.to)}) (closed in window; sums retained attempts before ${localStamp(r.to)})`];
 	out.push("stem                           kind        plans fix  $total  $first  closed at");
 	for (const row of r.rows) {
 		out.push(
@@ -164,6 +173,19 @@ function featuresTable(r: FeaturesReport): string {
 				`overhead ${overhead}, open chains ${s.openChains} ($${s.openSunk.toFixed(2)} sunk)`,
 		);
 	}
+	if (r.coverage) {
+		const c = r.coverage;
+		out.push(
+			`totals: product $${c.totals.product.toFixed(2)}, maintenance $${c.totals.maintenance.toFixed(2)}, overhead $${c.totals.overhead.toFixed(2)} (windowed)`,
+		);
+		out.push(
+			`coverage: history from ${c.historyFrom === null ? "none" : localStamp(c.historyFrom)}, ` +
+				`direct $${c.direct.toFixed(2)}, estimated $${c.estimated.toFixed(2)}, unattributed $${c.unattributed.toFixed(2)}, ` +
+				`undated $${c.undated.toFixed(2)}, missing prices ${c.missingPrices}, unknown beginnings ${c.unknownBeginnings}`,
+		);
+		const reasons = incompleteReasons(c);
+		if (reasons.length) out.push(`incomplete history: ${reasons.join("; ")}`);
+	}
 	return out.join("\n");
 }
 
@@ -175,7 +197,11 @@ export function featuresCmd(cfg: Config, source: RunSource, args: string[], now:
 		console.error(METRICS_USAGE);
 		return 2;
 	}
-	const report = featuresReport(source.listRuns(now - days * 86400), loadPlans(cfg), gitTop(import.meta.dir)?.repo ?? null, now - days * 86400, now);
+	const selfRepo = gitTop(import.meta.dir)?.repo ?? null;
+	const runs = source.listRuns(0);
+	const plans = loadPlans(cfg);
+	const ledger = prepareLedger(runs, plans, selfRepo, readEvents(cfg));
+	const report = featuresReport(runs, plans, selfRepo, now - days * 86400, now, ledger);
 	if (args.includes("--json")) {
 		console.log(JSON.stringify(report, null, 2));
 		return 0;
@@ -186,7 +212,8 @@ export function featuresCmd(cfg: Config, source: RunSource, args: string[], now:
 
 function releasesTable(r: ReleasesReport): string {
 	const out = [
-		`Releases: per release, ${r.days} days before vs after (measuring = the after window is still filling); ` +
+		`Releases: per release, ${r.days} days before vs after (measuring = the after window is still filling; ` +
+			"calls/tokens stay windowed while chain totals sum retained attempts before side end); " +
 			"columns: $/feature, features/day, main calls/feature, tokens/call, fix plans/feature, product numbers",
 	];
 	for (const row of r.rows) {
@@ -208,6 +235,15 @@ function releasesTable(r: ReleasesReport): string {
 				(row.measuring ? "  measuring" : ""),
 		);
 	}
+	if (r.coverage) {
+		const c = r.coverage;
+		out.push(
+			`coverage: history from ${c.historyFrom === null ? "none" : localStamp(c.historyFrom)}, ` +
+				`missing prices ${c.missingPrices}, unknown beginnings ${c.unknownBeginnings}`,
+		);
+		const reasons = incompleteReasons(c);
+		if (reasons.length) out.push(`incomplete history: ${reasons.join("; ")}`);
+	}
 	return out.join("\n");
 }
 
@@ -223,10 +259,10 @@ export function releasesCmd(cfg: Config, source: RunSource, args: string[], now:
 	const selfRepo = gitTop(import.meta.dir)?.repo ?? null;
 	const tags = gatherTags(selfRepo);
 	const events = readMetricEvents(cfg);
-	// A release's before window reaches back past the features window, so ask for runs since the
-	// oldest release's window start.
-	const oldest = Math.min(now, ...tags.map(t => t.ts), ...events.filter(e => e.type === "ci").map(e => Number(e.ts)));
-	const report = releasesReport(source.listRuns(oldest - days * 86400), loadPlans(cfg), selfRepo, days, now, tags, events);
+	const runs = source.listRuns(0);
+	const plans = loadPlans(cfg);
+	const ledger = prepareLedger(runs, plans, selfRepo, readEvents(cfg));
+	const report = releasesReport(runs, plans, selfRepo, days, now, tags, events, ledger);
 	if (args.includes("--json")) {
 		console.log(JSON.stringify(report, null, 2));
 		return 0;

@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { ompRunSource } from "../src/adapters/omp/sessions.ts";
 import type { Run, RunMessage } from "../src/core/adapter.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
-import { attributeCosts, chains, closeTime, featuresReport, gatherTags, loadPlans, registryTags, releasesReport } from "../src/core/results.ts";
+import { attributeCosts, chains, closeTime, featuresReport, gatherTags, loadPlans, prepareLedger, registryTags, releasesReport } from "../src/core/results.ts";
 import { appendMetric, type Ev } from "../src/core/metrics.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "ns-results-"));
@@ -643,6 +643,80 @@ test("metrics releases prints one row per release with before and after through 
 			encoding: "utf8",
 		}).stdout.split("\n").filter(Boolean).length;
 		expect(r.stdout.split("\n").filter(l => l.includes("→")).length).toBe(vtags + 1);
+	} finally {
+		writeFileSync(alphaPath, alphaKeep);
+		writeFileSync(fixPath, fixKeep);
+		writeFileSync(ns2Path, ns2Keep);
+	}
+});
+
+// --- P4: close-date selection vs retained history, coverage, incomplete history, release boundaries ---
+
+test("P4: pre-window attempt + in-window fix sums retained work < to, keeps overhead/calls/tokens windowed, repeated reads & late regression", () => {
+	const alphaPath = join(PLANS, `${ALPHA}.md`);
+	const fixPath = join(PLANS, `${FIX}.md`);
+	const ns2Path = join(NSREPO, "docs/plans", `${NS2}.md`);
+	const alphaKeep = readFileSync(alphaPath, "utf8");
+	const fixKeep = readFileSync(fixPath, "utf8");
+	const ns2Keep = readFileSync(ns2Path, "utf8");
+	// Close ALPHA+FIX in [NOW - 7d, NOW) and NS2 (maintenance) in [NOW - 7d, NOW).
+	// ALPHA's attempt happened 20 days ago (pre-window); FIX's attempt happened 2 days ago (in-window).
+	writeFileSync(alphaPath, planText("Alpha", ["build the alpha widget"], "complete", ["- 2026-10-27 12:00 CET Main: alpha shipped. Findings: none"]));
+	writeFileSync(fixPath, planText("Fix alpha", [`fix ${ALPHA}: the widget leaked`], "complete", ["- 2026-10-28 12:00 CET Main: fix shipped. Findings: none"]));
+	writeFileSync(ns2Path, planText("Ns2", ["engine work two"], "complete", ["- 2026-10-28 14:00 CET Main: ns2 done. Findings: none"]));
+	try {
+		const preWindow = NOW - 20 * DAY;
+		const inWindow = NOW - 2 * DAY;
+		const afterWindow = NOW + 2 * DAY;
+		const unpricedMsg: RunMessage = { role: "assistant", cost: null, text: "unpriced assistant", ts: inWindow + 10 };
+		const runs: Run[] = [
+			// Pre-window attempt on ALPHA ($4) + pre-window overhead ($10, must NOT leak into windowed overhead).
+			{ ...fakeRun("pre-main", "main", 14, [msg("assistant", 4, preWindow, `work ${ALPHA}`), msg("assistant", 10, preWindow + 7200, "pre-window bare overhead")]), calls: 8, tokens: 1600, lastWriteAt: preWindow + 7200 },
+			// In-window fix on FIX ($3) + maintenance on NS2 ($2) + in-window overhead ($1) + unpriced assistant message.
+			{ ...fakeRun("in-main", "main", 6, [msg("assistant", 3, inWindow, `work ${FIX}`), msg("assistant", 2, inWindow + 7200, `work ${NS2}`), msg("assistant", 1, inWindow + 14400, "in-window bare overhead"), unpricedMsg]), calls: 4, tokens: 800, lastWriteAt: inWindow + 14400 },
+			// Post-to work ($50) on ALPHA must NOT be summed into [from, to) (< to only).
+			{ ...fakeRun("post-main", "main", 50, [msg("assistant", 50, afterWindow, `future ${ALPHA}`)]), calls: 99, tokens: 9900, lastWriteAt: afterWindow },
+		];
+		const plans = loadPlans(CFG);
+		const ledger = prepareLedger(runs, plans, NSREPO);
+		const from = NOW - DAYS * DAY;
+		const rep1 = featuresReport(runs, plans, NSREPO, from, NOW, ledger);
+		const rep2 = featuresReport(runs, plans, NSREPO, from, NOW, ledger);
+		expect(rep2).toEqual(rep1); // repeated reads with shared ledger are identical
+
+		const alphaRow = rep1.rows.find(r => r.stem === ALPHA)!;
+		expect(alphaRow.total).toBeCloseTo(7); // $4 pre-window + $3 in-window fix; $50 post-to excluded
+		expect(alphaRow.first).toBeCloseTo(4);
+		const nsRow = rep1.rows.find(r => r.stem === NS2)!;
+		expect(nsRow.total).toBeCloseTo(2);
+
+		// Separate product, maintenance, and windowed overhead totals.
+		expect(rep1.coverage?.totals.product).toBeCloseTo(7);
+		expect(rep1.coverage?.totals.maintenance).toBeCloseTo(2);
+		expect(rep1.coverage?.totals.overhead).toBeCloseTo(1); // only in-window bare Main hour, not pre-window $10
+		expect(rep1.coverage?.missingPrices).toBe(1); // unpriced assistant message
+		expect(rep1.coverage?.historyFrom).toBe(preWindow);
+		expect(rep1.coverage?.unknownBeginnings).toBe(0); // preWindow (Oct 10) predates ALPHA/NS2 stems (Oct 24/25)
+
+		// Release boundary: release at NOW - 5d splits pre-release window (NS closed with $0) from post-release close (NS2 closed with $2, calls/tokens windowed).
+		const rel = releasesReport(runs, plans, NSREPO, DAYS, NOW, [{ name: "v1.0.0", ts: NOW - 5 * DAY }], [], ledger);
+		expect(rel.rows[0]!.before.perFeature).toBeCloseTo(0);
+		expect(rel.rows[0]!.after.perFeature).toBeCloseTo(2); // NS2 (neurastream) closed in after
+		expect(rel.rows[0]!.after.callsPerFeature).toBeCloseTo(4); // windowed main calls only
+		expect(rel.rows[0]!.after.tokensPerCall).toBeCloseTo(200); // 800 / 4
+
+		// Late regression on ALPHA only changes ALPHA's chain, leaving NS2 untouched.
+		const lateFix = join(PLANS, "20261029_0900_late_fix.md");
+		writeFileSync(lateFix, planText("Late fix", [`fix ${ALPHA}: another regression`], "complete", ["- 2026-10-29 12:00 CET Main: late fix. Findings: none"]));
+		try {
+			const runsWithLate = [...runs, { ...fakeRun("late-main", "main", 5, [msg("assistant", 5, NOW - DAY, "work 20261029_0900_late_fix")]), calls: 1, tokens: 100, lastWriteAt: NOW - DAY }];
+			const lateRep = featuresReport(runsWithLate, loadPlans(CFG), NSREPO, from, NOW);
+			expect(lateRep.rows.find(r => r.stem === ALPHA)!.total).toBeCloseTo(12);
+			expect(lateRep.rows.find(r => r.stem === ALPHA)!.fixPlans).toBe(2);
+			expect(lateRep.rows.find(r => r.stem === NS2)!.total).toBeCloseTo(2);
+		} finally {
+			rmSync(lateFix, { force: true });
+		}
 	} finally {
 		writeFileSync(alphaPath, alphaKeep);
 		writeFileSync(fixPath, fixKeep);

@@ -185,19 +185,44 @@ export interface Attribution {
 	undated: number;
 	/** spend − direct − estimated: bare Main hours (`overhead`) plus subs naming nothing. */
 	unattributed: number;
+	/** Dated assistant messages in the window whose price was absent (null). */
+	missingPrices: number;
 }
 
 /** Matches (P2 links), charge keys (P1 repo+stem) and dated Main charges built once over all
  *  runs (plan 20261213_0302 P3); `attributeWindow` applies each [from, to) to them separately. */
 export interface PreparedCosts {
+	/** Earliest timestamp across retained runs; null when no run history is available. */
+	historyFrom: number | null;
 	/** Matched episodes (P2 launch evidence), built once. */
 	episodes: { id: string; launchStart?: number; plan: string; phase: string; repo: string }[];
 	/** Each sub run once: where it enters a window and its charge key — explicit (`direct`) or text-named (`estimated`), else null. */
 	subs: { run: Run; enteredAt: number; key: string | null; direct: boolean }[];
 	/** Every Main message once; dated ones bucket per hour at window time. */
-	main: { ts: number | null; cost: number | null; text: string }[];
+	main: { ts: number | null; cost: number | null; text: string; unpriced: boolean }[];
 	/** Bare stem → cost key, resolved once for Main hour splitting. */
 	keyOf: Map<string, string>;
+}
+
+/** Earliest timestamp across retained runs and dated messages; null when none exists. */
+function historyStart(runs: Run[]): number | null {
+	let min: number | null = null;
+	const take = (t: number | null | undefined): void => {
+		if (typeof t === "number" && Number.isFinite(t) && (min === null || t < min)) min = t;
+	};
+	for (const r of runs) {
+		take(r.startedAt);
+		take(r.lastWriteAt);
+		for (const m of r.messages) take(m.ts);
+	}
+	return min;
+}
+
+/** Parse a plan stem's `YYYYMMDD_HHMM_` prefix as local unix seconds, or null if unparseable. */
+function stemTime(stem: string): number | null {
+	const m = stem.match(/^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})_/);
+	if (!m) return null;
+	return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5])).getTime() / 1000;
 }
 
 /** Stems named in a text, in order of first mention. */
@@ -230,7 +255,7 @@ export function prepareCosts(runs: Run[], keys: string[], events: EpisodeScoreEv
 	const subs: PreparedCosts["subs"] = [];
 	for (const run of listed) {
 		if (run.kind === "main") {
-			for (const m of run.messages) main.push({ ts: m.ts, cost: m.cost, text: m.text });
+			for (const m of run.messages) main.push({ ts: m.ts, cost: m.cost, text: m.text, unpriced: m.role === "assistant" && m.cost === null });
 			continue;
 		}
 		const first = run.messages.find(m => m.role === "user");
@@ -240,7 +265,7 @@ export function prepareCosts(runs: Run[], keys: string[], events: EpisodeScoreEv
 		const key = explicit ? (keys.includes(explicit) ? explicit : undefined) : named ? keyOf.get(named) : undefined;
 		subs.push({ run, enteredAt: first?.ts ?? run.startedAt ?? run.lastWriteAt, key: key ?? null, direct: key !== undefined && explicit !== undefined });
 	}
-	return { episodes, subs, main, keyOf };
+	return { historyFrom: historyStart(listed), episodes, subs, main, keyOf };
 }
 
 /** Apply one window to charges prepared once: direct + estimated + unattributed === spend, with
@@ -257,6 +282,7 @@ export function attributeWindow(prep: PreparedCosts, from: number, to: number): 
 	let estimated = 0;
 	let spend = 0;
 	let undated = 0;
+	let missingPrices = 0;
 	for (const m of prep.main) {
 		const cost = m.cost ?? 0;
 		if (m.ts === null) {
@@ -264,6 +290,7 @@ export function attributeWindow(prep: PreparedCosts, from: number, to: number): 
 			continue;
 		}
 		if (!inWindow(m.ts)) continue;
+		if (m.unpriced) missingPrices += 1;
 		spend += cost;
 		mainTotal += cost;
 		const bucket = Math.floor(m.ts / HOUR) * HOUR;
@@ -291,7 +318,7 @@ export function attributeWindow(prep: PreparedCosts, from: number, to: number): 
 				estimated += h.cost / named.length;
 			}
 	}
-	return { byPlan, overhead, mainTotal, direct, estimated, spend, undated, unattributed: overhead + unnamedSubs };
+	return { byPlan, overhead, mainTotal, direct, estimated, spend, undated, unattributed: overhead + unnamedSubs, missingPrices };
 }
 
 /** The ledger attribution for one [from, to) window over charges built for these runs and keys. */
@@ -320,12 +347,35 @@ export interface KindSummary {
 	openSunk: number;
 }
 
+export interface CostCoverage {
+	/** Earliest timestamp across retained runs; null when no run history is available. */
+	historyFrom: number | null;
+	/** Finished chains in [from, to) whose root stem predates retained run history (or when historyFrom is null). */
+	unknownBeginnings: number;
+	/** Dated assistant messages before `to` whose price was absent (null). */
+	missingPrices: number;
+	/** Windowed [from, to) attribution breakdown. */
+	direct: number;
+	estimated: number;
+	unattributed: number;
+	overhead: number;
+	spend: number;
+	undated: number;
+	/** Separate totals: finished product chains (< to), finished maintenance chains (< to), and windowed overhead. */
+	totals: {
+		product: number;
+		maintenance: number;
+		overhead: number;
+	};
+}
+
 export interface FeaturesReport {
 	days: number;
 	from: number;
 	to: number;
 	rows: ChainRow[];
 	summaries: KindSummary[];
+	coverage?: CostCoverage;
 }
 
 const KINDS = ["product", "neurastream"] as const;
@@ -356,13 +406,14 @@ export function prepareLedger(runs: Run[], plans: PlanNode[], selfRepo: string |
 	return { chains: all, stemKey, costs: prepareCosts(runs, [...stemKey.values()], events) };
 }
 
-/** One row per finished chain closed in [from, to), plus a per-kind summary. A closed chain with no dated Progress entry has no place in a window and is left out. `ledger` reuses chains and charges prepared once (the release loop passes its own). */
+/** One row per finished chain closed in [from, to), summing retained attempts before `to` (including pre-window work), plus a per-kind summary with windowed overhead. A closed chain with no dated Progress entry has no place in a window and is left out. `ledger` reuses chains and charges prepared once. */
 export function featuresReport(runs: Run[], plans: PlanNode[], selfRepo: string | null, from: number, to: number, ledger?: PreparedLedger): FeaturesReport {
 	const days = (to - from) / DAY;
 	const prep = ledger ?? prepareLedger(runs, plans, selfRepo);
-	const att = attributeWindow(prep.costs, from, to);
+	const attWindow = attributeWindow(prep.costs, from, to);
+	const attTo = attributeWindow(prep.costs, -Infinity, to);
 	const all = prep.chains;
-	const chainCost = (c: Chain) => c.stems.reduce((sum, s) => sum + (att.byPlan.get(`${c.repo}/${s}`) ?? 0), 0);
+	const chainCost = (c: Chain) => c.stems.reduce((sum, s) => sum + (attTo.byPlan.get(`${c.repo}/${s}`) ?? 0), 0);
 	const rows: ChainRow[] = all
 		.filter(c => c.closed && c.closedAt !== null && c.closedAt >= from && c.closedAt < to)
 		.map(c => ({
@@ -371,7 +422,7 @@ export function featuresReport(runs: Run[], plans: PlanNode[], selfRepo: string 
 			plans: c.stems.length,
 			fixPlans: c.fixPlans,
 			total: chainCost(c),
-			first: att.byPlan.get(`${c.repo}/${c.stem}`) ?? 0,
+			first: attTo.byPlan.get(`${c.repo}/${c.stem}`) ?? 0,
 			closedAt: c.closedAt!,
 		}))
 		.sort((a, b) => a.closedAt - b.closedAt);
@@ -387,12 +438,34 @@ export function featuresReport(runs: Run[], plans: PlanNode[], selfRepo: string 
 			perDay: finished / days,
 			perFeature: finished > 0 ? total / finished : null,
 			firstPass: finished > 0 ? first / finished : null,
-			overheadPct: att.mainTotal > 0 ? (att.overhead / att.mainTotal) * 100 : null,
+			overheadPct: attWindow.mainTotal > 0 ? (attWindow.overhead / attWindow.mainTotal) * 100 : null,
 			openChains: open.length,
 			openSunk: open.reduce((s, c) => s + chainCost(c), 0),
 		};
 	});
-	return { days, from, to, rows, summaries };
+	const historyFrom = prep.costs.historyFrom;
+	const unknownBeginnings = rows.filter(r => {
+		if (historyFrom === null) return true;
+		const t = stemTime(r.stem);
+		return t !== null && t < historyFrom;
+	}).length;
+	const coverage: CostCoverage = {
+		historyFrom,
+		unknownBeginnings,
+		missingPrices: attTo.missingPrices,
+		direct: attWindow.direct,
+		estimated: attWindow.estimated,
+		unattributed: attWindow.unattributed,
+		overhead: attWindow.overhead,
+		spend: attWindow.spend,
+		undated: attWindow.undated,
+		totals: {
+			product: rows.filter(r => r.kind === "product").reduce((s, r) => s + r.total, 0),
+			maintenance: rows.filter(r => r.kind === "neurastream").reduce((s, r) => s + r.total, 0),
+			overhead: attWindow.overhead,
+		},
+	};
+	return { days, from, to, rows, summaries, coverage };
 }
 
 // ---- P3: releases ----
@@ -475,6 +548,11 @@ export interface ReleaseRow {
 export interface ReleasesReport {
 	days: number;
 	rows: ReleaseRow[];
+	coverage?: {
+		historyFrom: number | null;
+		missingPrices: number;
+		unknownBeginnings: number;
+	};
 }
 
 /** The ledger metrics for one side of a release's window [from, to), same source as `metrics features`. */
@@ -512,7 +590,7 @@ interface ProductRow {
  * ci merge of the self repo is not a release — its tag already is. Each product number recorded
  * in metrics.jsonl shows its last value before vs its first value after the release.
  */
-export function releasesReport(runs: Run[], plans: PlanNode[], selfRepo: string | null, days: number, now: number, tags: ReleaseTag[], events: Ev[]): ReleasesReport {
+export function releasesReport(runs: Run[], plans: PlanNode[], selfRepo: string | null, days: number, now: number, tags: ReleaseTag[], events: Ev[], sharedLedger?: PreparedLedger): ReleasesReport {
 	if (selfRepo !== null) selfRepo = realRepo(selfRepo);
 	const span = days * DAY;
 	const products: ProductRow[] = [];
@@ -530,8 +608,8 @@ export function releasesReport(runs: Run[], plans: PlanNode[], selfRepo: string 
 		...merges.map(m => ({ name: `${path.basename(m.repo)}#${m.mr}`, kind: "product" as const, repo: m.repo, ts: m.ts })),
 	].sort((a, b) => a.ts - b.ts);
 	// Chains, episode matches and dated charges once; each release's two windows apply them
-	// separately below (plan 20261213_0302 P3).
-	const ledger = prepareLedger(runs, plans, selfRepo);
+	// separately below (plan 20261213_0302 P3/P4).
+	const ledger = sharedLedger ?? prepareLedger(runs, plans, selfRepo);
 	const rows = releases.map((r) => {
 		const productValues = (before: boolean): ProductValue[] =>
 			keys.map((k) => {
@@ -552,5 +630,19 @@ export function releasesReport(runs: Run[], plans: PlanNode[], selfRepo: string 
 			after: { ...after, products: productValues(false) },
 		};
 	});
-	return { days, rows };
+	const historyFrom = ledger.costs.historyFrom;
+	const attNow = attributeWindow(ledger.costs, -Infinity, now);
+	const closedInAny = ledger.chains.filter(c =>
+		c.closed && c.closedAt !== null && releases.some(r => c.closedAt! >= r.ts - span && c.closedAt! < r.ts + span),
+	);
+	const unknownBeginnings = closedInAny.filter(c => {
+		if (historyFrom === null) return true;
+		const t = stemTime(c.stem);
+		return t !== null && t < historyFrom;
+	}).length;
+	return {
+		days,
+		rows,
+		coverage: { historyFrom, missingPrices: attNow.missingPrices, unknownBeginnings },
+	};
 }
