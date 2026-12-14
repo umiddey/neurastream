@@ -144,7 +144,9 @@ test("a complete close writes one short entry; a cancel writes none; a second cl
 
 function childEnv(home: string): NodeJS.ProcessEnv {
 	const env: Record<string, string | undefined> = { ...process.env, HOME: home };
-	for (const k of Object.keys(env)) if (k.startsWith("QUEUE_")) delete env[k];
+	for (const k of Object.keys(env)) {
+		if (k.startsWith("QUEUE_") || k === "NEURASTREAM_HEAVY_LOCK") delete env[k];
+	}
 	return env;
 }
 
@@ -350,6 +352,234 @@ test("queueClose auto-scores the plan's planner once; a type: plan record never 
 	records = evs();
 	expect(records).toHaveLength(2);
 	expect(records[1]).toMatchObject({ type: "plan", agent: "freshplan", status: "cancelled", weight: 0 });
+});
+
+function makeSerialSandbox(prefix: string) {
+	const dir = mkdtempSync(join(tmpdir(), prefix));
+	const home = join(dir, "home");
+	const agent = join(home, "agent");
+	const state = join(home, "state");
+	const repo = join(home, "projects/toy");
+	const index = join(agent, "INDEX.md");
+	const heavyLock = join(state, "heavy.lock");
+	const heavyOwner = join(state, "heavy.owner");
+	const heavyLog = join(state, "heavy.log");
+	for (const d of [join(agent, "blockers"), join(home, ".config/neurastream"), state, join(repo, "docs/plans")]) {
+		mkdirSync(d, { recursive: true });
+	}
+	const blocker = join(agent, "blockers/no-push");
+	writeFileSync(blocker, "#!/bin/sh\nexit 0\n");
+	chmodSync(blocker, 0o755);
+	writeFileSync(
+		join(home, ".config/neurastream/config.yml"),
+		`paths:
+  home: "${home}"
+  work_roots: ["${repo}"]
+  agent_dir: "${agent}"
+  queue_index: "${index}"
+  blockers: "${join(agent, "blockers")}"
+  queue_state: "${state}"
+  subagents: "${join(agent, "notes/subagents.md")}"
+  cancelled: "${join(agent, "CANCELLED.md")}"
+  unlock: "${join(agent, ".guard-unlock")}"
+  guard_log: "${join(home, "main-guard.log")}"
+  plan_guard_log: "${join(home, "plan-guard.log")}"
+  heavy_lock: "${heavyLock}"
+  heavy_owner: "${heavyOwner}"
+  heavy_log: "${heavyLog}"
+`,
+	);
+	gitRun("init", "-q", "-b", "main", repo);
+	const writePlan = (name: string, status: "complete" | "cancelled", doneCheck: string, extra: string[] = []): string => {
+		const p = join(repo, "docs/plans", name);
+		writeFileSync(p, plan(name, status, extra).replace("## Done check\n`true`", `## Done check\n\`${doneCheck}\``));
+		return p;
+	};
+	return { dir, home, agent, state, repo, index, heavyLock, heavyOwner, heavyLog, writePlan };
+}
+
+async function readUntilText(stream: ReadableStream<Uint8Array>, marker: string): Promise<string> {
+	const reader = stream.getReader();
+	const decoder = new TextDecoder();
+	let seen = "";
+	while (!seen.includes(marker)) {
+		const { value, done } = await reader.read();
+		if (done) break;
+		seen += decoder.decode(value);
+	}
+	reader.releaseLock();
+	return seen;
+}
+
+test("(a) parallel queue-close runs serialize their done checks through heavy-run", async () => {
+	const s = makeSerialSandbox("ns-qclose-serial-a-");
+	try {
+		const stamps = join(s.dir, "stamps.txt");
+		const planA = s.writePlan("20261020_1801_a.md", "complete", `echo "start A" >> "${stamps}"; sleep 0.3; echo "end A" >> "${stamps}"`);
+		const planB = s.writePlan("20261020_1802_b.md", "complete", `echo "start B" >> "${stamps}"; sleep 0.3; echo "end B" >> "${stamps}"`);
+		writeFileSync(s.index, `${planA}\n${planB}\n`);
+
+		const spawnClose = (p: string) =>
+			Bun.spawn(["bun", CLI, "queue-close", p], { env: childEnv(s.home), stdout: "pipe", stderr: "pipe" });
+		const procA = spawnClose(planA);
+		const procB = spawnClose(planB);
+		const [codeA, codeB] = await Promise.all([procA.exited, procB.exited]);
+		expect(codeA).toBe(0);
+		expect(codeB).toBe(0);
+		expect(existsSync(planA)).toBe(false);
+		expect(existsSync(planB)).toBe(false);
+
+		const lines = readFileSync(stamps, "utf8").trim().split("\n");
+		expect(lines).toHaveLength(4);
+		expect(lines[1]).toBe(lines[0]!.replace("start", "end"));
+		expect(lines[3]).toBe(lines[2]!.replace("start", "end"));
+	} finally {
+		rmSync(s.dir, { recursive: true, force: true });
+	}
+});
+
+test("(b) queue-close waits on an external heavy-run holder and prints waiting message", async () => {
+	const s = makeSerialSandbox("ns-qclose-serial-b-");
+	try {
+		const marker = join(s.dir, "marker.txt");
+		const planA = s.writePlan("20261020_1803_ext.md", "complete", `touch "${marker}"`);
+		writeFileSync(s.index, `${planA}\n`);
+
+		const holder = Bun.spawn(["bun", CLI, "heavy-run", "ext", "hold", "--", "sh", "-c", "echo READY; read x"], {
+			env: childEnv(s.home),
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		try {
+			await readUntilText(holder.stdout, "READY");
+
+			const closer = Bun.spawn(["bun", CLI, "queue-close", planA], {
+				env: childEnv(s.home),
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const stderrSeen = await readUntilText(closer.stderr, "[heavy-run] waiting — busy: ext | hold");
+			expect(stderrSeen).toContain("[heavy-run] waiting — busy: ext | hold");
+			expect(existsSync(marker)).toBe(false);
+
+			holder.stdin.end();
+			await holder.exited;
+			const code = await closer.exited;
+			expect(code).toBe(0);
+			expect(existsSync(planA)).toBe(false);
+			expect(existsSync(marker)).toBe(true);
+		} finally {
+			try { holder.kill(); } catch {}
+		}
+	} finally {
+		rmSync(s.dir, { recursive: true, force: true });
+	}
+});
+
+test("(c) re-entrant direction 1: heavy-run wrapping queue-close does not deadlock and keeps outer owner", () => {
+	const s = makeSerialSandbox("ns-qclose-serial-c-");
+	try {
+		const ownerSnap = join(s.dir, "owner-during-check.txt");
+		const planA = s.writePlan("20261020_1804_outer.md", "complete", `cat "${s.heavyOwner}" > "${ownerSnap}"`);
+		writeFileSync(s.index, `${planA}\n`);
+
+		const r = spawnSync("bun", [CLI, "heavy-run", "outer", "wrap", "--", "bun", CLI, "queue-close", planA], {
+			env: childEnv(s.home),
+			encoding: "utf8",
+			timeout: 10_000,
+		});
+		expect(r.status).toBe(0);
+		expect(existsSync(planA)).toBe(false);
+		expect(readFileSync(ownerSnap, "utf8")).toMatch(/^outer \| wrap \| since /);
+	} finally {
+		rmSync(s.dir, { recursive: true, force: true });
+	}
+});
+
+test("(d) re-entrant direction 2: queue-close done check calling heavy-run keeps owner, while different lock path still serializes", () => {
+	const s1 = makeSerialSandbox("ns-qclose-serial-d1-");
+	const s2 = makeSerialSandbox("ns-qclose-serial-d2-");
+	try {
+		const innerOut = join(s1.dir, "inner.txt");
+		const ownerAfter = join(s1.dir, "owner-after.txt");
+		const stamps2 = join(s2.dir, "stamps2.txt");
+		const script = `
+bun "${CLI}" heavy-run inner check -- sh -c 'echo inner-ok > "${innerOut}"' &&
+cat "${s1.heavyOwner}" > "${ownerAfter}" &&
+HOME="${s2.home}" bun -e '
+const [a, b] = await Promise.all([
+  Bun.spawn(["bun", "${CLI}", "heavy-run", "A", "other", "--", "sh", "-c", "echo \\"start A\\" >> \\"${stamps2}\\"; sleep 0.2; echo \\"end A\\" >> \\"${stamps2}\\""]).exited,
+  Bun.spawn(["bun", "${CLI}", "heavy-run", "B", "other", "--", "sh", "-c", "echo \\"start B\\" >> \\"${stamps2}\\"; sleep 0.2; echo \\"end B\\" >> \\"${stamps2}\\""]).exited,
+]);
+if (a !== 0 || b !== 0) process.exit(1);
+'`;
+		const planA = s1.writePlan("20261020_1805_inner.md", "complete", script.trim().replace(/\n/g, " "));
+		writeFileSync(s1.index, `${planA}\n`);
+
+		const r = spawnSync("bun", [CLI, "queue-close", planA], {
+			env: childEnv(s1.home),
+			encoding: "utf8",
+			timeout: 15_000,
+		});
+		expect(r.status).toBe(0);
+		expect(existsSync(planA)).toBe(false);
+		expect(readFileSync(innerOut, "utf8").trim()).toBe("inner-ok");
+		expect(readFileSync(ownerAfter, "utf8")).toContain("queue-close | 20261020_1805_inner.md");
+		const lines = readFileSync(stamps2, "utf8").trim().split("\n");
+		expect(lines).toHaveLength(4);
+		expect(lines[1]).toBe(lines[0]!.replace("start", "end"));
+		expect(lines[3]).toBe(lines[2]!.replace("start", "end"));
+	} finally {
+		rmSync(s1.dir, { recursive: true, force: true });
+		rmSync(s2.dir, { recursive: true, force: true });
+	}
+});
+
+test("(e) cancel and cached done-check paths do not block on an external heavy-run holder", async () => {
+	const s = makeSerialSandbox("ns-qclose-serial-e-");
+	try {
+		const cachedPlan = s.writePlan("20261020_1806_cached.md", "complete", "true");
+		const cancelledPlan = s.writePlan("20261020_1807_cancel.md", "cancelled", "true", ['Cancelled by owner: 2026-10-27 "drop"']);
+		writeFileSync(s.index, `${cachedPlan}\n`);
+		expect(spawnSync("bun", [CLI, "queue-close", cachedPlan], { env: childEnv(s.home), encoding: "utf8" }).status).toBe(0);
+		const month = new Date().toISOString().slice(0, 7).replace("-", "");
+		const archived = join(s.repo, "docs/plans/archive", month, "20261020_1806_cached.md");
+		copyFileSync(archived, cachedPlan);
+		rmSync(archived);
+		rmSync(s.index);
+		writeFileSync(s.index, `${cachedPlan}\n${cancelledPlan}\n`);
+
+		const holder = Bun.spawn(["bun", CLI, "heavy-run", "ext", "hold", "--", "sh", "-c", "echo READY; read x"], {
+			env: childEnv(s.home),
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		await readUntilText(holder.stdout, "READY");
+		try {
+			const rCancel = spawnSync("bun", [CLI, "queue-close", cancelledPlan], {
+				env: childEnv(s.home),
+				encoding: "utf8",
+				timeout: 5_000,
+			});
+			expect(rCancel.status).toBe(0);
+			expect(existsSync(cancelledPlan)).toBe(false);
+
+			const rCached = spawnSync("bun", [CLI, "queue-close", cachedPlan], {
+				env: childEnv(s.home),
+				encoding: "utf8",
+				timeout: 5_000,
+			});
+			expect(rCached.status).toBe(0);
+			expect(existsSync(cachedPlan)).toBe(false);
+		} finally {
+			holder.stdin.end();
+			await holder.exited;
+		}
+	} finally {
+		rmSync(s.dir, { recursive: true, force: true });
+	}
 });
 
 afterAll(() => {
