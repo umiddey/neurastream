@@ -242,6 +242,19 @@ describe("diff", () => {
 		expect(existsSync(join(f.repo, "new.txt"))).toBe(false);
 	});
 
+	test("a file the call only brought into scope is not a change: queue add must not delete a planner's plan", () => {
+		const f = fixture();
+		const plan = join(f.home, "other", "docs", "plans", "20261214_1115_x.md");
+		mkdirSync(join(f.home, "other", "docs", "plans"), { recursive: true });
+		writeFileSync(plan, "planner text\n");
+		const snap = takeSnapshot("A", "k", f.scope());
+		// `neurastream queue add` indexes the plan: the post-call scope copies it, the file itself is untouched.
+		const changes = diffSnapshot(snap, f.scope({ copy: [plan] }));
+		expect(changes).toEqual([]);
+		expect(applyChangeDecision(snap, f.scope({ copy: [plan] }), changes)).toEqual([]);
+		expect(readFileSync(plan, "utf8")).toBe("planner text\n");
+	});
+
 	test("secret-glob files are never copied, even when named", () => {
 		const f = fixture();
 		const env = join(f.repo, ".env");

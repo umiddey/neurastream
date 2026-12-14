@@ -426,13 +426,13 @@ export interface Unjudged {
 	why: "git failed" | "untracked over cap";
 }
 
-/** Diff of a taken snapshot against the worktree now: changed paths plus new untracked dirs (walked). Candidates are named and dirty files, snapshot files, names moved by a HEAD change, and files now under the untracked dirs the snapshot had. A root git failed on (either side) yields no candidates; `unjudged` names it, with each root over CAP_UNTRACKED. Not restored. */
+/** Diff of a taken snapshot against the worktree now: changed paths plus new untracked dirs (walked). Candidates are named and dirty files, snapshot files, names moved by a HEAD change, and files now under the untracked dirs the snapshot had. Named means named when the snapshot was taken (`snap.named`): a path the call only brought into scope (`queue add` indexing a plan) has no before fact and is not a change. A root git failed on (either side) yields no candidates; `unjudged` names it, with each root over CAP_UNTRACKED. Not restored. */
 export function diffSnapshot(snap: Taken, scope: Scope, unjudged: Unjudged[] = []): Change[] {
 	const ctx: Ctx = { ...scanRoots(scope), scope, bytes: new Map(), left: CAP_CALL };
 	const prior = new Map(snap.roots.map((r) => [r.top, new Set(r.untracked)]));
 	const copy = new Set(scope.copy.flatMap(expand));
 	const floor = Math.floor(snap.at / 1000);
-	const cands = new Set<string>([...Object.keys(snap.files), ...ctx.dirty, ...[...scope.copy, ...scope.stat].flatMap(expand)]);
+	const cands = new Set<string>([...Object.keys(snap.files), ...ctx.dirty, ...snap.named.flatMap(expand)]);
 	const newDirs: string[] = [];
 	const failed: string[] = [];
 	for (const r of ctx.roots) {
