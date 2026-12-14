@@ -97,7 +97,7 @@ export interface SweepSeams {
 }
 
 /** Per-entry sweep verdict, decided in parallel (panes are independent) then folded below; `entry` is a changed entry to write back. */
-type SweepVerdict = { paneId: string; verdict: "prune" | "keep" | "closed"; entry?: SweepPaneEntry };
+type SweepVerdict = { paneId: string; verdict: "prune" | "keep" | "closed"; entry?: SweepPaneEntry; note?: string | null };
 
 /**
  * Closes every allow-listed helper pane whose turn has stayed ended (`done`/`idle` — a recorded
@@ -122,7 +122,15 @@ export async function sweepDoneSpawns(cfg: Config, seams: SweepSeams, now = Date
 	const verdicts = await Promise.all(
 		Object.entries(panes).map(async ([paneId, entry]): Promise<SweepVerdict> => {
 			const listed = agents.find((a) => a.paneId === paneId);
-			if (!listed || listed.name !== entry.name) return { paneId, verdict: "prune" }; // hand-closed, or a reused paneId
+			if (!listed || listed.name !== entry.name) {
+				let note: string | null = null;
+				try {
+					note = reviewSpawnEnd(entry.name, cfg);
+				} catch {
+					// no ledger write may fail a sweep
+				}
+				return { paneId, verdict: "prune", note }; // hand-closed, or a reused paneId
+			}
 			const effectiveState = await endedTurn(listed, seams.busy);
 			if (effectiveState !== "done" && effectiveState !== "idle") {
 				const working: SweepPaneEntry = { name: entry.name, ts: entry.ts };
@@ -151,12 +159,12 @@ export async function sweepDoneSpawns(cfg: Config, seams: SweepSeams, now = Date
 	// A closed or gone pane whose helper left no Progress entry since its spawn gets one line on each
 	// staffed plan; its record stays for the next sweep unless that line reads back.
 	const untraced = new Set<string>();
-	for (const { paneId, verdict } of verdicts) {
+	for (const { paneId, verdict, note } of verdicts) {
 		if (verdict !== "closed" && verdict !== "prune") continue;
 		const entry = panes[paneId]!;
 		let held = false;
 		try {
-			held = traceHelperEnd(cfg, entry.name, paneId, verdict === "closed" ? "closed" : "gone", entry.ts, now);
+			held = traceHelperEnd(cfg, entry.name, paneId, verdict === "closed" ? "closed" : "gone", entry.ts, now, note);
 		} catch {
 			// no ledger write may fail a sweep
 		}
@@ -206,18 +214,20 @@ function namesSince(progress: string, name: string, since: string): boolean {
  * as the last Progress line of each plan the helper is staffed on, unless a Progress entry since its spawn already names it.
  * True only when every such line reads back; a plan missing on disk has nothing to trace.
  */
-function traceHelperEnd(cfg: Config, name: string, paneId: string, how: "closed" | "gone", spawnedAt: number, now: number): boolean {
+function traceHelperEnd(cfg: Config, name: string, paneId: string, how: "closed" | "gone", spawnedAt: number, now: number, note?: string | null): boolean {
 	const bound = helperPlan(name, readStaffingEntries(cfg.paths));
 	if (!bound) return true;
 	const since = strftime(Math.floor(spawnedAt / 60000) * 60, "%Y-%m-%d %H:%M");
-	const line = `- ${strftime(Math.floor(now / 1000), "%Y-%m-%d %H:%M")} neurastream: helper ${name} (pane ${paneId}) ${how} with no Progress entry since ${since}. Findings: none`;
+	const base = `- ${strftime(Math.floor(now / 1000), "%Y-%m-%d %H:%M")} neurastream: helper ${name} (pane ${paneId}) ${how} with no Progress entry since ${since}`;
+	const line = note ? `${base} (${note}). Findings: none` : `${base}. Findings: none`;
+	const recorded = (progress: string): boolean => (note ? progress.includes("wrote no verdict") && namesSince(progress, name, since) : namesSince(progress, name, since));
 	let held = true;
 	for (const file of bound.plans) {
 		const ok = withFileLock(`${file}.lock`, () => {
 			if (!existsSync(file)) return true;
 			const text = readFileSync(file, "utf8");
-			if (!namesSince(progressBody(text), name, since)) writeAtomicSync(file, withProgress(text, line));
-			return namesSince(progressBody(readFileSync(file, "utf8")), name, since);
+			if (!recorded(progressBody(text))) writeAtomicSync(file, withProgress(text, line));
+			return recorded(progressBody(readFileSync(file, "utf8")));
 		});
 		held = held && ok;
 	}

@@ -163,6 +163,35 @@ function recordReviewsUnlocked(e: PlanEditEvent, cfg: Config, spawns: Record<str
 	writeReviewSpawnsUnlocked(spawns, cfg.paths);
 }
 
+/** Reads the spawn's last blocked write refusal from `plan_guard_log` (tool.ts / changes.ts) and returns its rule and path, if any. */
+function lastBlockedRefusal(agentId: string, cfg: Config): { rule: string; path?: string } | null {
+	const file = cfg.paths.plan_guard_log;
+	if (!file) return null;
+	let raw: string;
+	try {
+		raw = readFileSync(file, "utf8");
+	} catch {
+		return null;
+	}
+	const writeTools = new Set(cfg.guards?.write_tools ?? ["write", "edit"]);
+	const prefix = `BLOCK sub:${agentId} `;
+	const lines = raw.split("\n");
+	for (let i = lines.length - 1; i >= 0; i--) {
+		const line = lines[i]!;
+		const idx = line.indexOf(prefix);
+		if (idx < 0) continue;
+		const rest = line.slice(idx + prefix.length);
+		const tool = /^tool=(\S+)/.exec(rest)?.[1];
+		if (!tool || !writeTools.has(tool)) continue;
+		const rule = /\brule=(\S+)/.exec(rest)?.[1];
+		if (!rule) continue;
+		const body = rest.replace(/^tool=\S+\s+/, "").replace(/\s+rule=\S+.*$/, "").trim();
+		const pathMatch = /(?:^|\s)(\/\S+)/.exec(body);
+		return { rule, path: pathMatch?.[1] };
+	}
+	return null;
+}
+
 /** P4k backstop, at a sub agent's end: a named review spawn whose PLAN REVIEW line reached no edit (a path the write targets miss) is recorded here. Returns Main's note when the spawn wrote no verdict at all. The binding is read once, outside the lock. */
 export function reviewSpawnEnd(agentId: string, cfg: Config): string | null {
 	const bound = helperPlan(agentId, readStaffingEntries(cfg.paths));
@@ -173,7 +202,11 @@ export function reviewSpawnEnd(agentId: string, cfg: Config): string | null {
 		if (!spawn || spawn.verdicts > 0) return;
 		const after = readPlanText(spawn.plan);
 		if (newProgressEntries(spawn.text, after).some(b => REVIEW_LINE.test(b))) recordReviewsUnlocked({ path: spawn.plan, before: spawn.text, after, agent: "sub", agentId }, cfg, spawns, bound, true);
-		else note = `${agentId} wrote no verdict on ${spawn.plan}.`;
+		else {
+			const blocked = lastBlockedRefusal(agentId, cfg);
+			const detail = blocked ? ` (blocked ${blocked.path ? `${blocked.path} ` : ""}[rule=${blocked.rule}])` : "";
+			note = `${agentId} wrote no verdict on ${spawn.plan}${detail}.`;
+		}
 	});
 	return note;
 }

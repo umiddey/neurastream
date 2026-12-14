@@ -324,3 +324,34 @@ test("a review spawn whose turn ends during the sweep records a PASS it finds as
 	expect(stopped).toEqual(["w1:p5"]);
 	expect(readFileSync(reviewsFile, "utf8")).toBe(reviewsBeforeSecondSweep);
 });
+
+test("a review spawn whose pane vanishes traces wrote no verdict with plan path and blocked rule; a still-listed ended pane keeps closed trace", async () => {
+	const { cfg, state } = sandbox();
+	cfg.paths.plan_guard_log = join(state, "plan-guard.log");
+	const plan = join(state, "plan.md");
+	const before = "# Plan\n\n## Progress\nStatus: open\n";
+	writeFileSync(plan, before);
+	recordReviewSpawn("rev-gone", plan, cfg.paths);
+	recordReviewSpawn("rev-listed", plan, cfg.paths);
+	writeFileSync(join(state, "staffing.json"), JSON.stringify({ [plan]: { names: ["rev-gone", "rev-listed"], at: 1, roles: { "rev-gone": "review", "rev-listed": "review" } } }));
+	writeFileSync(cfg.paths.plan_guard_log, `2026-12-14T16:13:56.000Z [main] BLOCK sub:rev-gone tool=edit ${plan} rule=sub.rule\n`);
+	recordSweepPane(cfg, "w1:p6", "rev-gone", SPAWNED_0141);
+	recordSweepPane(cfg, "w1:p7", "rev-listed", SPAWNED_0141);
+	const stopped: string[] = [];
+	const list = [agent("w1:p7", "rev-listed", "done")];
+
+	await sweepDoneSpawns(cfg, seams(list, stopped), AT_0152);
+	const afterGone = readFileSync(plan, "utf8");
+	expect(afterGone).toContain("wrote no verdict");
+	expect(afterGone).toContain(plan);
+	expect(afterGone).toContain("sub.rule");
+	expect(readSweepPanes(cfg)["w1:p6"]).toBeUndefined();
+
+	// Still-listed ended pane keeps today's closed trace (agent_end delivers the review note)
+	await sweepDoneSpawns(cfg, seams(list, stopped), AT_0152 + SWEEP_ENDED_GRACE_MS);
+	expect(stopped).toEqual(["w1:p7"]);
+	const afterClosed = readFileSync(plan, "utf8");
+	const closedLine = afterClosed.split("\n").find((l) => l.includes("rev-listed"));
+	expect(closedLine).toContain("closed with no Progress entry");
+	expect(closedLine).not.toContain("wrote no verdict");
+});
