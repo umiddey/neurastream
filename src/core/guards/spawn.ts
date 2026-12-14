@@ -129,13 +129,15 @@ export interface PriorityOutcome {
 const SKIP_LINE = /^\s*(?:[-*]\s+)?priority skip:\s*(.+?)\s+[—–-]\s*(.+?)\s*$/gim;
 
 /** One plan is idle when a subagent could start on it right now: open, no owner hold, not awaiting merge, no template errors, an unticked phase left, and not waiting on another open plan of the active index. */
-function priorityIdle(p: Plan, plans: Plan[], paths?: Pick<q.QueuePaths, "queue_state">): boolean {
-	if (p.waitsOn.some(f => plans.some(w => w.file === f && w.status === "open"))) return false;
+function priorityIdle(p: Plan, dependencies: q.QueueDependencies, paths?: Pick<q.QueuePaths, "queue_state">): boolean {
+	if (q.openWaits(p, dependencies).length > 0) return false;
 	return p.status === "open" && !p.waiting && !(paths ? q.awaitingMerge(p, paths) : false) && !p.errors.length && unticked(p).length > 0;
 }
 
 /**
- * Pure priority gate: for the brief's named plans, every higher plan in index order that is idle
+ * Pure priority gate: for the brief's named plans, any named plan with an open `Waits on:`
+ * prerequisite in the active index is refused immediately (even in a batch, when the parent is
+ * staffed, or when job info is unknown). Otherwise every higher plan in index order that is idle
  * and unstaffed needs proof before a lower plan takes a free slot; otherwise the spawn is refused.
  * Proof is either the higher plan's own `Waits on: <plan>` line for a plan still open in the index
  * (then it is not idle at all) or a `Priority skip: <path> — owner: "<words>"` line whose quoted
@@ -147,9 +149,21 @@ function priorityIdle(p: Plan, plans: Plan[], paths?: Pick<q.QueuePaths, "queue_
  * `Priority skip: <path> — Main: "<reason>"` line with ≥ 4 words is proof too; without `cfg` the
  * refusal behaviour is the pre-tier one. Any other skip line is refused.
  * `staffed === undefined` means the caller had no running-job info (CLI spawn without it): never
- * refuse. Plans already named by this call never block it.
+ * refuse for rank priority (open prerequisites still refuse). Plans already named by this call
+ * never block it for rank priority.
  */
 export function priorityProblem(plans: Plan[], named: string[], staffed: string[] | undefined, brief: string, messages: OwnerMessage[] = [], now: number = nowSec(), cfg?: Config): PriorityOutcome | null {
+	const dependencies = q.queueDependencies(plans);
+	for (const file of named) {
+		const at = dependencies.rank.get(file);
+		if (at === undefined) continue;
+		const plan = plans[at - 1]!;
+		const waits = q.openWaits(plan, dependencies);
+		if (waits.length) {
+			const blockers = waits.map(b => `${plans[b - 1]!.file} (rank ${b})`).join(", ");
+			return { problem: `plan ${plan.file} has open prerequisite(s): ${blockers} — finish or close them before implementing it` };
+		}
+	}
 	if (staffed === undefined) return { unknown: true };
 	const namedRanks = named.map(f => plans.findIndex(p => p.file === f)).filter(n => n >= 0);
 	if (!namedRanks.length) return null;
@@ -166,7 +180,7 @@ export function priorityProblem(plans: Plan[], named: string[], staffed: string[
 	const fresh = cfg ? now - cache.at < cfg.review.mr_cache_minutes * 60 : false;
 	for (let i = 0; i < higher.length; i++) {
 		const p = higher[i]!;
-		if (!priorityIdle(p, plans, cfg?.paths) || staffed.includes(p.file)) continue;
+		if (!priorityIdle(p, dependencies, cfg?.paths) || staffed.includes(p.file)) continue;
 		if (fresh && p.branch && (cache.repos[p.repo] ?? []).some(mr => mr.branch === p.branch)) continue;
 		const why = skipLines[p.file];
 		// Tier full (20261025_1940 P2): Main's own >= 4-word reason is proof enough; every other
