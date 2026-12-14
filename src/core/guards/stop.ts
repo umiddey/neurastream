@@ -129,12 +129,12 @@ export function checkInject(e: InjectEvent, cfg: Config, runnerSession?: string 
 // Plans still responsible for: open plans (parked "WAITING on owner", awaiting merge, or waiting on
 // another open plan excluded) plus queue problems.
 export function openQueue(paths: q.QueuePaths, reviewAgents: string[] = []): string[] {
-	const plans = q.activePlans(paths);
-	const rank = new Map(plans.map((p, i) => [p.file, i + 1]));
+	const plans = q.activePlans(paths, reviewAgents);
+	const dependencies = q.queueDependencies(plans);
 	const open = plans
-		.filter(p => !p.waiting && !q.awaitingMerge(p, paths) && q.openWaits(p, plans, rank).length === 0)
+		.filter(p => !p.waiting && !q.awaitingMerge(p, paths) && q.openWaits(p, dependencies).length === 0)
 		.map(p => p.file);
-	for (const prob of q.queueProblems(paths, reviewAgents)) open.push(`${prob.where}: ${prob.problem}`);
+	for (const prob of q.queueProblems(paths, reviewAgents, dependencies)) open.push(`${prob.where}: ${prob.problem}`);
 	const unique: string[] = [];
 	for (const item of open) if (!unique.includes(item)) unique.push(item);
 	return unique;

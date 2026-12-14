@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expandHome, parsePlan, queueProblems, queueSummary, splitWaiting, type QueuePaths } from "../src/core/queue/lib";
+import { dependencyOrderProblems, expandHome, openWaits, parsePlan, queueDependencies, queueProblems, queueSummary, splitWaiting, type Plan, type QueuePaths } from "../src/core/queue/lib";
 
 function queuePaths(dir: string, index: string): QueuePaths {
 	return {
@@ -15,6 +15,69 @@ function queuePaths(dir: string, index: string): QueuePaths {
 		unlock: join(dir, ".guard-unlock"),
 	};
 }
+
+function dependencyPlan(name: string, waitsOn: string[] = [], status: Plan["status"] = "open"): Plan {
+	const p = parsePlan("/repo", `/repo/${name}.md`, `# ${name}\n\n## Progress\nStatus: ${status}\n`);
+	return { ...p, status, waitsOn: waitsOn.map(target => `/repo/${target}.md`) };
+}
+
+test("a diamond shares prerequisites without duplicate blockers or false cycles", () => {
+	const root = dependencyPlan("Root");
+	const left = dependencyPlan("Left", ["Root", "Root"]);
+	const right = dependencyPlan("Right", ["Root"]);
+	const tip = dependencyPlan("Tip", ["Left", "Right", "Left"]);
+	const plans = [root, left, right, tip];
+	const dependencies = queueDependencies(plans);
+	expect(openWaits(root, dependencies)).toEqual([]);
+	expect(openWaits(left, dependencies)).toEqual([1]);
+	expect(openWaits(right, dependencies)).toEqual([1]);
+	expect(openWaits(tip, dependencies)).toEqual([2, 3]);
+	expect(dependencyOrderProblems(plans, dependencies)).toEqual([]);
+	expect(dependencies.unresolved.size).toBe(0);
+});
+
+test("self and multi-plan cycles name a concrete closed path and retain order diagnostics", () => {
+	const self = dependencyPlan("Self", ["Self", "Self"]);
+	expect(dependencyOrderProblems([self])).toEqual([
+		'#1 Self dependency cycle: #1 Self -> #1 Self; remove a "Waits on" edge to break the cycle',
+	]);
+	const plans = [
+		dependencyPlan("A", ["B", "B"]),
+		dependencyPlan("B", ["C"]),
+		dependencyPlan("C", ["A"]),
+	];
+	expect(dependencyOrderProblems(plans)).toEqual([
+		'#1 A waits on #2 B; it cannot sit above it — move #2 up first or remove the "Waits on" line',
+		'#2 B waits on #3 C; it cannot sit above it — move #3 up first or remove the "Waits on" line',
+		'#1 A dependency cycle: #1 A -> #2 B -> #3 C -> #1 A; remove a "Waits on" edge to break the cycle',
+	]);
+});
+
+test("complete, cancelled, archived and missing targets are nonblocking; unresolved names remain visible", () => {
+	const closed = dependencyPlan("Closed", ["Closed"], "complete");
+	const cancelled = dependencyPlan("Cancelled", ["Cancelled"], "cancelled");
+	const invalid = dependencyPlan("Invalid", [], null);
+	const p = dependencyPlan("Ready", ["Closed", "Cancelled", "archive/202612/Old", "Missing", "Missing", "Invalid"]);
+	const plans = [p, closed, cancelled, invalid];
+	const dependencies = queueDependencies(plans);
+	expect(openWaits(p, dependencies)).toEqual([]);
+	expect(openWaits(closed, dependencies)).toEqual([]);
+	expect(openWaits(cancelled, dependencies)).toEqual([]);
+	expect(dependencyOrderProblems(plans, dependencies)).toEqual([]);
+	expect(dependencies.unresolved.get(p.file)).toEqual([
+		"/repo/archive/202612/Old.md", "/repo/Missing.md", "/repo/Invalid.md",
+	]);
+});
+
+test("a fresh snapshot reflects completion and reopening without stale edges", () => {
+	const parent = dependencyPlan("Parent");
+	const child = dependencyPlan("Child", ["Parent"]);
+	expect(openWaits(child, queueDependencies([parent, child]))).toEqual([1]);
+	parent.status = "complete";
+	expect(openWaits(child, queueDependencies([parent, child]))).toEqual([]);
+	parent.status = "open";
+	expect(openWaits(child, queueDependencies([parent, child]))).toEqual([1]);
+});
 
 const CHECK = " — still true if: ";
 

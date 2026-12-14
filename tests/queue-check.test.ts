@@ -8,7 +8,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, type Config } from "../src/core/config.ts";
-import { cancelledMatches, DONE_CLAIM_SINCE, holdWarnings, queueProblems, readPlans, type Plan } from "../src/core/queue/lib.ts";
+import { cancelledMatches, DONE_CLAIM_SINCE, holdWarnings, queueProblems, queueSummary, readPlans, type Plan } from "../src/core/queue/lib.ts";
 
 const BAN = "ban-blocks-guard-noted-recorded-be9d";
 const OTHER = "ban-other-name-not-this-one";
@@ -163,6 +163,40 @@ test("a new hold without still true if warns only and never fails queue-check", 
 	writeFileSync(DONE_PLAN, donePlanText(`- ${DONE_CLAIM_SINCE} Main: started P2\n  Findings: none`, `WAITING on owner: ${DONE_CLAIM_SINCE} unlock gateforge — blocked: P2 stuck — why you: guard file`));
 	writeFileSync(join(AGENT, "INDEX.md"), `${DONE_PLAN}\n`);
 	expect(queueProblems(cfg.paths).filter(p => p.where === DONE_PLAN)).toEqual([]);
+});
+
+test("queue problems and summary report cycles once with their plan paths", () => {
+	boot();
+	const a = join(REPO, "docs/plans/20261101_0901_a.md");
+	const b = join(REPO, "docs/plans/20261101_0902_b.md");
+	writeFileSync(a, donePlanText("").replace("# Done claims", "# A") + `Waits on: ${b}\nWaits on: ${b}\n`);
+	writeFileSync(b, donePlanText("").replace("# Done claims", "# B") + `Waits on: ${a}\n`);
+	writeFileSync(join(AGENT, "INDEX.md"), `${a}\n${b}\n`);
+	const problems = queueProblems(cfg.paths).filter(p => /waits on|dependency cycle/.test(p.problem));
+	expect(problems).toHaveLength(2);
+	expect(problems.every(p => p.where === a)).toBe(true);
+	expect(problems[0]!.problem).toContain("#1 A waits on #2 B");
+	expect(problems[1]!.problem).toContain("#1 A -> #2 B -> #1 A");
+	const summary = queueSummary(cfg.paths);
+	expect(summary.match(/waits on #2/g)).toHaveLength(2); // one flag, one order problem
+	expect(summary).toContain(`${a}: ${problems[1]!.problem}`);
+});
+
+test("an archived dependency and an unresolved name warn without failing queue problems", () => {
+	boot();
+	const archive = join(REPO, "docs/plans/archive/202612");
+	mkdirSync(archive, { recursive: true });
+	const old = join(archive, "20261101_0903_old.md");
+	const missing = join(REPO, "docs/plans/missing.md");
+	writeFileSync(old, donePlanText("").replace("Status: open", "Status: complete"));
+	writeFileSync(DONE_PLAN, donePlanText("") + `Waits on: ${old}\nWaits on: ${missing}\nWaits on: ${missing}\n`);
+	writeFileSync(join(AGENT, "INDEX.md"), `${DONE_PLAN}\n`);
+	expect(queueProblems(cfg.paths)).toEqual([]);
+	const summary = queueSummary(cfg.paths);
+	expect(summary).not.toContain("waits on #");
+	expect(summary).toContain(`warning: unresolved Waits on: ${old}`);
+	expect(summary.split(`warning: unresolved Waits on: ${missing}`)).toHaveLength(2);
+	expect(summary).toContain("Main: verify this target; nonblocking");
 });
 
 afterAll(() => {
