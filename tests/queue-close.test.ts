@@ -25,6 +25,12 @@ const COMPLETE = join(TOY, "docs/plans/20261020_1200_done.md");
 const CANCELLED = join(TOY, "docs/plans/20261020_1300_drop.md");
 
 const queueEnvBefore = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith("QUEUE_")));
+const pathBefore = process.env.PATH;
+const NO_RUNNER_BIN = join(TMP, "no-runner-bin");
+mkdirSync(NO_RUNNER_BIN, { recursive: true });
+writeFileSync(join(NO_RUNNER_BIN, "ps"), "#!/bin/sh\necho '1 sh'\n");
+chmodSync(join(NO_RUNNER_BIN, "ps"), 0o755);
+process.env.PATH = `${NO_RUNNER_BIN}:${pathBefore ?? ""}`;
 
 function seed(): Config {
 	for (const d of [join(AGENT, "blockers"), join(TOY, "docs/plans"), join(HOME, ".config/neurastream"), QUEUE_STATE]) {
@@ -582,8 +588,58 @@ test("(e) cancel and cached done-check paths do not block on an external heavy-r
 	}
 });
 
+test("(f) queue-close waits on active CI job and runs done check after CI release", async () => {
+	const s = makeSerialSandbox("ns-qclose-serial-f-");
+	try {
+		const bin = join(s.dir, "ci-bin");
+		mkdirSync(bin);
+		const sock = join(s.dir, "runner.sock");
+		const jobsFile = join(s.dir, "ci-jobs.txt");
+		writeFileSync(sock, "");
+		writeFileSync(jobsFile, "c111\t18948423980\thttps://gitlab.example/jobs/18948423980\n");
+		writeFileSync(join(bin, "ps"), "#!/bin/sh\necho '101 gitlab-runner'\n");
+		writeFileSync(join(bin, "lsof"), `#!/bin/sh\nprintf 'p101\\nn%s\\n' ${JSON.stringify(sock)}\n`);
+		writeFileSync(
+			join(bin, "docker"),
+			`#!/bin/sh
+if [ "$1" = "-H" ]; then shift 2; fi
+if [ "$1" = "context" ] && [ "$2" = "inspect" ]; then printf 'unix://%s\\n' ${JSON.stringify(sock)}; exit 0; fi
+if [ "$1" = "ps" ]; then cat ${JSON.stringify(jobsFile)}; exit 0; fi
+exit 1
+`,
+		);
+		chmodSync(join(bin, "ps"), 0o755);
+		chmodSync(join(bin, "lsof"), 0o755);
+		chmodSync(join(bin, "docker"), 0o755);
+
+		const marker = join(s.dir, "marker.txt");
+		const planA = s.writePlan("20261020_1808_ci.md", "complete", `touch "${marker}"`);
+		writeFileSync(s.index, `${planA}\n`);
+
+		const env = { ...childEnv(s.home), PATH: `${bin}:${pathBefore ?? ""}` };
+		const closer = Bun.spawn(["bun", CLI, "queue-close", planA], { env, stdout: "pipe", stderr: "pipe" });
+		try {
+			const stderrSeen = await readUntilText(closer.stderr, "[heavy-run] waiting — busy: CI job 18948423980");
+			expect(stderrSeen).toContain("[heavy-run] waiting — busy: CI job 18948423980 | https://gitlab.example/jobs/18948423980");
+			expect(existsSync(marker)).toBe(false);
+
+			writeFileSync(jobsFile, "");
+			const code = await closer.exited;
+			expect(code).toBe(0);
+			expect(existsSync(planA)).toBe(false);
+			expect(existsSync(marker)).toBe(true);
+		} finally {
+			try { closer.kill(); } catch {}
+		}
+	} finally {
+		rmSync(s.dir, { recursive: true, force: true });
+	}
+});
+
 afterAll(() => {
 	for (const k of Object.keys(process.env)) if (k.startsWith("QUEUE_")) delete process.env[k];
 	for (const [k, v] of Object.entries(queueEnvBefore)) if (v !== undefined) process.env[k] = v;
+	if (pathBefore === undefined) delete process.env.PATH;
+	else process.env.PATH = pathBefore;
 	rmSync(TMP, { recursive: true, force: true });
 });

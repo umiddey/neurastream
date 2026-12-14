@@ -34,6 +34,8 @@ function sandbox(): Sandbox {
     if (!real) throw new Error(`test needs ${name} on PATH`);
     symlinkSync(real, join(bin, name));
   }
+  writeFileSync(join(bin, "ps"), "#!/bin/sh\necho '1 sh'\n");
+  chmodSync(join(bin, "ps"), 0o755);
   const cfgFile = join(dir, "cfg.json");
   writeFileSync(
     cfgFile,
@@ -160,10 +162,12 @@ process.exit(tmpSnapshot([], {
 });
 
 test("(5) machine-guard does not alert busy on a free lock when heavy_path is missing", async () => {
+  const s = sandbox();
   const home = `/tmp/neurastream-home-p3-guard-${Date.now()}`;
   mkdirSync(home, { recursive: true });
+  DIRS.push(home);
   const r = Bun.spawnSync([process.execPath, join(import.meta.dir, "..", "src/cli/main.ts"), "machine-guard"], {
-    env: { ...process.env, HOME: home },
+    env: { ...process.env, HOME: home, PATH: `${join(s.dir, "bin")}:${process.env.PATH ?? ""}` },
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -200,4 +204,161 @@ process.exit(heavyRun(process.argv.slice(3), cfg, { timeout }));
   expect(log).toMatch(/END\s+D \| slow \| timeout\n/);
   expect(log).toMatch(/END\s+E \| fail \| exit 1\n/);
   expect(statusOf(s)).toBe("free\n");
+});
+
+interface CiSandboxOpts {
+  psOut?: string;
+  lsofOut?: string;
+  contextHosts?: Record<string, string>;
+  initialRows?: string;
+}
+
+function ciSandbox(opts: CiSandboxOpts = {}) {
+  const s = sandbox();
+  const bin = join(s.dir, "bin");
+  const jobsFile = join(s.dir, "ci-jobs.txt");
+  const probesFile = join(s.dir, "ci-probes.txt");
+  const runnerSock = join(s.dir, "runner.sock");
+  const altSock = join(s.dir, "alt.sock");
+  writeFileSync(runnerSock, "");
+  writeFileSync(altSock, "");
+  writeFileSync(jobsFile, opts.initialRows ?? "");
+  writeFileSync(probesFile, "");
+
+  const psBody = opts.psOut ?? "101 gitlab-runner\n";
+  writeFileSync(join(bin, "ps"), `#!/bin/sh\nprintf '%s' ${JSON.stringify(psBody)}\n`);
+  chmodSync(join(bin, "ps"), 0o755);
+
+  const lsofBody = opts.lsofOut ?? `p101\nn${runnerSock}\n`;
+  writeFileSync(join(bin, "lsof"), `#!/bin/sh\nprintf '%s' ${JSON.stringify(lsofBody)}\n`);
+  chmodSync(join(bin, "lsof"), 0o755);
+
+  const ctxMap = opts.contextHosts ?? { default: `unix://${runnerSock}` };
+  writeFileSync(
+    join(bin, "docker"),
+    `#!/bin/sh
+host=""
+if [ "$1" = "-H" ]; then
+  host="$2"
+  shift 2
+fi
+if [ "$1" = "context" ] && [ "$2" = "inspect" ]; then
+  ctx="default"
+  if [ "$3" != "--format" ] && [ -n "$3" ]; then ctx="$3"; fi
+  case "$ctx" in
+${Object.entries(ctxMap)
+  .map(([k, v]) => `    ${JSON.stringify(k)}) printf '%s\\n' ${JSON.stringify(v)}; exit 0 ;;`)
+  .join("\n")}
+    *) echo "context $ctx not found" >&2; exit 1 ;;
+  esac
+fi
+if [ "$1" = "ps" ]; then
+  echo "$host" >> ${JSON.stringify(probesFile)}
+  if [ "$host" = ${JSON.stringify(`unix://${altSock}`)} ]; then
+    exit 0
+  fi
+  cat ${JSON.stringify(jobsFile)}
+  exit 0
+fi
+exit 1
+`,
+  );
+  chmodSync(join(bin, "docker"), 0o755);
+
+  const statusWithCode = (extraEnv: Env = {}) => {
+    const r = Bun.spawnSync([process.execPath, s.driver, "--status"], {
+      env: { ...s.env, ...extraEnv },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    return { code: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString() };
+  };
+
+  const runWithEnv = async (who: string, what: string, cmd: string[], extraEnv: Env = {}) => {
+    const p = Bun.spawn([process.execPath, s.driver, who, what, "--", ...cmd], {
+      env: { ...s.env, ...extraEnv },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
+    return { code: await p.exited, stdout, stderr };
+  };
+
+  return { ...s, jobsFile, probesFile, runnerSock, altSock, statusWithCode, runWithEnv };
+}
+
+test("(6) active CI blocks heavy-run and --status names the job; release admits once with exit code and logs", async () => {
+  const s = ciSandbox({
+    initialRows: "c111\t18948423980\thttps://gitlab.example/jobs/18948423980\n",
+  });
+  const st = s.statusWithCode();
+  expect(st.code).toBe(0);
+  expect(st.stdout).toBe("busy: CI job 18948423980 | https://gitlab.example/jobs/18948423980\n");
+
+  const marker = join(s.dir, "ran.marker");
+  const child = Bun.spawn(
+    [process.execPath, s.driver, "sol", "ci-test", "--", "sh", "-c", `echo ran > "${marker}"; exit 7`],
+    { env: s.env, stdout: "pipe", stderr: "pipe" },
+  );
+  try {
+    let seen = "";
+    const reader = child.stderr.getReader();
+    const dec = new TextDecoder();
+    while (!seen.includes("busy: CI job 18948423980")) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      seen += dec.decode(value);
+    }
+    reader.releaseLock();
+    expect(seen).toContain("[heavy-run] waiting — busy: CI job 18948423980 | https://gitlab.example/jobs/18948423980");
+    expect(existsSync(marker)).toBe(false);
+    const logDuring = existsSync(join(s.dir, "heavy.log")) ? readFileSync(join(s.dir, "heavy.log"), "utf8") : "";
+    expect(logDuring).not.toContain("START");
+
+    // Lock is released while waiting on CI.
+    expect(s.statusWithCode().stdout).toBe("busy: CI job 18948423980 | https://gitlab.example/jobs/18948423980\n");
+
+    writeFileSync(s.jobsFile, "");
+    const code = await child.exited;
+    expect(code).toBe(7);
+    expect(readFileSync(marker, "utf8")).toBe("ran\n");
+    const logAfter = readFileSync(join(s.dir, "heavy.log"), "utf8");
+    expect(logAfter).toContain("START sol | ci-test");
+    expect(logAfter).toContain("END   sol | ci-test | exit 7");
+    expect(readFileSync(join(s.dir, "heavy.owner"), "utf8")).toBe("");
+  } finally {
+    try { child.kill(); } catch {}
+  }
+});
+
+test("(7) DOCKER_HOST / DOCKER_CONTEXT pointing to empty alternate Unix daemon returns unknown/1 while CI runs on runner daemon", async () => {
+  const s = ciSandbox({
+    initialRows: "c111\t18948423980\thttps://gitlab.example/jobs/18948423980\n",
+  });
+  // Write alt context support into docker stub via contextHosts:
+  const sCtx = ciSandbox({
+    initialRows: "c111\t18948423980\thttps://gitlab.example/jobs/18948423980\n",
+    contextHosts: {
+      default: `unix://${join(s.dir, "unused.sock")}`,
+      alt: `unix://${s.altSock}`,
+    },
+  });
+  writeFileSync(join(sCtx.dir, "bin", "lsof"), `#!/bin/sh\nprintf 'p101\\nn%s\\n' ${JSON.stringify(sCtx.runnerSock)}\n`);
+
+  for (const [label, target, extraEnv] of [
+    ["DOCKER_HOST", s, { DOCKER_HOST: `unix://${s.altSock}` }],
+    ["DOCKER_CONTEXT", sCtx, { DOCKER_CONTEXT: "alt" }],
+  ] as const) {
+    const st = target.statusWithCode(extraEnv);
+    expect(st.code, `${label} --status exit`).toBe(1);
+    expect(st.stdout, `${label} --status stdout`).not.toContain("free");
+    expect(st.stderr, `${label} --status stderr`).not.toBe("");
+
+    const marker = join(target.dir, `ran-${label}.marker`);
+    const r = await target.runWithEnv("sol", `alt-${label}`, ["sh", "-c", `touch "${marker}"`], extraEnv);
+    expect(r.code, `${label} run exit`).toBe(1);
+    expect(existsSync(marker), `${label} marker`).toBe(false);
+    const log = existsSync(join(target.dir, "heavy.log")) ? readFileSync(join(target.dir, "heavy.log"), "utf8") : "";
+    expect(log, `${label} START`).not.toContain("START");
+  }
 });
