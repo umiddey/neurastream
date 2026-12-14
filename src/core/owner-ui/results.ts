@@ -8,7 +8,7 @@ import type { Config } from "../config.ts";
 import { readEvents } from "../agent-score.ts";
 import { readMetricEvents } from "../metrics.ts";
 import { gitTop, type QueuePaths } from "../queue/lib.ts";
-import { featuresReport, gatherTags, loadPlans, prepareLedger, releasesReport, type FeaturesReport, type ReleaseRow, type ReleaseSideStats, type ReleasesReport } from "../results.ts";
+import { featuresReport, gatherTags, incompleteReasons, loadPlans, prepareLedger, releasesReport, type FeaturesReport, type ReleaseRow, type ReleaseSideStats, type ReleasesReport } from "../results.ts";
 import { esc, na } from "./auth.ts";
 
 export interface ResultsData {
@@ -243,10 +243,7 @@ function resultsCoverageHtml(features: FeaturesReport): string {
 	const c = features.coverage;
 	if (!c) return "";
 	const history = c.historyFrom === null ? "none" : strftime(c.historyFrom, "%Y-%m-%d %H:%M");
-	const reasons: string[] = [];
-	if (c.historyFrom === null) reasons.push("no retained run history");
-	if (c.missingPrices > 0) reasons.push(`${c.missingPrices} unpriced message(s)`);
-	if (c.unknownBeginnings > 0) reasons.push(`${c.unknownBeginnings} chain(s) with unknown beginning`);
+	const reasons = incompleteReasons(c);
 	const incomplete = reasons.length ? `<p class="sub">Incomplete history: ${esc(reasons.join("; "))}.</p>` : "";
 	return `<p class="sub">Totals (closed in window, retained &lt; end): product $${c.totals.product.toFixed(2)} · maintenance $${c.totals.maintenance.toFixed(2)} · overhead $${c.totals.overhead.toFixed(2)} (windowed).</p>` +
 		`<p class="sub">Coverage: history from ${esc(history)} · direct $${c.direct.toFixed(2)} · estimated $${c.estimated.toFixed(2)} · unattributed $${c.unattributed.toFixed(2)} · undated $${c.undated.toFixed(2)} · missing prices: ${c.missingPrices} · unknown beginnings: ${c.unknownBeginnings}.</p>` +

@@ -14,7 +14,7 @@ import { providerFindings } from "../core/trace-provider.ts";
 import { bloatRules } from "../core/trace-bloat.ts";
 import { getAdapter } from "../adapters/index.ts";
 import { readEvents } from "../core/agent-score.ts";
-import { featuresReport, gatherTags, loadPlans, prepareLedger, releasesReport, type FeaturesReport, type ReleasesReport } from "../core/results.ts";
+import { featuresReport, gatherTags, incompleteReasons, loadPlans, prepareLedger, releasesReport, type FeaturesReport, type ReleasesReport } from "../core/results.ts";
 import { activePlans, gitTop } from "../core/queue/lib.ts";
 import { recheckHolds, spawnHoldRunner, staleHoldLines, type HoldRunner } from "../core/waiting-check.ts";
 import { assignDumps, bloatReport } from "./traces.ts";
@@ -145,14 +145,6 @@ function localStamp(ts: number): string {
 	const d = new Date(ts * 1000);
 	const two = (n: number) => String(n).padStart(2, "0");
 	return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
-}
-
-function incompleteReasons(c: { historyFrom: number | null; missingPrices: number; unknownBeginnings: number }): string[] {
-	const reasons: string[] = [];
-	if (c.historyFrom === null) reasons.push("no retained run history");
-	if (c.missingPrices > 0) reasons.push(`${c.missingPrices} unpriced message(s)`);
-	if (c.unknownBeginnings > 0) reasons.push(`${c.unknownBeginnings} chain(s) with unknown beginning`);
-	return reasons;
 }
 
 function featuresTable(r: FeaturesReport): string {

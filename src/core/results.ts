@@ -347,6 +347,15 @@ export interface KindSummary {
 	openSunk: number;
 }
 
+/** Why a cost report's history is incomplete, one phrase per gap; the CLI and Results tab both print these. */
+export function incompleteReasons(c: { historyFrom: number | null; missingPrices: number; unknownBeginnings: number }): string[] {
+	const reasons: string[] = [];
+	if (c.historyFrom === null) reasons.push("no retained run history");
+	if (c.missingPrices > 0) reasons.push(`${c.missingPrices} unpriced message(s)`);
+	if (c.unknownBeginnings > 0) reasons.push(`${c.unknownBeginnings} chain(s) with unknown beginning`);
+	return reasons;
+}
+
 export interface CostCoverage {
 	/** Earliest timestamp across retained runs; null when no run history is available. */
 	historyFrom: number | null;
