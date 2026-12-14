@@ -1399,6 +1399,71 @@ export function queueProblems(paths: QueuePaths, reviewAgents: string[] = [], de
 	return probs;
 }
 
+/** Readiness metrics derived from one QueueDependencies snapshot (input for 5D scheduling). */
+export interface QueueReadiness {
+	/** 1-based ranks of open plans with no owner hold and no open prerequisites, in index order. */
+	eligible: number[];
+	/** Direct open dependents (1-based ranks in index order) per plan file. */
+	dependents: Map<string, number[]>;
+	/** Unique open downstream plan count per open plan file (shared descendants counted once). */
+	downstream: Map<string, number>;
+	/** Longest remaining open chain starting at each open plan file, in plan units (1 = leaf). */
+	chain: Map<string, number>;
+}
+
+/** Derive eligibility, direct dependents, unique downstream counts, and longest remaining chains from one snapshot. */
+export function queueReadiness(dependencies: QueueDependencies): QueueReadiness {
+	const { plans, rank, waits } = dependencies;
+	const eligible: number[] = [];
+	const dependents = new Map<string, number[]>();
+	for (const p of plans) {
+		if (p.status !== "open") continue;
+		const at = rank.get(p.file)!;
+		const blockers = waits.get(p.file) ?? [];
+		if (!p.waiting && blockers.length === 0) eligible.push(at);
+		for (const blocker of blockers) {
+			if (blocker === at) continue;
+			const blockerFile = plans[blocker - 1]!.file;
+			const list = dependents.get(blockerFile);
+			if (list) list.push(at);
+			else dependents.set(blockerFile, [at]);
+		}
+	}
+	const downstream = new Map<string, number>();
+	const chain = new Map<string, number>();
+	const memo = new Map<number, number>();
+	const active = new Set<number>();
+	const longest = (at: number): number => {
+		const cached = memo.get(at);
+		if (cached !== undefined) return cached;
+		if (active.has(at)) return 0;
+		active.add(at);
+		let best = 0;
+		for (const child of dependents.get(plans[at - 1]!.file) ?? []) {
+			best = Math.max(best, longest(child));
+		}
+		active.delete(at);
+		const val = 1 + best;
+		memo.set(at, val);
+		return val;
+	};
+	for (const p of plans) {
+		if (p.status !== "open") continue;
+		const start = rank.get(p.file)!;
+		const seen = new Set<number>([start]);
+		const stack = [...(dependents.get(p.file) ?? [])];
+		while (stack.length) {
+			const next = stack.pop()!;
+			if (seen.has(next)) continue;
+			seen.add(next);
+			stack.push(...(dependents.get(plans[next - 1]!.file) ?? []));
+		}
+		downstream.set(p.file, seen.size - 1);
+		chain.set(p.file, longest(start));
+	}
+	return { eligible, dependents, downstream, chain };
+}
+
 /** Queue ranks of the open queue plans an open plan waits on (I-20261025-208); empty when it is free to start. */
 export function openWaits(p: Plan, dependencies: QueueDependencies): number[] {
 	return dependencies.waits.get(p.file) ?? [];
@@ -1480,8 +1545,17 @@ export function queueSummary(paths: QueuePaths, reviewAgents: string[] = [], sta
 	const index = paths.queue_index;
 	const plans = activePlans(paths, reviewAgents);
 	const dependencies = queueDependencies(plans);
+	const readiness = queueReadiness(dependencies);
 	const repos = [...new Set(plans.map(p => p.repo))];
 	const lines = [`Queue (${index}): ${plans.length ? `${plans.length} plan(s) in ${repos.length} repo(s)` : "empty, no open work"}`];
+	if (plans.length) {
+		const shownEligible = readiness.eligible.slice(0, cap).map(at => `#${at}`);
+		const moreEligible = readiness.eligible.length - shownEligible.length;
+		const eligibleText = shownEligible.length
+			? `${shownEligible.join(", ")}${moreEligible > 0 ? ` (+${moreEligible} more)` : ""}`
+			: "none";
+		lines.push(`Eligible: ${eligibleText}`);
+	}
 	let claimStore: Pick<ClaimStore, "holder"> | null = null;
 	let stale: ReadonlySet<string> = new Set<string>();
 	if (staleOrClaims != null && typeof (staleOrClaims as Pick<ClaimStore, "holder">).holder === 'function') {
@@ -1507,8 +1581,12 @@ export function queueSummary(paths: QueuePaths, reviewAgents: string[] = [], sta
 					: `held by ${holder.main} since ${strftime(holder.since, "%H:%M")}`)
 			: "";
 		const flags = [status, done, hold, ...waits, claimFlag, p.priorityId ?? ""].filter(Boolean).join(", ");
+		const impact = p.status === "open"
+			? `(unblocks ${readiness.downstream.get(p.file) ?? 0}, chain ${readiness.chain.get(p.file) ?? 1})`
+			: "";
 		const goal = items(sections(p.text).get("goal") ?? "")[0]?.slice(0, 100) ?? "";
-		lines.push(`  ${i + 1}. ${p.file} [${flags}] ${goal}`);
+		const tail = [impact, goal].filter(Boolean).join(" ");
+		lines.push(`  ${i + 1}. ${p.file} [${flags}]${tail ? ` ${tail}` : ""}`);
 		for (const name of dependencies.unresolved.get(p.file) ?? [])
 			lines.push(`    warning: unresolved Waits on: ${name} — Main: verify this target; nonblocking until it is an open indexed plan`);
 	});

@@ -24,7 +24,7 @@ import { inboxPath, agentRows, buildPageData, ciRows, computeResults, dropSlot, 
 import type { TeamView } from "../src/core/team-client.ts";
 import type { ChainRow, FeaturesReport, ReleaseRow, ReleaseSideStats } from "../src/core/results.ts";
 import { runWorkspace } from "../src/cli/workspace.ts";
-import { parsePlan } from "../src/core/queue/lib.ts";
+import { parsePlan, queueSummary } from "../src/core/queue/lib.ts";
 import { parseWhoisLogin, type Tailscale } from "../src/core/tailscale.ts";
 
 const OWNER = "owner@example.com";
@@ -2475,4 +2475,29 @@ test("the to picker targets a running Main; a stale target is refused; plain tex
 	expect((await postMessage(svc, { text: "plain to all" }, [])).status).toBe(303);
 	expect(inboxRecords()[1]).toMatchObject({ to: "" });
 	releaseA();
+});
+
+test("UI queueRows and questionRows stay consistent with queueSummary on closed/missing Waits on targets", () => {
+	const dir = mkdtempSync(join(TMP, "ui-readiness-"));
+	const repo = join(dir, "repo");
+	mkdirSync(join(repo, "docs/plans"), { recursive: true });
+	const done = join(repo, "docs/plans/20261214_0100_done.md");
+	const held = join(repo, "docs/plans/20261214_0101_held.md");
+	const ready = join(repo, "docs/plans/20261214_0102_ready.md");
+	const child = join(repo, "docs/plans/20261214_0103_child.md");
+	writeFileSync(done, "# Done plan\n\n## Phases\n- [x] P1\n\n## Progress\nStatus: complete\n");
+	writeFileSync(held, `# Held plan\n\n## Phases\n- [ ] P1\n\n## Progress\nStatus: open\nWAITING on owner: ${QUESTION}\n`);
+	writeFileSync(ready, `# Ready plan\n\n## Phases\n- [ ] P1\n\n## Progress\nStatus: open\nWaits on: ${done}\n`);
+	writeFileSync(child, `# Child plan\n\n## Phases\n- [ ] P1\n\n## Progress\nStatus: open\nWaits on: ${held}\n`);
+	const index = join(dir, "INDEX.md");
+	writeFileSync(index, `${[done, held, ready, child].join("\n")}\n`);
+	const cfg = { ...CFG, paths: { ...CFG.paths, queue_index: index } };
+
+	const summary = queueSummary(cfg.paths);
+	expect(summary).toContain("Eligible: #3");
+	const rows = queueRows(cfg);
+	expect(rows.find(r => r.file === ready)?.state).toBe("not started · 0/1");
+	expect(rows.find(r => r.file === child)?.state).toBe("waits on Held plan");
+	const questions = questionRows(cfg);
+	expect(questions.find(q => q.plan === held)?.unblocks).toEqual(["Child plan"]);
 });

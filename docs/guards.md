@@ -48,6 +48,7 @@ This document covers the core enforcement rules implemented in `src/core/guards.
 - `INDEX.md` line order is priority (rank 1 = top).
 - Spawning on a lower-ranked plan while a higher plan is idle (open, unstaffed, no `WAITING on owner:`, not awaiting merge, not waiting via `Waits on:`) is refused unless the brief includes `Priority skip: <plan> — owner: "<at least 4 words from a last-24h owner message>"` (or `Main: "<reason>"` in `tier full`).
 - `Waits on: <plan>` lines (Main-only) enforce dependency ordering: an open plan cannot sit above an open plan it waits on (`queue-check` fails and UI drag-reorders are refused). Duplicate edges count once. Self-dependencies and cycles fail with a concrete path. Complete, cancelled and absent targets do not block readiness; unresolved names show a nonblocking warning for Main to verify.
+- Readiness snapshot (`queueReadiness(queueDependencies(plans))`, input for 5D scheduling) recomputes on each snapshot (including reopens): `eligible` lists open plans in index order with no owner hold and no open prerequisites, `dependents` lists direct open dependents per plan, `downstream` counts unique transitive open dependents without double-counting shared descendants, and `chain` measures the longest remaining open chain in plan units (1 for a leaf). `queueSummary` exposes `Eligible:`, direct `waits on #N` blockers, and `(unblocks N, chain M)` per open plan while preserving `SUMMARY_CAP`.
 
 ## Autonomy tiers and planner mode
 

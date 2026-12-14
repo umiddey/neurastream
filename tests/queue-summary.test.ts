@@ -94,3 +94,46 @@ test("queueSummary moves the per-repo cancelled counts to one footer line", () =
 	expect(s).toContain("Cancelled rules: 3");
 	expect(s).not.toMatch(/\(\d+ cancelled\)/);
 });
+
+test("queueSummary exposes eligible plans in index order, direct blockers, unique downstream count, longest chain, caps, and reopen recomputation", () => {
+	const dir = mkdtempSync(path.join(TMP, "readiness-"));
+	const repo = path.join(dir, "repo");
+	mkdirSync(path.join(repo, "docs/plans"), { recursive: true });
+	spawnSync("git", ["init", "-q", "-b", "main"], { cwd: repo });
+	const idx = path.join(dir, "INDEX.md");
+	const p: Record<string, string> = {};
+	for (const k of ["a", "b", "c", "d", "e"]) p[k] = path.join(repo, `docs/plans/20261214_010${k}_plan_${k}.md`);
+	const write = (k: string, status: string, waits: string[] = []) => {
+		const waitsLines = waits.map(w => `Waits on: ${w}`).join("\n");
+		writeFileSync(p[k]!, `# Plan ${k.toUpperCase()}\n\n## Goal\n- Goal ${k.toUpperCase()}\n\n## Progress\nStatus: ${status}\n${waitsLines ? `${waitsLines}\n` : ""}`);
+	};
+	write("a", "open");
+	write("b", "open", [p.a!]);
+	write("c", "open", [p.a!]);
+	write("d", "open", [p.b!, p.c!]);
+	write("e", "open");
+	writeFileSync(idx, `${[p.a, p.b, p.c, p.d, p.e].join("\n")}\n`);
+	const paths: QueuePaths = { ...PATHS, queue_index: idx };
+
+	const s1 = queueSummary(paths);
+	expect(s1).toContain("Eligible: #1, #5");
+	expect(s1).toContain(`  1. ${p.a} [open] (unblocks 3, chain 3) Goal A`);
+	expect(s1).toContain(`  2. ${p.b} [open, waits on #1] (unblocks 1, chain 2) Goal B`);
+	expect(s1).toContain(`  3. ${p.c} [open, waits on #1] (unblocks 1, chain 2) Goal C`);
+	expect(s1).toContain(`  4. ${p.d} [open, waits on #2, waits on #3] (unblocks 0, chain 1) Goal D`);
+	expect(s1).toContain(`  5. ${p.e} [open] (unblocks 0, chain 1) Goal E`);
+
+	// Cap applies to both plan lines and eligible list.
+	const capped = queueSummary(paths, [], null, 1);
+	expect(capped).toContain("Eligible: #1 (+1 more)");
+	expect(capped).toContain("… 4 more plans");
+
+	// Completing D shrinks upstream counts and chains; reopening D restores them.
+	write("d", "complete", [p.b!, p.c!]);
+	const s2 = queueSummary(paths);
+	expect(s2).toContain(`  1. ${p.a} [open] (unblocks 2, chain 2) Goal A`);
+	expect(s2).toContain(`  2. ${p.b} [open, waits on #1] (unblocks 0, chain 1) Goal B`);
+	write("d", "open", [p.b!, p.c!]);
+	const s3 = queueSummary(paths);
+	expect(s3).toContain(`  1. ${p.a} [open] (unblocks 3, chain 3) Goal A`);
+});

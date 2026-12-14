@@ -12,7 +12,7 @@ import { isFindingKind, openIncidents } from "../incidents.ts";
 import { knowledgeManifest, urlValue, type KnowledgeEntry } from "../knowledge.ts";
 import { readMetricEvents } from "../metrics.ts";
 import { publishedPages } from "../pages-expiry.ts";
-import { activePlans, expandHome, type Plan, type QueuePaths } from "../queue/lib.ts";
+import { activePlans, expandHome, openWaits, queueDependencies, queueReadiness, type Plan, type QueueDependencies, type QueuePaths } from "../queue/lib.ts";
 import { summaryHolder, teamPlans, teamViews, type TeamPlanRow, type TeamView } from "../team-client.ts";
 import { recheckHolds, staleFiles, type HoldRunner } from "../waiting-check.ts";
 import { inboxPath, recentOwnerMessages, type MessageRow } from "./messages.ts";
@@ -115,6 +115,7 @@ export interface MachineRow {
 export function questionRows(cfg: Config, run?: HoldRunner): QuestionRow[] {
 	const now = Date.now();
 	const plans = activePlans(cfg.paths);
+	const readiness = queueReadiness(queueDependencies(plans));
 	const stale = staleFiles(recheckHolds(cfg, plans, run));
 	return plans
 		.filter(p => p.waiting && p.status === "open" && p.waitingLine && !stale.has(p.file))
@@ -131,7 +132,7 @@ export function questionRows(cfg: Config, run?: HoldRunner): QuestionRow[] {
 				waitingAsk: p.waitingAsk ?? p.waitingLine ?? "",
 				waitingBlocked: p.waitingBlocked,
 				waitingWhy: p.waitingWhy,
-				unblocks: plans.filter(o => o.status === "open" && o.file !== p.file && o.waitsOn.includes(p.file)).map(o => o.title),
+				unblocks: (readiness.dependents.get(p.file) ?? []).map(at => plans[at - 1]!.title),
 				goal: p.goal,
 				waitingMin,
 				answered: lastAnswerFor(p.file, cfg.paths),
@@ -163,12 +164,12 @@ function goalSummary(line: string): string {
 	}
 }
 
-function queueState(p: Plan, plans: Plan[]): string {
+function queueState(p: Plan, dependencies: QueueDependencies): string {
 	if (p.waiting) return "waits you";
-	const target = p.waitsOn[0];
-	if (target) {
-		const title = plans.find(w => w.file === target)?.title ?? target.split("/").pop()?.replace(/\.md$/, "") ?? target;
-		return `waits on ${title}`;
+	const waits = openWaits(p, dependencies);
+	if (waits.length) {
+		const target = dependencies.plans[waits[0]! - 1]!;
+		return `waits on ${target.title}`;
 	}
 	const { done, total } = p.phases;
 	if (done === total && total > 0) return `all ${total} done · checking`;
@@ -178,6 +179,7 @@ function queueState(p: Plan, plans: Plan[]): string {
 
 export function queueRows(cfg: Config, views?: Map<string, TeamView | Unreachable>): QueueRow[] {
 	const plans = activePlans(cfg.paths).filter(p => p.status === "open");
+	const dependencies = queueDependencies(plans);
 	const claims = summaryHolder(cfg, {}, views);
 	return plans.map(p => {
 		const holder = claims.holder(p.file);
@@ -188,7 +190,7 @@ export function queueRows(cfg: Config, views?: Map<string, TeamView | Unreachabl
 			status: p.status ?? "?",
 			waiting: p.waiting,
 			summary: p.summary ?? (goalSummary(p.goal[0] ?? "") || null),
-			state: queueState(p, plans),
+			state: queueState(p, dependencies),
 			holder: holder === null ? null : "unreachable" in holder ? "team server unreachable" : holder.main,
 		};
 	});
@@ -222,6 +224,7 @@ export function teamSections(cfg: Config, views: Map<string, TeamView | Unreacha
 /** One reachable team's card from its parsed plans: the phone page and the team page both build it here. */
 export function teamSection(name: string, server: string, plans: TeamPlanRow[]): TeamSection {
 	const parsed = plans.map(p => p.plan);
+	const dependencies = queueDependencies(parsed);
 	const rows: QueueRow[] = plans.map(p => ({
 		repo: p.relPath,
 		file: p.id,
@@ -230,7 +233,7 @@ export function teamSection(name: string, server: string, plans: TeamPlanRow[]):
 		waiting: p.plan.waiting,
 		summary: p.plan.summary ?? (goalSummary(p.plan.goal[0] ?? "") || null),
 		holder: p.holder ? `${p.holder.main} (${p.holder.login})` : null,
-		state: queueState(p.plan, parsed),
+		state: queueState(p.plan, dependencies),
 	}));
 	const questions: QuestionRow[] = plans
 		.filter(p => p.plan.status === "open" && p.plan.waiting && p.plan.waitingLine)
