@@ -7,7 +7,8 @@ import type { ToolEvent } from "../src/core/adapter";
 import { loadConfig } from "../src/core/config";
 import { applyChangeDecision, callKey, CAP_UNTRACKED, type CallCtx, changeRefusal, diffSnapshot, dropSaved, gcSnapshots, protectedHit, rawProtectedHit, rebasePending, saveSnapshot, takeSaved, takeSnapshot, type Change, type Scope, type Unjudged } from "../src/core/guards/changes";
 import type { HelperPlan } from "../src/core/guards/state";
-import { checkTool, postTool, saveCall, writeWindow } from "../src/core/guards";
+import { nowSec } from "../src/core/clock";
+import { checkTool, postTool, reviewHash, saveCall, writeWindow } from "../src/core/guards";
 import { PLACEHOLDER } from "../src/core/secret-redact";
 import { BUILTIN_SECRET_GLOBS } from "../src/core/trace-actions";
 
@@ -759,6 +760,72 @@ traces:
 		const j = postTool(state, main, "p4b-rel-ok", "write", input, repo, cfg, false);
 		expect(j?.reasons).toEqual([]);
 		expect(existsSync(join(repo, "notes.ts"))).toBe(true);
+	});
+
+	// --- P1 (plan 20261214_1745): a concurrent writer's Progress entry is not the caller's edit ---
+	test("a sub's FAIL verdict landing between Main's snapshot and judge keeps its author: the refusal does not blame Main, the restore keeps it, and it counts once", () => {
+		const { state, repo, cfg } = setup();
+		writeWindow({ used: [], windowStart: Date.now(), mainCalls: 0 }, cfg.paths);
+		const plan = join(repo, "docs/plans/20261214_1900_race.md");
+		mkdirSync(join(repo, "docs/plans"), { recursive: true });
+		const planText = [
+			"# race plan",
+			"",
+			"## Goal",
+			"- Judge the verdict race.",
+			"",
+			"## Phases",
+			"- [ ] P1 thing — verify: `true`",
+			"",
+			"## Forbidden",
+			"- never push, never open a PR",
+			"",
+			"## Progress",
+			"- 2026-12-14 10:00 Main: started.",
+			"  Findings: none",
+			"",
+		].join("\n");
+		writeFileSync(plan, planText);
+		writeFileSync(cfg.paths.queue_index, `${plan}\n`);
+		const spawnName = "racerev1";
+		writeFileSync(join(cfg.paths.queue_state, "review-spawns.json"), JSON.stringify({ [spawnName]: { plan, text: planText, hash: reviewHash(planText), verdicts: 0, at: nowSec() } }));
+		writeFileSync(join(cfg.paths.queue_state, "staffing.json"), JSON.stringify({ [plan]: { names: [spawnName], at: 1, roles: { [spawnName]: "review" } } }));
+		const verdict = "\n- PLAN REVIEW: FAIL — redundant: none — inefficient: none — insecure: none — MRs: none\n  Findings: scope drift\n";
+		const sub = { agent: "sub" as const, agentId: spawnName };
+
+		// Main's edit (a real outside-Progress change) snapshots first; its write lands
+		const mainInput = { path: plan, content: planText.replace("- [ ] P1 thing", "- [x] P1 thing") + "\n- Main: ticked.\n  Findings: none\n" };
+		saveCall(state, main, "main-edit", "write", mainInput, repo, cfg, 0);
+		writeFileSync(plan, mainInput.content);
+
+		// the sub's verdict write lands during Main's call and is judged: counted once
+		const subInput = { path: plan, content: mainInput.content + verdict };
+		saveCall(state, sub, "rev-write", "write", subInput, repo, cfg, 0);
+		writeFileSync(plan, subInput.content);
+		const subJudge = postTool(state, sub, "rev-write", "write", subInput, repo, cfg, false);
+		expect(subJudge?.reasons).toEqual([]);
+
+		// Main's judge: the verdict is not Main's edit, so the refusal names only Main's own violation
+		const j = postTool(state, main, "main-edit", "write", mainInput, repo, cfg, false);
+		expect(j?.reasons.join("\n")).toMatch(/cites code Main has not read/);
+		expect(j?.reasons.join("\n")).not.toMatch(/never by Main/);
+		// the restore keeps the verdict entry and drops Main's own edit
+		const disk = readFileSync(plan, "utf8");
+		expect(disk).toContain("PLAN REVIEW: FAIL");
+		expect(disk).not.toContain("- [x] P1 thing");
+		expect(disk).not.toContain("- Main: ticked.");
+		// the verdict counted exactly once, and a re-write of the same entry counts no second time
+		const spawns = JSON.parse(readFileSync(join(cfg.paths.queue_state, "review-spawns.json"), "utf8")) as Record<string, { verdicts: number }>;
+		expect(spawns[spawnName]?.verdicts).toBe(1);
+		saveCall(state, sub, "rev-rewrite", "write", { path: plan, content: disk + verdict }, repo, cfg, 0);
+		writeFileSync(plan, disk + verdict);
+		const subJudge2 = postTool(state, sub, "rev-rewrite", "write", { path: plan, content: disk + verdict }, repo, cfg, false);
+		expect(subJudge2?.reasons).toEqual([]);
+		const spawns2 = JSON.parse(readFileSync(join(cfg.paths.queue_state, "review-spawns.json"), "utf8")) as Record<string, { verdicts: number }>;
+		expect(spawns2[spawnName]?.verdicts).toBe(1);
+		// plan-reviews.json is { reviews, code }: the PLAN verdict record is keyed by the plan path
+		const reviewsFile = JSON.parse(readFileSync(join(cfg.paths.queue_state, "plan-reviews.json"), "utf8")) as { reviews: Record<string, { finding: string }> };
+		expect(reviewsFile.reviews[plan]?.finding).not.toBe("review spawn wrote 2 verdicts");
 	});
 
 	const sub = { agent: "sub" as const, agentId: "w1" };

@@ -194,6 +194,10 @@ export interface PlanEditEvent {
 	agent: "main" | "sub";
 	/** The sub's agent id; a review spawn's PLAN REVIEW line counts only from its own id (P4f). */
 	agentId?: string;
+	/** P1 (plan 20261214_1745): the caller's own tool input text. A new Progress entry is this
+	 *  caller's edit only when its text appears here; an entry a concurrent writer added between
+	 *  the snapshot and the judge is not, so it is neither blamed on the caller nor restored away. */
+	own?: string;
 }
 
 export interface StopEvent {

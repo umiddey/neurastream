@@ -673,6 +673,36 @@ export function newProgressEntries(before: string, after: string): string[] {
 	return progressEntries(after).filter(b => !old.has(b));
 }
 
+/** All string leaves of the caller's tool input, joined (P1, plan 20261214_1745): a write's content, an edit's body, nested edit blocks. */
+export function ownInputText(input: Record<string, unknown> | undefined): string {
+	const out: string[] = [];
+	const walk = (v: unknown): void => {
+		if (typeof v === "string") out.push(v);
+		else if (Array.isArray(v)) for (const x of v) walk(x);
+		else if (v && typeof v === "object") for (const x of Object.values(v as Record<string, unknown>)) walk(x);
+	};
+	walk(input ?? {});
+	return out.join("\n");
+}
+
+/** New Progress entries the caller of this edit wrote: the added entries whose text is in the caller's own input (P1). `own` undefined — a caller with no input text, like the review backstop — keeps every added entry. */
+export function ownNewEntries(before: string, after: string, own?: string): string[] {
+	const added = newProgressEntries(before, after);
+	if (own === undefined) return added;
+	return added.filter(b => own.includes(b));
+}
+
+/** The restore text for a refused plan edit (P1): the caller's edit is undone (snapshot bytes) while a concurrent writer's new Progress entries, which this caller's edit did not contain, keep their place. `own` undefined — no input text known — restores the snapshot bytes unchanged. */
+export function restoreKeepingForeign(before: string, after: string, own?: string): string {
+	if (own === undefined) return before;
+	let out = before;
+	for (const block of newProgressEntries(before, after)) {
+		if (own !== undefined && own.includes(block)) continue;
+		out = q.withProgress(out, block);
+	}
+	return out;
+}
+
 /** The value after the entry's last "Findings:", or null when it has no Findings line with content. A "Findings:"
  *  quoted earlier in the entry (e.g. inside resume steps) is entry text, never the findings (I-20261025-51). */
 export function findingsValue(block: string): string | null {

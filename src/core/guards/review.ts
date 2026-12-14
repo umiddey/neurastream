@@ -13,7 +13,7 @@ import { reviewHash } from "../plan-approval.ts";
 import * as q from "../queue/lib.ts";
 import { actionsRules, globMatch } from "../trace-actions.ts";
 import { unlandedRows } from "../wip-check.ts";
-import { findingsValue, helperPlan, type HelperPlan, log, newProgressEntries, progressEntries, readStaffingEntries, type Spawner } from "./state.ts";
+import { findingsValue, helperPlan, type HelperPlan, log, newProgressEntries, ownNewEntries, progressEntries, readStaffingEntries, type Spawner } from "./state.ts";
 
 // --- plan review gate state (plan 20261028_1600): the open-MR cache beside the edit window ---
 
@@ -123,14 +123,15 @@ export function reviewPassProblem(named: string[], brief: string, agent: string,
 
 /** A sub's PLAN REVIEW / CODE REVIEW lines (P6) count against the review snapshot of the plan its exact name is bound to as `review` (`bound`). Main's edit path never reaches this. */
 export function recordReviews(e: PlanEditEvent, cfg: Config, bound: HelperPlan | null): void {
-	if (!newProgressEntries(e.before, e.after).some(b => REVIEW_LINE.test(b))) return;
+	// P1 (plan 20261214_1745): only the caller's own entries count — a foreign verdict is not this caller's.
+	if (!ownNewEntries(e.before, e.after, e.own).some(b => REVIEW_LINE.test(b))) return;
 	// Lock order: review-spawns.json.lock -> plan-reviews.json.lock (strictly acyclic).
 	withFileLock(`${reviewSpawnsFile(cfg.paths)}.lock`, () => recordReviewsUnlocked(e, cfg, readReviewSpawns(cfg.paths), bound, false));
 }
 
 /** recordReviews' body under the review-spawns lock, on a snapshot the caller has read. Writes the snapshot back when a verdict is recorded. */
 function recordReviewsUnlocked(e: PlanEditEvent, cfg: Config, spawns: Record<string, ReviewSpawn>, bound: HelperPlan | null, backstop: boolean): void {
-	const entries = newProgressEntries(e.before, e.after).filter(b => REVIEW_LINE.test(b));
+	const entries = ownNewEntries(e.before, e.after, e.own).filter(b => REVIEW_LINE.test(b));
 	const name = e.agentId ?? "";
 	const spawn = Object.hasOwn(spawns, name) ? spawns[name] : undefined;
 	if (!entries.length || !spawn || bound?.role !== "review" || bound.plans[0] !== e.path) return;
