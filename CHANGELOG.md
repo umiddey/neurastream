@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.65
+
+### Fixed
+
+- `neurastream queue add` no longer deletes the plan it indexes. The post-call guard judged files the call had only brought into scope (a newly indexed plan) as new files, so in delegated planner mode it removed a plan a planner had just written.
+
 ## 0.3.64
 
 ### Fixed
