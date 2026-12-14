@@ -12,7 +12,18 @@ export interface RunMessage {
 	ts: number | null;
 }
 
-export interface Run {
+/** Recorded launch evidence; transcript timestamps remain timing data, not launch keys. */
+export interface AttemptEvidence {
+	runId?: string;
+	launchStart?: number;
+	plan?: string;
+	phase?: string;
+	role?: string;
+	reviewedCommit?: string;
+	fixes?: string[];
+}
+
+export interface Run extends AttemptEvidence {
 	id: string;
 	kind: "main" | "sub";
 	model: string;
@@ -52,7 +63,7 @@ export interface RunSource {
 
 /**
  * Combines multiple RunSource implementations into a single merged view, sorting runs by
- * lastWriteAt descending, deduplicating by run id, and delegating mainSession to the primary source.
+ * lastWriteAt descending, deduplicating known attempts, and delegating mainSession to the primary source.
  */
 export class MultiRunSource implements RunSource {
 	private readonly sources: readonly RunSource[];
@@ -63,7 +74,7 @@ export class MultiRunSource implements RunSource {
 
 	/**
 	 * Lists runs across all registered sources at or after `since`, sorted by `lastWriteAt`
-	 * descending and deduplicated by `id`.
+	 * descending and deduplicated by ID and known start. Unknown starts remain separate.
 	 *
 	 * Args:
 	 *     since (number): Minimum unix timestamp (seconds)
@@ -80,8 +91,10 @@ export class MultiRunSource implements RunSource {
 		const seen = new Set<string>();
 		const out: Run[] = [];
 		for (const run of combined) {
-			if (seen.has(run.id)) continue;
-			seen.add(run.id);
+			const start = run.launchStart ?? run.startedAt;
+			const key = start === null ? null : JSON.stringify([run.id, run.launchStart === undefined ? "transcript" : "launch", start]);
+			if (key !== null && seen.has(key)) continue;
+			if (key !== null) seen.add(key);
 			out.push(run);
 		}
 		return out;

@@ -3,6 +3,7 @@ import { basename, dirname, join } from "node:path";
 import type { Config } from "../../core/config.ts";
 import type { MainSession, OwnerTurn, Run, RunMessage, RunSource, RunStatus, TaskResult } from "../../core/adapter.ts";
 import { bootSec, nowSec } from "../../core/clock.ts";
+import { canonicalPlan } from "../../core/episodes.ts";
 import { readBudgets } from "../../core/guards.ts";
 import { asObj, pyDumps } from "../../core/pyjson.ts";
 import { readLines } from "../../core/owner-log.ts";
@@ -129,6 +130,7 @@ function build(file: string, cfg: Config, mtime: number, agentsDir: string): Run
 	// seeing it flips both below so the file builds as a named sub.
 	let isMain = /^\d{4}/.test(stem);
 	let id = runIdOf(file);
+	const attempt: Pick<Run, "launchStart" | "plan" | "phase" | "role"> = {};
 	let model = "unknown";
 	let scoreModel = "unknown";
 	let sawProviderModel = false;
@@ -163,7 +165,12 @@ function build(file: string, cfg: Config, mtime: number, agentsDir: string): Run
 			continue;
 		}
 		if (d.type === "custom" && d.customType === SPAWN_NAME_ENTRY) {
-			const named = asObj(d.data)?.id;
+			const data = asObj(d.data);
+			const named = data?.id;
+			if (typeof data?.launchStart === "number" && Number.isFinite(data.launchStart)) attempt.launchStart = data.launchStart;
+			if (typeof data?.plan === "string" && data.plan) attempt.plan = canonicalPlan(data.plan);
+			if (typeof data?.phase === "string") attempt.phase = data.phase;
+			if (typeof data?.role === "string") attempt.role = data.role;
 			if (typeof named === "string" && named) {
 				// The spawn --name replaces the dated file's `MAIN hh-mm-ss` id; every
 				// isMain / id.startsWith("MAIN") check below now sees a sub.
@@ -281,6 +288,7 @@ function build(file: string, cfg: Config, mtime: number, agentsDir: string): Run
 	else if (state.startsWith("DIED")) status = "died";
 
 	const run: Run = {
+		...attempt,
 		id,
 		kind: isMain ? "main" : "sub",
 		model,

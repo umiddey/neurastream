@@ -16,6 +16,7 @@ import { loadConfig, type Config } from "../src/core/config.ts";
 import { writeWindow } from "../src/core/guards.ts";
 import { readSweepPanes } from "../src/core/spawn-panes.ts";
 import { nowSec, strftime } from "../src/core/clock.ts";
+import { defaultRunSource } from "../src/adapters/omp/sessions.ts";
 import type { AgentRunner, RunnerAgentInfo, SpawnHandle, SpawnLaunchSpec } from "../src/core/runner.ts";
 
 const REPO = join(import.meta.dir, "..");
@@ -489,6 +490,7 @@ test("neurastream spawn: happy path runs start -> send(wait) -> read -> stop wit
 		startTimeoutMs: 30000,
 		args: ["--model", "zai/glm-5", "--no-skills"],
 		env: {
+			NEURASTREAM_LAUNCH_START: expect.any(String),
 			PROFILE_VAR: "yes",
 			NEURASTREAM_ROLE: "sub",
 			NEURASTREAM_AGENT_ID: "omp-coder",
@@ -858,6 +860,46 @@ test("neurastream spawn writes one oc-runs row per attempt: ended on wait, open 
 	expect(lostRows[0]).toMatchObject({ agent: "xl", exit: 1, final: false });
 	expect(typeof lostRows[0]!.end).toBe("number");
 	expect(readSweepPanes(cfgLost)).toEqual({});
+});
+
+test("launch identity survives a delayed row write and a later transcript timestamp", async () => {
+	const cfg = setupSandbox(OC_PROFILE);
+	writeFileSync(PLAN, PLAN_TEXT.replaceAll("P1", "P2"));
+	const fake = fakeRunner({ readOutput: "P2 complete" });
+	const startRunner = fake.runner.start;
+	let launch: SpawnLaunchSpec | undefined;
+	let rowClock = 0;
+	fake.runner.start = async spec => {
+		launch = spec;
+		const handle = await startRunner(spec);
+		const start = Number(spec.env?.NEURASTREAM_LAUNCH_START);
+		rowClock = start + 11;
+		const dir = join(HOME, ".omp/agent/sessions/identity-test");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "retry.jsonl"), [
+			{ type: "custom", customType: "neurastream.agent", data: {
+				id: spec.env?.NEURASTREAM_AGENT_ID, launchStart: start,
+				plan: spec.env?.NEURASTREAM_PLAN, phase: spec.env?.NEURASTREAM_PHASE,
+				role: spec.env?.NEURASTREAM_ATTEMPT_ROLE,
+			} },
+			{ timestamp: new Date((start + 17) * 1000).toISOString(), message: { role: "assistant", provider: "test", model: "model", stopReason: "end_turn", content: [{ type: "text", text: "done" }] } },
+		].map(record => JSON.stringify(record)).join("\n") + "\n");
+		Date.now = () => rowClock * 1000;
+		return handle;
+	};
+	const clock = Date.now;
+	try {
+		expect(await runSpawn(["--agent", "omp-coder", "--name", "retry", "--plan", PLAN, "--phase", "P2", "--cwd", TOY, "--brief", "Do P2"], {
+			loadConfig: () => cfg, getRunner: () => fake.runner, out: () => {}, err: () => {},
+		})).toBe(0);
+	} finally {
+		Date.now = clock;
+	}
+	const start = Number(launch!.env?.NEURASTREAM_LAUNCH_START);
+	expect(start).not.toBe(rowClock);
+	expect(ocRows(cfg)[0]).toMatchObject({ agent: "retry", start, launchStart: start, phase: "P2" });
+	const observed = defaultRunSource(cfg).listRuns(0).find(run => run.id === "retry");
+	expect(observed).toMatchObject({ launchStart: start, phase: "P2", startedAt: Math.floor(start + 17) });
 });
 
 test("neurastream spawn list, read, and stop management subcommands", async () => {

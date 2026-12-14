@@ -193,14 +193,30 @@ describe("buildSubagentEnv", () => {
 });
 
 describe("MultiRunSource", () => {
-	test("merges runs sorted by lastWriteAt descending, deduplicates by id, and delegates mainSession", () => {
+	test("retains retries and unknown-start sources without using transcript time as a launch key", () => {
+		const first = { ...makeRun("retry", 120), launchStart: 80 };
+		const second = { ...makeRun("retry", 220), launchStart: 180 };
+		const unknown = { ...makeRun("retry", 320), startedAt: null };
+		const multi = new MultiRunSource([
+			{ listRuns: () => [first, second, unknown], mainSession: () => null },
+			{ listRuns: () => [{ ...first, lastWriteAt: 130, startedAt: 111 }, { ...unknown }], mainSession: () => null },
+		]);
+		expect(multi.listRuns(0).map(row => [row.launchStart, row.lastWriteAt])).toEqual([
+			[undefined, 320], [undefined, 320], [180, 220], [80, 130],
+		]);
+		const legacy = new MultiRunSource([{ listRuns: () => [
+			makeRun("old", 100), makeRun("old", 200), { ...makeRun("old", 100), lastWriteAt: 110 },
+		], mainSession: () => null }]);
+		expect(legacy.listRuns(0).map(row => row.startedAt)).toEqual([190, 90]);
+	});
+	test("merges runs sorted by lastWriteAt descending, deduplicates observations, and delegates mainSession", () => {
 		const session: MainSession = { file: "/tmp/main.jsonl", calls: [{ inputPlusCache: 500 }], lastUser: null };
 		const s1: RunSource = {
-			listRuns: (since) => [makeRun("r1", 100), makeRun("r-dup", 200, "a/1")].filter((r) => r.lastWriteAt >= since),
+			listRuns: (since) => [makeRun("r1", 100), { ...makeRun("r-dup", 200, "a/1"), launchStart: 180 }].filter((r) => r.lastWriteAt >= since),
 			mainSession: () => session,
 		};
 		const s2: RunSource = {
-			listRuns: (since) => [makeRun("r2", 300), makeRun("r-dup", 250, "b/2")].filter((r) => r.lastWriteAt >= since),
+			listRuns: (since) => [makeRun("r2", 300), { ...makeRun("r-dup", 250, "b/2"), launchStart: 180 }].filter((r) => r.lastWriteAt >= since),
 			mainSession: () => ({ file: "/tmp/other.jsonl", calls: [], lastUser: null }),
 		};
 

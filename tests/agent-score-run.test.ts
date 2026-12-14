@@ -61,12 +61,13 @@ function plan(h: string): string {
 }
 
 /** A sub-run the score window can see: file stem is the task name, provider+model set scoreModel. */
-function plantRun(h: string, name: string, provider: string, model: string): void {
+function plantRun(h: string, name: string, provider: string, model: string, attempt?: { launchStart: number; plan: string; phase: string; role: string }): void {
 	const dir = join(h, ".omp/agent/sessions/proj");
 	mkdirSync(dir, { recursive: true });
 	writeFileSync(
-		join(dir, `${name}.jsonl`),
-		`${JSON.stringify({
+		join(dir, `${name}${attempt ? `-${attempt.launchStart}` : ""}.jsonl`),
+		`${attempt ? `${JSON.stringify({ type: "custom", customType: "neurastream.agent", data: { id: name, ...attempt } })}\n` : ""}${JSON.stringify({
+			timestamp: new Date(((attempt?.launchStart ?? Date.now() / 1000) + 17) * 1000).toISOString(),
 			message: {
 				role: "assistant",
 				provider,
@@ -98,6 +99,24 @@ test("accept of a real run stores that run's model on the event", () => {
 	const ev = events(h);
 	expect(ev.length).toBe(1);
 	expect(ev[0]!.model).toBe("zai/glm-5.3");
+});
+
+test("reused names require a launch selector and score only the selected attempt", () => {
+	const h = home();
+	const { repo, sha } = commit(h);
+	const file = plan(h);
+	const start = Date.now() / 1000 - 100;
+	plantRun(h, "Retry", "one", "failed", { launchStart: start, plan: file, phase: "P1", role: "implementer" });
+	plantRun(h, "Retry", "two", "accepted", { launchStart: start + 50, plan: file, phase: "P1", role: "reviewer" });
+	const args = ["accept", "Retry", "--plan", file, "--phase", "P1", "--commits", sha, "--repo", repo, "--branch", "main"];
+	expect(run(h, args).code).toBe(1);
+	expect(events(h)).toEqual([]);
+	const selected = run(h, [...args, "--start", String(start + 50), "--reviewed-commit", sha, "--fixes", file]);
+	expect(selected.code).toBe(0);
+	expect(selected.stderr).toBe("");
+	expect(events(h)[0]).toMatchObject({ runId: "Retry", launchStart: start + 50, model: "two/accepted", plan: file, phase: "P1", role: "reviewer", reviewedCommit: sha, fixes: [file] });
+	expect(run(h, [...args, "--start", String(start + 17)]).code).toBe(1);
+	expect(events(h)).toHaveLength(1);
 });
 
 test("an opencode-only agent is accepted and the event keeps its model", () => {

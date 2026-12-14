@@ -7,6 +7,8 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import type { Run } from "./adapter.ts";
 import type { Config } from "./config.ts";
+import { buildEpisodes, matchRunEvidence, type EpisodeScoreEvent } from "./episodes.ts";
+import { MultiRunSource } from "./adapter.ts";
 import type { Ev } from "./metrics.ts";
 import { gitTop, parsePlan } from "./queue/lib.ts";
 import { repoRoots, walkMd } from "./queue-finished.ts";
@@ -186,12 +188,17 @@ function namedStems(text: string, stems: string[]): string[] {
 
 /**
  * Main message cost is bucketed per hour; an hour's cost splits evenly over the plan keys that
- * hour's messages name (none → overhead). A sub run's whole cost goes to the key in its first
- * user message (none → overhead). A message without ts is not bucketable and counts nowhere.
+ * hour's messages name (none → overhead). A sub run's cost follows its matched episode's
+ * explicit plan, falling back to its first user message when no plan evidence exists.
+ * A Main message without ts is not bucketable and counts nowhere.
  * Keys are `repo/stem` and must carry unique stems: which repo a bare mention belongs to is
  * the caller's resolution, not a text match.
  */
-export function attributeCosts(runs: Run[], keys: string[], from: number, to: number): Attribution {
+export function attributeCosts(runs: Run[], keys: string[], from: number, to: number, events: EpisodeScoreEvent[] = []): Attribution {
+	runs = new MultiRunSource([{ listRuns: () => runs, mainSession: () => null }]).listRuns(0);
+	const episodes = buildEpisodes(runs, events, [], 0, true).map(episode => ({
+		id: episode.runId, launchStart: episode.launchStart, plan: episode.plan, phase: episode.phase, repo: episode.repo,
+	}));
 	const byPlan = new Map<string, number>();
 	const keyOf = new Map<string, string>();
 	for (const k of keys) keyOf.set(k.slice(k.lastIndexOf("/") + 1), k);
@@ -214,10 +221,11 @@ export function attributeCosts(runs: Run[], keys: string[], from: number, to: nu
 			continue;
 		}
 		const first = run.messages.find(m => m.role === "user");
-		if (!first) continue;
-		if (!inWindow(first.ts ?? run.lastWriteAt)) continue;
-		const named = namedStems(first.text, stems)[0];
-		const key = named ? keyOf.get(named) : undefined;
+		if (!inWindow(first?.ts ?? run.startedAt ?? run.lastWriteAt)) continue;
+		const episode = matchRunEvidence(episodes, { agent: run.id, launchStart: run.launchStart, plan: run.plan, phase: run.phase });
+		const explicit = episode?.plan ? `${episode.repo}/${path.basename(episode.plan, ".md")}` : undefined;
+		const named = !explicit && first ? namedStems(first.text, stems)[0] : undefined;
+		const key = explicit ? (keys.includes(explicit) ? explicit : undefined) : named ? keyOf.get(named) : undefined;
 		if (key) byPlan.set(key, (byPlan.get(key) ?? 0) + run.cost);
 		else overhead += run.cost;
 	}

@@ -1,8 +1,9 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Config } from "./config.ts";
-import type { Run, RunSource, TraceSource } from "./adapter.ts";
+import { MultiRunSource, type Run, type RunSource, type TraceSource } from "./adapter.ts";
 import { nowSec, strftime } from "./clock.ts";
+import { canonicalPlan, matchRunEvidence } from "./episodes.ts";
 import { exitText, helpDoc, printText } from "./help.ts";
 import { formatG, pyFixed, pyPercent0 } from "./pyfmt.ts";
 import { PyFloat, pyDumps } from "./pyjson.ts";
@@ -205,7 +206,7 @@ function blankRow(model: string): Row {
 		net: 0, total: 0, ppd: null, pph: null, surv: null, fp: null,
 	};
 }
-function ocRuns(cfg: Config, cut: number): { agent: string; model: string; cost: number; hours: number; survived: boolean; running: boolean; end: string }[] {
+function ocRuns(cfg: Config, cut: number): { agent: string; model: string; launchStart?: number; plan?: string; phase?: string; role?: string; cost: number; hours: number; survived: boolean; running: boolean; end: string }[] {
 	const path = join(cfg.paths.score_state, "oc-runs.jsonl");
 	if (!existsSync(path)) return [];
 	const out = [];
@@ -219,6 +220,10 @@ function ocRuns(cfg: Config, cut: number): { agent: string; model: string; cost:
 		out.push({
 			agent: String(r.agent),
 			model: String(r.model),
+			...(typeof r.launchStart === "number" ? { launchStart: r.launchStart } : {}),
+			...(typeof r.plan === "string" && r.plan ? { plan: canonicalPlan(r.plan) } : {}),
+			...(typeof r.phase === "string" ? { phase: r.phase } : {}),
+			...(typeof r.role === "string" ? { role: r.role } : {}),
 			cost: 0,
 			hours: ((end ?? nowSec()) - start) / 3600,
 			survived: r.exit === 0 && r.final === true,
@@ -229,13 +234,31 @@ function ocRuns(cfg: Config, cut: number): { agent: string; model: string; cost:
 	return out;
 }
 
-/** scoreModel of the named sub-run in the score window, else the external-run log's model, else null. */
-function namedRunModel(cfg: Config, source: RunSource, agent: string): string | null {
+/** Resolve one compatible attempt; a reused name alone cannot select an outcome's recipient. */
+function namedRunEvidence(cfg: Config, source: RunSource, agent: string, rest: string[]): Record<string, unknown> | null {
 	const cut = nowSec() - cfg.score.board_days * 86400;
-	const sub = source.listRuns(cut, { subOnly: true }).find(r => r.kind === "sub" && r.id === agent);
-	if (sub) return sub.scoreModel;
-	const oc = ocRuns(cfg, cut).findLast(r => r.agent === agent);
-	return oc ? oc.model : null;
+	const candidates = new MultiRunSource([source]).listRuns(cut, { subOnly: true })
+		.filter(run => run.kind === "sub" && run.id === agent)
+		.map(run => ({ id: run.id, launchStart: run.launchStart, plan: run.plan, phase: run.phase, role: run.role, model: run.scoreModel }));
+	for (const row of ocRuns(cfg, cut).filter(candidate => candidate.agent === agent)) {
+		if (row.launchStart !== undefined && candidates.some(run => run.launchStart === row.launchStart)) continue;
+		candidates.push({ id: row.agent, launchStart: row.launchStart, plan: row.plan, phase: row.phase, role: row.role, model: row.model });
+	}
+	const start = opt(rest, "--start");
+	const match = matchRunEvidence(candidates, {
+		agent, plan: opt(rest, "--plan"), phase: opt(rest, "--phase"),
+		...(start === undefined ? {} : { launchStart: Number(start) }),
+	});
+	if (!match) return null;
+	return {
+		model: match.model, runId: agent,
+		...(match.launchStart === undefined ? {} : { launchStart: match.launchStart }),
+		...(match.role ? { role: match.role } : {}),
+		...(match.plan ? { plan: match.plan } : {}),
+		...(match.phase ? { phase: match.phase } : {}),
+		...(opt(rest, "--reviewed-commit") ? { reviewedCommit: needOpt(rest, "--reviewed-commit") } : {}),
+		...(opt(rest, "--fixes") ? { fixes: needOpt(rest, "--fixes").split(",").map(canonicalPlan) } : {}),
+	};
 }
 
 // --- planner scoring (plan 20261209_1521): a closed plan earns each named planner one
@@ -611,19 +634,19 @@ function exitUsage(cmd: string): number {
 
 const CMD_OPTS: Record<string, { val: Record<string, true>; bool: Record<string, true> }> = {
 	accept: {
-		val: { "--plan": true, "--phase": true, "--commits": true, "--repo": true, "--branch": true, "--weight": true, "--units": true, "--note": true },
+		val: { "--plan": true, "--phase": true, "--commits": true, "--repo": true, "--branch": true, "--weight": true, "--units": true, "--note": true, "--start": true, "--reviewed-commit": true, "--fixes": true },
 		bool: { "--rework": true },
 	},
 	diagnose: {
-		val: { "--plan": true, "--phase": true, "--evidence": true, "--weight": true, "--note": true, "--repo": true, "--branch": true },
+		val: { "--plan": true, "--phase": true, "--evidence": true, "--weight": true, "--note": true, "--repo": true, "--branch": true, "--start": true, "--reviewed-commit": true, "--fixes": true },
 		bool: {},
 	},
 	validate: {
-		val: { "--plan": true, "--phase": true, "--evidence": true, "--section": true, "--weight": true, "--note": true, "--repo": true, "--branch": true },
+		val: { "--plan": true, "--phase": true, "--evidence": true, "--section": true, "--weight": true, "--note": true, "--repo": true, "--branch": true, "--start": true, "--reviewed-commit": true, "--fixes": true },
 		bool: { "--rework": true },
 	},
 	penalty: {
-		val: { "--kind": true, "--note": true, "--plan": true, "--repo": true, "--branch": true },
+		val: { "--kind": true, "--note": true, "--plan": true, "--repo": true, "--branch": true, "--start": true, "--reviewed-commit": true, "--fixes": true },
 		bool: {},
 	},
 };
@@ -672,13 +695,13 @@ export function agentScore(args: string[], cfg: Config, source: RunSource, trace
 			if (bad.length) return exitText(`refused: not on ${branch} yet (merge first): ${bad.join(" ")}`);
 			const { w, src } = weightFor(rest, plan, phase, cfg, null);
 			const units = Number(rest.includes("--units") ? needOpt(rest, "--units") : "1");
-			const model = namedRunModel(cfg, source, agent);
-			if (model === null) return unnamedRefusal(agent);
+			const attempt = namedRunEvidence(cfg, source, agent, rest);
+			if (attempt === null) return unnamedRefusal(agent);
 			record({
-				type: "accept", agent, plan, phase, weight: w * units, unit_weight: w, units, weight_src: src,
+				type: "accept", agent, plan: canonicalPlan(plan), phase, weight: w * units, unit_weight: w, units, weight_src: src,
 				repo, branch, commits, rework: rest.includes("--rework"), note: opt(rest, "--note") ?? "",
 				...wasteOf(traces, cfg, agent),
-				model,
+				...attempt,
 			}, cfg);
 			return 0;
 		}
@@ -691,12 +714,12 @@ export function agentScore(args: string[], cfg: Config, source: RunSource, trace
 			const ev = opt(rest, "--evidence");
 			if (!plan || !phase || !ev || !existsSync(ev)) return exitText("diagnose needs --plan, --phase and an existing --evidence file");
 			const weighted = rest.includes("--weight") ? weightFor(rest, plan, phase, cfg, cfg.score.diagnose_weight) : { w: cfg.score.diagnose_weight, src: "default" };
-			const model = namedRunModel(cfg, source, agent);
-			if (model === null) return unnamedRefusal(agent);
+			const attempt = namedRunEvidence(cfg, source, agent, rest);
+			if (attempt === null) return unnamedRefusal(agent);
 			record({
-				type: "diagnose", agent, plan, phase, weight: weighted.w, weight_src: weighted.src, evidence: ev, note: opt(rest, "--note") ?? "",
+				type: "diagnose", agent, plan: canonicalPlan(plan), phase, weight: weighted.w, weight_src: weighted.src, evidence: ev, note: opt(rest, "--note") ?? "",
 				...wasteOf(traces, cfg, agent),
-				model,
+				...attempt,
 			}, cfg);
 			return 0;
 		}
@@ -717,15 +740,15 @@ export function agentScore(args: string[], cfg: Config, source: RunSource, trace
 			if (!body.split("\n").some(l => l.trim())) return exitText(`refused: section ${section} has no body in ${ev}`);
 			const labels = heavyEndLabels(cfg.paths.heavy_log, agent).filter(l => body.includes(l));
 			if (labels.length === 0) return exitText(`refused: section cites no heavy-run label run by ${agent}`);
-			const scored = readEvents(cfg).some(e => (e.type === "accept" || e.type === "validate") && e.agent === agent && e.plan === plan && e.phase === phase);
+			const attempt = namedRunEvidence(cfg, source, agent, rest);
+			if (attempt === null) return unnamedRefusal(agent);
+			const scored = readEvents(cfg).some(e => (e.type === "accept" || e.type === "validate") && e.agent === agent && canonicalPlan(String(e.plan ?? "")) === canonicalPlan(plan) && e.phase === phase && e.launchStart === attempt.launchStart);
 			if (scored) return exitText("refused: already scored");
-			const model = namedRunModel(cfg, source, agent);
-			if (model === null) return unnamedRefusal(agent);
 			record({
-				type: "validate", agent, plan, phase, weight: w, weight_src: src, evidence: ev, section,
+				type: "validate", agent, plan: canonicalPlan(plan), phase, weight: w, weight_src: src, evidence: ev, section,
 				labels, rework: rest.includes("--rework"), note: opt(rest, "--note") ?? "",
 				...wasteOf(traces, cfg, agent),
-				model,
+				...attempt,
 			}, cfg);
 			return 0;
 		}
@@ -737,9 +760,9 @@ export function agentScore(args: string[], cfg: Config, source: RunSource, trace
 			const note = opt(rest, "--note");
 			const kinds = Object.keys(cfg.score.penalties);
 			if (!kind || !kinds.includes(kind) || !note) return exitText(`penalty needs --kind ${kinds.join("|")} and --note`);
-			const model = namedRunModel(cfg, source, agent);
-			if (model === null) return unnamedRefusal(agent);
-			record({ type: "penalty", agent, kind, plan: opt(rest, "--plan") ?? "", note, model }, cfg);
+			const attempt = namedRunEvidence(cfg, source, agent, rest);
+			if (attempt === null) return unnamedRefusal(agent);
+			record({ type: "penalty", agent, kind, plan: opt(rest, "--plan") ? canonicalPlan(needOpt(rest, "--plan")) : "", note, ...attempt }, cfg);
 			return 0;
 		}
 		if (cmd === "exempt") {

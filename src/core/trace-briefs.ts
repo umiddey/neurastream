@@ -37,6 +37,9 @@ export interface BriefFeatures {
 /** One spawned agent of a Main run and the brief it was spawned with. */
 export interface SpawnBrief {
 	agent: string;
+	launchStart?: number;
+	plan?: string;
+	phase?: string;
 	brief: string;
 	/** Unix seconds of the spawn call; null when the line carries no readable timestamp. */
 	ts: number | null;

@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { spawn } from "node:child_process";
 import type { Config } from "./config.ts";
 import { nowSec } from "./clock.ts";
+import { canonicalPlan } from "./episodes.ts";
 import { exitText, helpDoc } from "./help.ts";
 import { withFileLock, writeAtomicSync } from "./file-lock.ts";
 import { PyFloat, pyDumps } from "./pyjson.ts";
@@ -12,21 +13,23 @@ function isIdent(s: string): boolean {
 }
 
 /**
- * Appends one open run row (`agent`, `model`, `plan`, `cwd`, `start` — the oc-run row shape and
- * key order) to `<score_state>/oc-runs.jsonl` under the log lock and returns its `start`, so
- * spawn, the sweep child and `oc-run` share one writer and one row format.
+ * Appends an open run row under the log lock, retaining the caller's pre-launch start
+ * as both the row key and explicit launch evidence. Returns that unchanged start for sweeps.
  */
-export function appendRunRow(cfg: Config, row: { agent: string; model: string; plan: string; cwd: string }): number {
+export function appendRunRow(cfg: Config, row: { agent: string; model: string; plan: string; cwd: string; start: number; phase?: string; role?: string }): number {
 	const log = join(cfg.paths.score_state, "oc-runs.jsonl");
 	mkdirSync(dirname(log), { recursive: true });
 	return withFileLock(`${log}.lock`, () => {
-		const start = JSON.parse(pyDumps(new PyFloat(nowSec()))) as number;
+		const start = row.start;
 		const rec: Record<string, unknown> = {
 			agent: row.agent,
 			model: row.model,
-			plan: row.plan,
+			plan: row.plan ? canonicalPlan(row.plan) : "",
 			cwd: row.cwd,
 			start: new PyFloat(start),
+			launchStart: new PyFloat(start),
+			...(row.phase ? { phase: row.phase } : {}),
+			...(row.role ? { role: row.role } : {}),
 		};
 		appendFileSync(log, `${pyDumps(rec)}\n`);
 		return start;
@@ -93,7 +96,12 @@ export async function ocRun(args: string[], cfg: Config): Promise<number> {
 	const bare = cfg.oc.model_prefix.endsWith("/") ? cfg.oc.model_prefix.slice(0, -1) : cfg.oc.model_prefix;
 	if (!model.startsWith(bare)) model = cfg.oc.model_prefix + model;
 
-	const start = appendRunRow(cfg, { agent, model, plan: env.PLAN ?? "", cwd: process.cwd() });
+	const start = nowSec();
+	const plan = env.NEURASTREAM_PLAN ?? env.PLAN ?? "";
+	env.NEURASTREAM_AGENT_ID = agent;
+	env.NEURASTREAM_LAUNCH_START = String(start);
+	if (plan) env.NEURASTREAM_PLAN = plan;
+	appendRunRow(cfg, { agent, model, plan, cwd: process.cwd(), start, phase: env.NEURASTREAM_PHASE, role: env.NEURASTREAM_ATTEMPT_ROLE });
 
 	const tail: string[] = [];
 	const code = await new Promise<number>(resolve => {
