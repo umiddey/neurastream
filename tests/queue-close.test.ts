@@ -597,19 +597,17 @@ test("(f) queue-close waits on active CI job and runs done check after CI releas
 		const jobsFile = join(s.dir, "ci-jobs.txt");
 		writeFileSync(sock, "");
 		writeFileSync(jobsFile, "c111\t18948423980\thttps://gitlab.example/jobs/18948423980\n");
-		writeFileSync(join(bin, "ps"), "#!/bin/sh\necho '101 gitlab-runner'\n");
-		writeFileSync(join(bin, "lsof"), `#!/bin/sh\nprintf 'p101\\nn%s\\n' ${JSON.stringify(sock)}\n`);
+		writeFileSync(join(bin, "ps"), "#!/bin/sh\necho 'gitlab-runner'\n");
 		writeFileSync(
 			join(bin, "docker"),
 			`#!/bin/sh
-if [ "$1" = "-H" ]; then shift 2; fi
+if [ "$1" = "--host" ] || [ "$1" = "-H" ]; then shift 2; fi
 if [ "$1" = "context" ] && [ "$2" = "inspect" ]; then printf 'unix://%s\\n' ${JSON.stringify(sock)}; exit 0; fi
 if [ "$1" = "ps" ]; then cat ${JSON.stringify(jobsFile)}; exit 0; fi
 exit 1
 `,
 		);
 		chmodSync(join(bin, "ps"), 0o755);
-		chmodSync(join(bin, "lsof"), 0o755);
 		chmodSync(join(bin, "docker"), 0o755);
 
 		const marker = join(s.dir, "marker.txt");

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `heavy-run` (including `queue-close` done checks) now yields to active local GitLab Runner Docker build jobs on the default-local Docker daemon (ignoring caller `DOCKER_HOST`/`DOCKER_CONTEXT` overrides for the probe), printing the blocking job ID/URL while waiting and failing closed (`exit 1`) on probe or endpoint errors. `templates/machine-guard.sh` distinguishes CI-only and unknown probe statuses from local lock holders.
+
 ## 0.3.68
 
 ### Fixed

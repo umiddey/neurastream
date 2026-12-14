@@ -29,6 +29,8 @@ function homeFor(name: string): string {
 	mkdirSync(join(home, "projects"), { recursive: true });
 	mkdirSync(join(home, ".local/bin"), { recursive: true });
 	mkdirSync(join(home, ".config/neurastream"), { recursive: true });
+	writeFileSync(join(home, ".local/bin/ps"), "#!/bin/sh\necho '1 sh'\n");
+	chmodSync(join(home, ".local/bin/ps"), 0o755);
 	return home;
 }
 
@@ -285,6 +287,8 @@ test.skipIf(process.platform !== "linux")("heavy-run matches the original", () =
 	const home = homeFor("heavy");
 	pinOmp(home);
 	const env = envFor(home);
+	writeFileSync(join(home, ".local/bin/ps"), "#!/bin/sh\necho '1 sh'\n");
+	chmodSync(join(home, ".local/bin/ps"), 0o755);
 	const oracle = join(home, "Work/heavy-run.sh");
 	writeFileSync(oracle, rewriteText(readFileSync(HEAVY_ORIG, "utf8"), home));
 	chmodSync(oracle, 0o755);
