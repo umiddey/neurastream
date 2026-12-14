@@ -171,9 +171,33 @@ export function chains(plans: PlanNode[], selfRepo: string | null): Chain[] {
 
 export interface Attribution {
 	byPlan: Map<string, number>;
+	/** Main hours naming no plan key: a subset of `unattributed` (unnamed sub $ is the rest). */
 	overhead: number;
 	/** Every bucketed Main $ in the window: the denominator of overhead %. */
 	mainTotal: number;
+	/** $ priced through explicit evidence: a matched episode's or the run's own plan link. */
+	direct: number;
+	/** $ priced by naming a stem in text (Main hour buckets, a sub's first message). */
+	estimated: number;
+	/** Every dated $ in the window: direct + estimated + unattributed; unpriced lines add 0. */
+	spend: number;
+	/** Main $ whose lines carried no readable timestamp: outside every window, kept separate. */
+	undated: number;
+	/** spend − direct − estimated: bare Main hours (`overhead`) plus subs naming nothing. */
+	unattributed: number;
+}
+
+/** Matches (P2 links), charge keys (P1 repo+stem) and dated Main charges built once over all
+ *  runs (plan 20261213_0302 P3); `attributeWindow` applies each [from, to) to them separately. */
+export interface PreparedCosts {
+	/** Matched episodes (P2 launch evidence), built once. */
+	episodes: { id: string; launchStart?: number; plan: string; phase: string; repo: string }[];
+	/** Each sub run once: where it enters a window and its charge key — explicit (`direct`) or text-named (`estimated`), else null. */
+	subs: { run: Run; enteredAt: number; key: string | null; direct: boolean }[];
+	/** Every Main message once; dated ones bucket per hour at window time. */
+	main: { ts: number | null; cost: number | null; text: string }[];
+	/** Bare stem → cost key, resolved once for Main hour splitting. */
+	keyOf: Map<string, string>;
 }
 
 /** Stems named in a text, in order of first mention. */
@@ -187,58 +211,92 @@ function namedStems(text: string, stems: string[]): string[] {
 }
 
 /**
- * Main message cost is bucketed per hour; an hour's cost splits evenly over the plan keys that
- * hour's messages name (none → overhead). A sub run's cost follows its matched episode's
- * explicit plan, falling back to its first user message when no plan evidence exists.
- * A Main message without ts is not bucketable and counts nowhere.
+ * A Main hour's cost splits evenly over the plan keys that hour's messages name (none →
+ * overhead). A sub run's cost follows its matched episode's explicit plan (direct), falling
+ * back to its first user message's stems (estimated) when no plan evidence exists. A Main
+ * message without ts is not bucketable and counts nowhere but `undated`.
  * Keys are `repo/stem` and must carry unique stems: which repo a bare mention belongs to is
  * the caller's resolution, not a text match.
  */
-export function attributeCosts(runs: Run[], keys: string[], from: number, to: number, events: EpisodeScoreEvent[] = []): Attribution {
-	runs = new MultiRunSource([{ listRuns: () => runs, mainSession: () => null }]).listRuns(0);
-	const episodes = buildEpisodes(runs, events, [], 0, true).map(episode => ({
+export function prepareCosts(runs: Run[], keys: string[], events: EpisodeScoreEvent[] = []): PreparedCosts {
+	const listed = new MultiRunSource([{ listRuns: () => runs, mainSession: () => null }]).listRuns(0);
+	const episodes = buildEpisodes(listed, events, [], 0, true).map(episode => ({
 		id: episode.runId, launchStart: episode.launchStart, plan: episode.plan, phase: episode.phase, repo: episode.repo,
 	}));
-	const byPlan = new Map<string, number>();
 	const keyOf = new Map<string, string>();
 	for (const k of keys) keyOf.set(k.slice(k.lastIndexOf("/") + 1), k);
 	const stems = [...keyOf.keys()];
-	const inWindow = (t: number) => t >= from && t < to;
-	const hours = new Map<number, { cost: number; text: string }>();
-	let overhead = 0;
-	let mainTotal = 0;
-	for (const run of runs) {
+	const main: PreparedCosts["main"] = [];
+	const subs: PreparedCosts["subs"] = [];
+	for (const run of listed) {
 		if (run.kind === "main") {
-			for (const m of run.messages) {
-				if (m.ts === null || !inWindow(m.ts)) continue;
-				const bucket = Math.floor(m.ts / HOUR) * HOUR;
-				const h = hours.get(bucket) ?? { cost: 0, text: "" };
-				h.cost += m.cost;
-				h.text += `\n${m.text}`;
-				hours.set(bucket, h);
-				mainTotal += m.cost;
-			}
+			for (const m of run.messages) main.push({ ts: m.ts, cost: m.cost, text: m.text });
 			continue;
 		}
 		const first = run.messages.find(m => m.role === "user");
-		if (!inWindow(first?.ts ?? run.startedAt ?? run.lastWriteAt)) continue;
 		const episode = matchRunEvidence(episodes, { agent: run.id, launchStart: run.launchStart, plan: run.plan, phase: run.phase });
 		const explicit = episode?.plan ? `${episode.repo}/${path.basename(episode.plan, ".md")}` : undefined;
 		const named = !explicit && first ? namedStems(first.text, stems)[0] : undefined;
 		const key = explicit ? (keys.includes(explicit) ? explicit : undefined) : named ? keyOf.get(named) : undefined;
-		if (key) byPlan.set(key, (byPlan.get(key) ?? 0) + run.cost);
-		else overhead += run.cost;
+		subs.push({ run, enteredAt: first?.ts ?? run.startedAt ?? run.lastWriteAt, key: key ?? null, direct: key !== undefined && explicit !== undefined });
+	}
+	return { episodes, subs, main, keyOf };
+}
+
+/** Apply one window to charges prepared once: direct + estimated + unattributed === spend, with
+ *  bare Main hours (`overhead`) a subset of unattributed and undated Main $ kept separate. */
+export function attributeWindow(prep: PreparedCosts, from: number, to: number): Attribution {
+	const inWindow = (t: number) => t >= from && t < to;
+	const byPlan = new Map<string, number>();
+	const add = (key: string, v: number): void => { byPlan.set(key, (byPlan.get(key) ?? 0) + v); };
+	const hours = new Map<number, { cost: number; text: string }>();
+	let overhead = 0;
+	let unnamedSubs = 0;
+	let mainTotal = 0;
+	let direct = 0;
+	let estimated = 0;
+	let spend = 0;
+	let undated = 0;
+	for (const m of prep.main) {
+		const cost = m.cost ?? 0;
+		if (m.ts === null) {
+			undated += cost;
+			continue;
+		}
+		if (!inWindow(m.ts)) continue;
+		spend += cost;
+		mainTotal += cost;
+		const bucket = Math.floor(m.ts / HOUR) * HOUR;
+		const h = hours.get(bucket) ?? { cost: 0, text: "" };
+		h.cost += cost;
+		h.text += `\n${m.text}`;
+		hours.set(bucket, h);
+	}
+	for (const s of prep.subs) {
+		if (!inWindow(s.enteredAt)) continue;
+		spend += s.run.cost;
+		if (s.key === null) unnamedSubs += s.run.cost;
+		else {
+			add(s.key, s.run.cost);
+			if (s.direct) direct += s.run.cost;
+			else estimated += s.run.cost;
+		}
 	}
 	for (const h of hours.values()) {
-		const named = namedStems(h.text, stems);
+		const named = namedStems(h.text, [...prep.keyOf.keys()]);
 		if (!named.length) overhead += h.cost;
 		else
 			for (const s of named) {
-				const k = keyOf.get(s)!;
-				byPlan.set(k, (byPlan.get(k) ?? 0) + h.cost / named.length);
+				add(prep.keyOf.get(s)!, h.cost / named.length);
+				estimated += h.cost / named.length;
 			}
 	}
-	return { byPlan, overhead, mainTotal };
+	return { byPlan, overhead, mainTotal, direct, estimated, spend, undated, unattributed: overhead + unnamedSubs };
+}
+
+/** The ledger attribution for one [from, to) window over charges built for these runs and keys. */
+export function attributeCosts(runs: Run[], keys: string[], from: number, to: number, events: EpisodeScoreEvent[] = []): Attribution {
+	return attributeWindow(prepareCosts(runs, keys, events), from, to);
 }
 
 export interface ChainRow {
@@ -272,9 +330,16 @@ export interface FeaturesReport {
 
 const KINDS = ["product", "neurastream"] as const;
 
-/** One row per finished chain closed in [from, to), plus a per-kind summary. A closed chain with no dated Progress entry has no place in a window and is left out. */
-export function featuresReport(runs: Run[], plans: PlanNode[], selfRepo: string | null, from: number, to: number): FeaturesReport {
-	const days = (to - from) / DAY;
+/** Chains, cost keys and dated charges prepared once for every window a report sums
+ *  (plan 20261213_0302 P3): the release loop builds this one, not per before/after side. */
+export interface PreparedLedger {
+	chains: Chain[];
+	stemKey: Map<string, string>;
+	costs: PreparedCosts;
+}
+
+/** Chains and charges once: `featuresReport` sums each window over the same prepared ledger. */
+export function prepareLedger(runs: Run[], plans: PlanNode[], selfRepo: string | null, events: EpisodeScoreEvent[] = []): PreparedLedger {
 	if (selfRepo !== null) selfRepo = realRepo(selfRepo);
 	const all = chains(plans, selfRepo);
 	// One cost key per stem: a stem several repos hold prices the self repo's copy, else the
@@ -288,7 +353,15 @@ export function featuresReport(runs: Run[], plans: PlanNode[], selfRepo: string 
 			const curRepo = cur === undefined ? "" : cur.slice(0, cur.lastIndexOf("/"));
 			if (cur === undefined || (selfRepo !== null && c.repo === selfRepo && curRepo !== selfRepo) || (curRepo !== selfRepo && c.repo < curRepo)) stemKey.set(s, k);
 		}
-	const att = attributeCosts(runs, [...stemKey.values()], from, to);
+	return { chains: all, stemKey, costs: prepareCosts(runs, [...stemKey.values()], events) };
+}
+
+/** One row per finished chain closed in [from, to), plus a per-kind summary. A closed chain with no dated Progress entry has no place in a window and is left out. `ledger` reuses chains and charges prepared once (the release loop passes its own). */
+export function featuresReport(runs: Run[], plans: PlanNode[], selfRepo: string | null, from: number, to: number, ledger?: PreparedLedger): FeaturesReport {
+	const days = (to - from) / DAY;
+	const prep = ledger ?? prepareLedger(runs, plans, selfRepo);
+	const att = attributeWindow(prep.costs, from, to);
+	const all = prep.chains;
 	const chainCost = (c: Chain) => c.stems.reduce((sum, s) => sum + (att.byPlan.get(`${c.repo}/${s}`) ?? 0), 0);
 	const rows: ChainRow[] = all
 		.filter(c => c.closed && c.closedAt !== null && c.closedAt >= from && c.closedAt < to)
@@ -405,8 +478,8 @@ export interface ReleasesReport {
 }
 
 /** The ledger metrics for one side of a release's window [from, to), same source as `metrics features`. */
-function releaseSide(kind: Chain["kind"], runs: Run[], plans: PlanNode[], selfRepo: string | null, from: number, to: number): Omit<ReleaseSideStats, "products"> {
-	const rep = featuresReport(runs, plans, selfRepo, from, to);
+function releaseSide(kind: Chain["kind"], runs: Run[], ledger: PreparedLedger, from: number, to: number): Omit<ReleaseSideStats, "products"> {
+	const rep = featuresReport(runs, [], null, from, to, ledger);
 	const mine = rep.rows.filter(r => r.kind === kind);
 	let mainCalls = 0;
 	let tokens = 0;
@@ -456,6 +529,9 @@ export function releasesReport(runs: Run[], plans: PlanNode[], selfRepo: string 
 		...tags.map(t => ({ name: t.name, kind: "neurastream" as const, repo: selfRepo ?? "", ts: t.ts })),
 		...merges.map(m => ({ name: `${path.basename(m.repo)}#${m.mr}`, kind: "product" as const, repo: m.repo, ts: m.ts })),
 	].sort((a, b) => a.ts - b.ts);
+	// Chains, episode matches and dated charges once; each release's two windows apply them
+	// separately below (plan 20261213_0302 P3).
+	const ledger = prepareLedger(runs, plans, selfRepo);
 	const rows = releases.map((r) => {
 		const productValues = (before: boolean): ProductValue[] =>
 			keys.map((k) => {
@@ -464,8 +540,8 @@ export function releasesReport(runs: Run[], plans: PlanNode[], selfRepo: string 
 				const hit = before ? (mine.filter(p => p.ts < r.ts).at(-1) ?? null) : (mine.find(p => p.ts >= r.ts) ?? null);
 				return { repo, name, value: hit?.value ?? null };
 			});
-		const before = releaseSide(r.kind, runs, plans, selfRepo, r.ts - span, r.ts);
-		const after = releaseSide(r.kind, runs, plans, selfRepo, r.ts, r.ts + span);
+		const before = releaseSide(r.kind, runs, ledger, r.ts - span, r.ts);
+		const after = releaseSide(r.kind, runs, ledger, r.ts, r.ts + span);
 		return {
 			name: r.name,
 			kind: r.kind,

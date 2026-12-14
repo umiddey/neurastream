@@ -64,6 +64,10 @@ function netOf(text: string, model: string): number | null {
 	if (!line) return null;
 	return Number(line.split("|").map(s => s.trim())[7]);
 }
+/** A board row split into its trimmed cells: cell 0 is empty, 1 ranks, 2 names the model. */
+function cols(line: string): string[] {
+	return line.split("|").map((s) => s.trim());
+}
 
 test("an empty ledger leaves accept points unchanged", () => {
 	const cfg = cfgOf();
@@ -214,19 +218,67 @@ function ocRows(cfg: Config): Record<string, unknown>[] {
 test("an oc row never overwrites the agent's named sub run on the board", () => {
 	const cfg = cfgOf();
 	accept(cfg, "WorkerA");
-	appendRunRow(cfg, { agent: "WorkerA", model: "oc/model", plan: "plan.md", cwd: "/tmp" });
-	const source: RunSource = { listRuns: () => [sub("WorkerA", "model-a")], mainSession: () => null };
+	// The oc echo carries the sub attempt's exact launch pair: matched, so its cost-0 row is suppressed.
+	const start = nowSec();
+	appendRunRow(cfg, { agent: "WorkerA", model: "oc/model", plan: "plan.md", cwd: "/tmp", start });
+	const source: RunSource = { listRuns: () => [{ ...sub("WorkerA", "model-a"), launchStart: start }], mainSession: () => null };
 	const text = board(cfg, source);
 	const row = text.split("\n").find((l) => l.includes("| model-a |"));
 	expect(row).toBeDefined();
 	expect(row!).toContain("| 1.00 |"); // the sub run's cost survives
 	expect(text.split("\n").some((l) => l.includes("| oc/model |"))).toBe(false);
+	// A legacy row without a launch pair still suppresses against the name's unique attempt.
+	writeFileSync(join(cfg.paths.score_state, "oc-runs.jsonl"), `${JSON.stringify({ agent: "WorkerA", model: "oc/model", plan: "plan.md", cwd: "/tmp", start })}\n`);
+	const legacy = board(cfg, { listRuns: () => [sub("WorkerA", "model-a")], mainSession: () => null });
+	expect(legacy.split("\n").some((l) => l.includes("| oc/model |"))).toBe(false);
+});
+test("two same-name attempts on different models keep their own cost and steering once; only the evidenced retry takes the accept", () => {
+	const cfg = cfgOf();
+	const ts = nowSec();
+	const attempt = (launchStart: number, model: string, cost: number, died = false): Run => ({
+		...sub("Retry", model),
+		launchStart,
+		startedAt: ts - 400 + launchStart,
+		lastWriteAt: ts - 300 + launchStart,
+		cost,
+		scoreCost: cost,
+		status: died ? "died" : "done",
+		statusDetail: died ? "DIED" : "done",
+		scoreSurvived: !died,
+	});
+	const main: Run = {
+		...sub("steers", "main"),
+		kind: "main",
+		id: "20261214_1000_main",
+		cost: 1,
+		messages: [
+			{ role: "user", cost: null, text: "go", ts: ts - 60 },
+			{ role: "assistant", cost: 1, text: "Retry: status please", ts: ts - 50 },
+		],
+	};
+	const source: RunSource = { listRuns: () => [attempt(100, "model-a", 1, true), attempt(200, "model-b", 2), main], mainSession: () => null };
+	mkdirSync(cfg.paths.score_state, { recursive: true });
+	// No `model` on the event: the row it credits must come from the launch evidence alone.
+	writeFileSync(join(cfg.paths.score_state, "events.jsonl"), `${JSON.stringify({ type: "accept", agent: "Retry", plan: "plan.md", phase: "P2", weight: 4, ts, runId: "Retry", launchStart: 200, rework: false })}\n`);
+	const text = board(cfg, source);
+	const rowA = cols(text.split("\n").find((l) => l.includes("| model-a |"))!);
+	const rowB = cols(text.split("\n").find((l) => l.includes("| model-b |"))!);
+	expect(rowA[3]).toBe("1 (0)"); // each attempt is its own run row
+	expect(rowB[3]).toBe("1 (0)");
+	expect(rowA[8]).toBe("1.00"); // each attempt keeps its own cost
+	expect(rowB[8]).toBe("2.00");
+	expect(rowA[9]).toBe("0.50"); // the $1 steer message splits once across the pair
+	expect(rowB[9]).toBe("0.50");
+	expect(rowA[5]).toBe("0 (0/0)"); // the died attempt takes no acceptance
+	expect(rowB[5]).toBe("1 (0/0)"); // only the evidenced retry does
+	expect(rowA[7]).toBe("0");
+	expect(rowB[7]).toBe("4");
 });
 
 test("endRunRow twice keeps the first end and leaves other rows untouched", () => {
 	const cfg = cfgOf();
-	const start = appendRunRow(cfg, { agent: "dup", model: "m", plan: "", cwd: "/tmp" });
-	appendRunRow(cfg, { agent: "other", model: "m", plan: "", cwd: "/tmp" });
+	const start = appendRunRow(cfg, { agent: "dup", model: "m", plan: "", cwd: "/tmp", start: nowSec() });
+	appendRunRow(cfg, { agent: "other", model: "m", plan: "", cwd: "/tmp", start: nowSec() });
 	endRunRow(cfg, "dup", start, { exit: 0, final: true, tail: "first" });
 	endRunRow(cfg, "dup", start, { exit: 1, final: false, tail: "second" });
 	const rows = ocRows(cfg);

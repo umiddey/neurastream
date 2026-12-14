@@ -430,17 +430,42 @@ function unnamedRefusal(agent: string): number {
 	return exitText(`refused: no run named "${agent}" — use the task name (e.g. NsOneIndex3Glm), not the worker type`);
 }
 
-function steering(runs: Run[], names: string[]): Record<string, number> {
-	const ordered = names.toSorted((a, b) => b.length - a.length);
-	const out: Record<string, number> = {};
-	for (const n of names) out[n] = 0;
+/** One observed attempt on the board (plan 20261213_0302 P3): P2's run ID + launch start pairs
+ *  retries and duplicate observations, so every lookup, share and score event below keys on the
+ *  attempt, never the bare name. */
+interface Attempt {
+	key: string;
+	id: string;
+	launchStart?: number;
+	plan?: string;
+	phase?: string;
+	model: string;
+	cost: number;
+	hours: number;
+	survived: boolean;
+	running: boolean;
+	firstText: string;
+}
+
+const attemptKey = (id: string, launchStart?: number): string => (launchStart === undefined ? id : `${id}\u0000${launchStart}`);
+
+/** Main assistant-message $ naming an agent, split evenly over the mentioned names and again
+ *  over each name's attempts: every attempt keeps its own share and one message's cost lands
+ *  exactly once across the board (the same shares the ledger's text estimates use). */
+function steeringShares(runs: Run[], attempts: Attempt[]): Map<string, number> {
+	const byName = new Map<string, Attempt[]>();
+	for (const a of attempts) byName.set(a.id, [...(byName.get(a.id) ?? []), a]);
+	const ordered = [...byName.keys()].toSorted((a, b) => b.length - a.length);
+	const out = new Map<string, number>();
 	for (const run of runs) {
 		if (run.kind !== "main") continue;
 		let prev = "";
 		for (const msg of run.messages) {
 			if (msg.role === "assistant" && msg.cost) {
 				const hit = ordered.filter(n => msg.text.includes(n) || prev.includes(n));
-				for (const n of hit) out[n] = (out[n] ?? 0) + msg.cost / hit.length;
+				for (const n of hit)
+					for (const a of byName.get(n)!)
+						out.set(a.key, (out.get(a.key) ?? 0) + msg.cost / hit.length / byName.get(n)!.length);
 			}
 			if (msg.role !== "assistant") prev = msg.text;
 		}
@@ -456,20 +481,50 @@ function table(days: number, cfg: Config, source: RunSource): {
 } {
 	const cut = nowSec() - days * 86400;
 	const listed = source.listRuns(cut);
-	const subs = listed.filter(r => r.kind === "sub");
-	const byAgent = new Map<string, { model: string; cost: number; hours: number; survived: boolean; running: boolean }>();
-	for (const r of subs) {
-		byAgent.set(r.id, {
+	// One attempt per (run ID + launch start): two same-name retries keep both rows, a duplicate
+	// observation of one attempt collapses before any row grows (plan 20261213_0302 P3).
+	const attempts: Attempt[] = [];
+	const seen = new Set<string>();
+	for (const r of listed) {
+		if (r.kind !== "sub") continue;
+		const key = attemptKey(r.id, r.launchStart);
+		if (seen.has(key)) continue;
+		seen.add(key);
+		attempts.push({
+			key,
+			id: r.id,
+			...(r.launchStart === undefined ? {} : { launchStart: r.launchStart }),
+			...(r.plan === undefined ? {} : { plan: r.plan }),
+			...(r.phase === undefined ? {} : { phase: r.phase }),
 			model: r.scoreModel,
 			cost: r.scoreCost,
 			hours: r.scoreHours,
 			survived: r.scoreSurvived,
 			running: r.scoreRunning,
+			firstText: r.messages[0]?.text ?? "",
 		});
 	}
 	for (const r of ocRuns(cfg, cut)) {
-		if (byAgent.has(r.agent)) continue; // a named sub run (with cost) wins over the agent's cost-0 oc row
-		byAgent.set(r.agent, { model: r.model, cost: 0, hours: r.hours, survived: r.survived, running: r.running });
+		// A cost-0 oc row is suppressed only when it matches a sub attempt — the exact launch
+		// pair, else the name's unique sub attempt (the legacy rule). An unmatched oc row stays
+		// its own zero-cost attempt.
+		if (matchRunEvidence(attempts, { agent: r.agent, ...(r.launchStart === undefined ? {} : { launchStart: r.launchStart }) })) continue;
+		const ocKey = attemptKey(r.agent, r.launchStart);
+		if (seen.has(ocKey)) continue;
+		seen.add(ocKey);
+		attempts.push({
+			key: ocKey,
+			id: r.agent,
+			...(r.launchStart === undefined ? {} : { launchStart: r.launchStart }),
+			...(r.plan === undefined ? {} : { plan: r.plan }),
+			...(r.phase === undefined ? {} : { phase: r.phase }),
+			model: r.model,
+			cost: 0,
+			hours: r.hours,
+			survived: r.survived,
+			running: r.running,
+			firstText: "",
+		});
 	}
 	const evs = readEvents(cfg).filter(e => Number(e.ts) >= cut);
 	// Planner runs and planner points never mix into the Workers table; the signals are per-run,
@@ -478,38 +533,39 @@ function table(days: number, cfg: Config, source: RunSource): {
 	const planEventAgents = new Set<string>();
 	for (const e of evs) if (e.type === "plan") planEventAgents.add(String(e.agent));
 	const plannerSpawns = readPlannerSpawns(cfg.paths);
-	const runById = new Map(subs.map(r => [r.id, r]));
+	const byName = new Map<string, Attempt[]>();
+	for (const a of attempts) byName.set(a.id, [...(byName.get(a.id) ?? []), a]);
+	// gate resolves a bare name to the name's newest attempt (listed order is newest first).
+	const byAgent = new Map<string, { model: string }>();
+	for (const a of attempts) if (!byAgent.has(a.id)) byAgent.set(a.id, { model: a.model });
 	const isPlanner = (name: string): boolean =>
 		planEventAgents.has(name)
 		|| spawnNames(name).some(n => Object.hasOwn(plannerSpawns, n))
 		|| cfg.spawn.profiles[name]?.role === "planner"
-		|| plannerRolePlan(runById.get(name)?.messages[0]?.text ?? "") !== null;
-	const steer = steering(listed, [...byAgent.keys()]);
-	const agentModel = new Map<string, string>();
-	for (const [n, r] of byAgent) agentModel.set(n, r.model);
+		|| (byName.get(name) ?? []).some(a => plannerRolePlan(a.firstText) !== null);
+	const shares = steeringShares(listed, attempts);
 	const rows = new Map<string, Row>();
 	const plannerRows = new Map<string, Row>();
 	const tableFor = (name: string): Map<string, Row> => (isPlanner(name) ? plannerRows : rows);
-	for (const [n, r] of byAgent) {
-		const target = tableFor(n);
-		const m = target.get(r.model) ?? blankRow(r.model);
+	for (const a of attempts) {
+		const target = tableFor(a.id);
+		const m = target.get(a.model) ?? blankRow(a.model);
 		m.runs += 1;
-		m.running += r.running ? 1 : 0;
-		m.done += r.survived ? 1 : 0;
-		m.cost += r.cost;
-		m.hours += Math.max(r.hours, 0);
-		target.set(r.model, m);
-	}
-	for (const [n, r] of byAgent) {
-		const target = tableFor(n);
-		const m = target.get(r.model)!;
-		m.steer += steer[n] ?? 0;
-		target.set(r.model, m);
+		m.running += a.running ? 1 : 0;
+		m.done += a.survived ? 1 : 0;
+		m.cost += a.cost;
+		m.hours += Math.max(a.hours, 0);
+		m.steer += shares.get(a.key) ?? 0;
+		target.set(a.model, m);
 	}
 	const flips = new Map(flippedEpisodes(cfg.paths.score_state).map(f => [f.episode, f.party]));
 	for (const e of evs) {
 		const agent = String(e.agent ?? "");
-		const model = (typeof e.model === "string" && e.model) || agentModel.get(agent) || "?";
+		// Acceptance lands only on the attempt the event's launch evidence names; a legacy event
+		// without evidence resolves only against the name's unique attempt.
+		const attempt = matchRunEvidence(byName.get(agent) ?? [], e);
+		const named = byName.get(agent);
+		const model = (typeof e.model === "string" && e.model) || attempt?.model || (named?.length === 1 ? named[0]!.model : undefined) || "?";
 		const target = tableFor(agent);
 		const m = target.get(model) ?? blankRow(model);
 		if (e.type === "accept" || e.type === "diagnose" || e.type === "validate") {

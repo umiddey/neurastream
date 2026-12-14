@@ -6,7 +6,8 @@ export type RunStatus = "running" | "waiting" | "done" | "died";
 
 export interface RunMessage {
 	role: string;
-	cost: number;
+	/** The line's recorded cost total; null when the line carried no price — unpriced stays distinguishable from an explicit zero (plan 20261213_0302 P3). */
+	cost: number | null;
 	text: string;
 	/** Unix seconds the line was written at; null when the line carried no readable timestamp. */
 	ts: number | null;

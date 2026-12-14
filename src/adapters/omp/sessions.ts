@@ -54,10 +54,13 @@ export function parseTs(ts: string): number | null {
 	return local.getTime() / 1000;
 }
 
-function costOf(m: Record<string, unknown>): number {
+/** The line's recorded cost total, or null when the line carried no price: absent stays null
+ *  (never folded to 0) so a later fallback cannot mistake unpriced usage for an explicit zero
+ *  (plan 20261213_0302 P3). */
+function costOf(m: Record<string, unknown>): number | null {
 	const u = asObj(m.usage);
 	const c = u ? asObj(u.cost) : null;
-	return c && typeof c.total === "number" ? c.total : 0;
+	return c && typeof c.total === "number" ? c.total : null;
 }
 
 /** Custom session-entry type that names a herdr-spawned helper (plan 20261205_1947): the
@@ -211,7 +214,7 @@ function build(file: string, cfg: Config, mtime: number, agentsDir: string): Run
 		}
 		const u = asObj(m.usage);
 		const lineCost = costOf(m);
-		scoreCost += lineCost;
+		scoreCost += lineCost ?? 0;
 		if (u && "totalTokens" in u) {
 			calls += 1;
 			tokens += typeof u.totalTokens === "number" ? u.totalTokens : 0;

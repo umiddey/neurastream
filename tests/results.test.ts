@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { ompRunSource } from "../src/adapters/omp/sessions.ts";
 import type { Run, RunMessage } from "../src/core/adapter.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
-import { chains, closeTime, featuresReport, gatherTags, loadPlans, registryTags, releasesReport } from "../src/core/results.ts";
+import { attributeCosts, chains, closeTime, featuresReport, gatherTags, loadPlans, registryTags, releasesReport } from "../src/core/results.ts";
 import { appendMetric, type Ev } from "../src/core/metrics.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "ns-results-"));
@@ -146,6 +146,27 @@ test("P1: a sub run carries its first user message with ts", () => {
 	expect(run?.messages).toHaveLength(1);
 	expect(run?.messages[0]?.role).toBe("user");
 	expect(run?.messages[0]?.ts).not.toBeNull();
+});
+
+test("P3: an absent price stays null on the message; an explicit zero keeps its zero", () => {
+	const noPrice = JSON.stringify({
+		type: "message",
+		timestamp: "2026-10-27T10:06:00",
+		message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }], usage: { totalTokens: 10, input: 5, cacheRead: 0, cacheWrite: 0 } },
+	});
+	const priced = join(PROJ, "20261028_1130_main.jsonl");
+	writeFileSync(priced, [
+		userLine("2026-10-27T10:05:00", "start"),
+		noPrice,
+		assistantLine("2026-10-27T10:08:00", "done", 0),
+	].join("\n") + "\n");
+	// An mtime before the earlier window test's since keeps this file out of its listRuns.
+	utimesSync(priced, new Date(Date.UTC(2026, 9, 20)), new Date(Date.UTC(2026, 9, 20)));
+	const [u, x, z] = ompRunSource(SESSIONS, CFG).listRuns(0).find(r => r.id === "MAIN 30_main")!.messages;
+	expect(u!.cost).toBeNull(); // the user line carried no usage at all
+	expect(x!.cost).toBeNull(); // usage without a cost key stays unpriced, never folded to 0
+	expect(z!.cost).toBe(0); // the explicit zero keeps its price
+	expect(z!.ts! - u!.ts!).toBe(180);
 });
 
 // --- P2: close times ---
@@ -329,8 +350,9 @@ test("feature rows and the per-kind summary price finished chains", () => {
 	expect(product.perDay).toBeCloseTo(1 / DAYS);
 	expect(product.perFeature).toBeCloseTo(9);
 	expect(product.firstPass).toBeCloseTo(4);
-	// Main $ in window = 2+3+3 = 8; overhead = 3 (bare hour) + 1 (bare sub) = 4 → 50%.
-	expect(product.overheadPct).toBeCloseTo(50);
+	// Main $ in window = 2+3+3 = 8; overhead = the bare Main hour's 3 only (the bare sub is
+	// unattributed, not overhead) → 37.5%.
+	expect(product.overheadPct).toBeCloseTo(37.5);
 	expect(product.openChains).toBe(1);
 	expect(product.openSunk).toBeCloseTo(2);
 	const ns = report.summaries.find(s => s.kind === "neurastream")!;
@@ -339,6 +361,40 @@ test("feature rows and the per-kind summary price finished chains", () => {
 	// The old archived chain closed outside the window: no row, no $.
 	expect(report.rows.find(r => r.stem === OLD)).toBeUndefined();
 	}
+});
+
+test("P3: direct + estimated + unattributed equal the window spend once; overhead stays a subset; undated separate", () => {
+	const keys = ["/w/plan_a", "/w/plan_b"];
+	const retry = (n: number, plan: string, cost: number): Run => ({
+		...fakeRun("NsSame", "sub", cost, [msg("user", 0, 10 + n, `attempt ${n}`)]),
+		model: n === 1 ? "m1" : "m2",
+		plan,
+		launchStart: n * 10,
+		startedAt: 5,
+		lastWriteAt: 20 + n,
+	});
+	const runs: Run[] = [
+		retry(1, "/w/docs/plans/plan_a.md", 2),
+		retry(2, "/w/docs/plans/plan_b.md", 3), // same name, own evidence, own model, own cost
+		{ ...retry(3, "/w/docs/plans/plan_a.md", 1), id: "NsNamed", launchStart: undefined, plan: undefined, messages: [msg("user", 0, 12, "continue plan_a tonight")] },
+		{ ...retry(4, "/w/docs/plans/plan_a.md", 1.5), id: "NsBare", launchStart: undefined, plan: undefined, status: "died", statusDetail: "DIED" }, // a failure prices nothing
+		fakeRun("ovmain", "main", 0, [
+			msg("assistant", 4, 100, "plan_a with plan_b split"),
+			msg("assistant", 2, 3700, "nothing named here"),
+			msg("assistant", 5, null, "undated counts nowhere"),
+		]),
+	];
+	const att = attributeCosts(runs, keys, 0, 8000);
+	expect(att.direct).toBe(5); // each same-name retry keeps its own evidenced cost exactly once
+	expect(att.estimated).toBe(5); // the named sub 1 + the Main hour's 4 split 2/2
+	expect(att.unattributed).toBe(3.5); // the died bare sub's 1.5 + the bare Main hour's 2
+	expect(att.overhead).toBe(2); // a subset of unattributed
+	expect(att.spend).toBeCloseTo(att.direct + att.estimated + att.unattributed);
+	expect(att.spend).toBeCloseTo(13.5);
+	expect(att.undated).toBe(5); // outside every window, kept separate
+	expect(att.mainTotal).toBe(6);
+	expect(att.byPlan.get("/w/plan_a")).toBeCloseTo(5);
+	expect(att.byPlan.get("/w/plan_b")).toBeCloseTo(5);
 });
 
 // --- the real-CLI tests: every fixture hangs off BASE (P4 step 0) ---
