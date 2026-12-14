@@ -122,6 +122,7 @@ export function checkPlanEdit(e: PlanEditEvent, cfg: Config, graph: ReuseGraph =
 	// line) is the planner agent's to write — body freedom, but never the Main-only lines, and the
 	// header names its agent. Only while delegated: in main mode the spawn gate refused the
 	// Planner-role brief, and the plain Progress-only rule holds.
+	let stamped: Pick<PlanEditDecision, "rewrite" | "note"> | undefined;
 	if (currentPlanner(cfg) === "delegated" && bound?.role === "planner" && bound.plans[0] === e.path) {
 		if (mainOnlyLines(e.after) !== mainOnlyLines(e.before)) {
 			log(cfg.paths.plan_guard_log, `RESTORE ${e.path} (planner wrote a Main-only line)`);
@@ -137,12 +138,14 @@ export function checkPlanEdit(e: PlanEditEvent, cfg: Config, graph: ReuseGraph =
 		const names = new Set(spawnNames(name));
 		const head = e.after.split(/^## /m)[0] ?? "";
 		if (!head.split("\n").some((l) => l.trim().startsWith("Planner: ") && names.has(l.trim().slice("Planner: ".length).trim()))) {
-			log(cfg.paths.plan_guard_log, `RESTORE ${e.path} (no Planner header)`);
-			return {
-				allow: false,
-				reason: `plan-guard: ${e.path} carries no "Planner: ${name}" header — a planner agent's plan names its agent above the first section. The file was restored.`,
-				restore: { path: e.path, text: e.before || null },
-			};
+			// The header is a record, not a test of the planner: stamp it instead of throwing the edit away.
+			const lines = head.split("\n");
+			const at = lines.findIndex((l) => l.trim().startsWith("Planner: "));
+			if (at >= 0) lines[at] = `Planner: ${name}`;
+			else lines.splice(1, 0, `Planner: ${name}`);
+			const text = lines.join("\n") + e.after.slice(head.length);
+			log(cfg.paths.plan_guard_log, `STAMP ${e.path} (Planner: ${name})`);
+			stamped = { rewrite: { path: e.path, text }, note: `plan-guard: set "Planner: ${name}" in ${e.path}` };
 		}
 		// Reuse map (plan 20261122_1828_reuse_map P2): the planner's plan body carries the map
 		// line or none line too — the same write-time check Main's plan text faces. Judged only when
@@ -188,7 +191,7 @@ export function checkPlanEdit(e: PlanEditEvent, cfg: Config, graph: ReuseGraph =
 		return { allow: false, reason: `plan-guard: a PLAN REVIEW or CODE REVIEW line counts only from the named review spawn of ${e.path}; the file was restored.`, restore: { path: e.path, text: e.before } };
 	}
 	recordReviews(e, cfg, bound);
-	return ALLOW;
+	return stamped ? { ...ALLOW, ...stamped } : ALLOW;
 }
 
 // Main's plan text outside "## Progress" must rest on files Main read itself (planReadProblems).

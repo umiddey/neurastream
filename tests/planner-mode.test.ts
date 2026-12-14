@@ -290,9 +290,13 @@ test("delegated: a spawn may head its plan with its agent, not only its instance
 	expect(bindPlanner("glm-3", plan)).toBeNull();
 	const ok = checkPlanEdit({ path: plan, before: "", after: "# Family\nPlanner: glm\n\n## Progress\n", agent: "sub", agentId: "glm-3" }, cfg);
 	expect(ok.allow).toBe(true);
+	// A missing or foreign header is stamped, never a reason to throw the planner's edit away.
 	const foreign = checkPlanEdit({ path: plan, before: "", after: "# Family\nPlanner: opus-planner\n\n## Progress\n", agent: "sub", agentId: "glm-3" }, cfg);
-	expect(foreign.allow).toBe(false);
-	expect(foreign.reason).toContain("carries no \"Planner: glm-3\" header");
+	expect(foreign.allow).toBe(true);
+	expect(foreign.rewrite?.text).toBe("# Family\nPlanner: glm-3\n\n## Progress\n");
+	const none = checkPlanEdit({ path: plan, before: "", after: "# Family\nBody.\n\n## Progress\n", agent: "sub", agentId: "glm-3" }, cfg);
+	expect(none.allow).toBe(true);
+	expect(none.rewrite?.text).toBe("# Family\nPlanner: glm-3\nBody.\n\n## Progress\n");
 });
 
 test("delegated: the planner sub writing a DIFFERENT plan path is refused", () => {
