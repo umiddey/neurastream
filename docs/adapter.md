@@ -41,6 +41,11 @@ export interface MainSession {
 export interface RunSource {
   /** Runs whose last write is >= since (unix seconds). Includes main and sub. */
   listRuns(since: number): Run[];
+  /** Optional: evidence-only runs last written before `since`, sub-kind candidates with the
+   *  attempt fields only (no messages/tokens/costs). The episode builder windows its full builds
+   *  and uses these stubs to keep pre-window reused-name ids and ambiguity outcomes; a source
+   *  without it is listed unwindowed. */
+  listRunEvidence?(since: number): Run[];
   /** Newest main-thread session, or null. Used by main-health. */
   mainSession(): MainSession | null;
 }
@@ -208,6 +213,7 @@ The user picks it with `harness: <name>` in the config (default `omp`; an unknow
 | prompt-inject | call `checkInject` or the CLI, then append `repoRules` text for a repo this session has just worked in when `rulesChanged` says it is new (src/core/repo-rules.ts) | skip: no repo rules are injected, the queue summary still is |
 | subagent rules | on the subagent's first turn, find the plan its brief names in the index, then inject `repoRules` + `burdenRule` once per session | skip: subagents start without the repo's AGENTS.md |
 | spawn check | call `checkSpawn` or the CLI | |
+| single-pass `labels update` | `HarnessAdapter.labelUpdateInputs?(cfg, minCutoff, events)` shares runs, evidence, and briefs across watermark and window passes | omit: `labels update` falls back to `episodes` and `runSource.listRuns` |
 | plan-edit restriction | call `checkPlanEdit` or the CLI, and apply `restore` if the harness will not | |
 | stop | call `checkStop` or the CLI | |
 | owner turns for the recall backfill | `ownerTurns(cfg, since)` returns every `{ at, role, text }` of the Main sessions it can read: `at` in epoch seconds, `role` `owner` for a user message (raw, including text the core will drop as machine text) and `main` for the answer that followed it (the last assistant message with non-empty text before the next user message); any order, the core sorts and filters | return `[]` |

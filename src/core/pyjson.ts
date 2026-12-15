@@ -12,28 +12,30 @@ export class PyFloat {
 	constructor(public value: number) {}
 }
 
+function pyEscape(ch: string): string {
+	const c = ch.codePointAt(0)!;
+	if (ch === '"') return '\\"';
+	if (ch === "\\") return "\\\\";
+	if (ch === "\b") return "\\b";
+	if (ch === "\f") return "\\f";
+	if (ch === "\n") return "\\n";
+	if (ch === "\r") return "\\r";
+	if (ch === "\t") return "\\t";
+	if (c < 0x20 || c > 0x7e) {
+		if (c > 0xffff) {
+			const u = c - 0x10000;
+			const hi = 0xd800 + (u >> 10);
+			const lo = 0xdc00 + (u & 0x3ff);
+			return `\\u${hi.toString(16).padStart(4, "0")}\\u${lo.toString(16).padStart(4, "0")}`;
+		}
+		return `\\u${c.toString(16).padStart(4, "0")}`;
+	}
+	return ch;
+}
+
 function pyString(s: string): string {
 	let out = '"';
-	for (const ch of s) {
-		const c = ch.codePointAt(0)!;
-		if (ch === '"') out += '\\"';
-		else if (ch === "\\") out += "\\\\";
-		else if (ch === "\b") out += "\\b";
-		else if (ch === "\f") out += "\\f";
-		else if (ch === "\n") out += "\\n";
-		else if (ch === "\r") out += "\\r";
-		else if (ch === "\t") out += "\\t";
-		else if (c < 0x20 || c > 0x7e) {
-			if (c > 0xffff) {
-				const u = c - 0x10000;
-				const hi = 0xd800 + (u >> 10);
-				const lo = 0xdc00 + (u & 0x3ff);
-				out += `\\u${hi.toString(16).padStart(4, "0")}\\u${lo.toString(16).padStart(4, "0")}`;
-			} else {
-				out += `\\u${c.toString(16).padStart(4, "0")}`;
-			}
-		} else out += ch;
-	}
+	for (const ch of s) out += pyEscape(ch);
 	return `${out}"`;
 }
 
@@ -62,6 +64,55 @@ export function pyDumps(v: unknown): string {
 		return `{${parts.join(", ")}}`;
 	}
 	return "null";
+}
+
+/** Exact code-unit prefix of pyDumps, without visiting discarded values or retaining their storage. */
+export function pyDumpsPrefix(value: unknown, limit: number): string {
+	let out = "";
+	function append(text: string): void {
+		out += text.length <= limit - out.length ? text : text.slice(0, limit - out.length);
+	}
+	function string(text: string): void {
+		append('"');
+		for (const ch of text) {
+			if (out.length >= limit) return;
+			append(pyEscape(ch));
+		}
+		append('"');
+	}
+	function visit(v: unknown): void {
+		if (out.length >= limit) return;
+		if (v === null || v === undefined) append("null");
+		else if (typeof v === "boolean") append(v ? "true" : "false");
+		else if (typeof v === "number") append(pyNumber(v, false));
+		else if (v instanceof PyFloat) append(pyNumber(v.value, true));
+		else if (typeof v === "string") string(v);
+		else if (Array.isArray(v)) {
+			append("[");
+			for (let i = 0; i < v.length && out.length < limit; i++) {
+				if (i) append(", ");
+				if (out.length < limit && i in v) visit(v[i]);
+			}
+			append("]");
+		} else if (typeof v === "object") {
+			append("{");
+			let first = true;
+			for (const key in v) {
+				if (out.length >= limit) break;
+				if (!Object.hasOwn(v, key)) continue;
+				if (!first) append(", ");
+				first = false;
+				if (out.length >= limit) break;
+				string(key);
+				append(": ");
+				if (out.length < limit) visit((v as Record<string, unknown>)[key]);
+			}
+			append("}");
+		} else append("null");
+	}
+	visit(value);
+	// All Python JSON output is ASCII. Copy only this bounded result, never a slice of a full dump.
+	return Buffer.from(out, "ascii").toString("ascii");
 }
 
 /** Python dict repr for a string->int map (agent-ledger provider counts). */

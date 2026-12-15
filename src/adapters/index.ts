@@ -3,12 +3,12 @@
 // is one folder under src/adapters plus one entry in ADAPTERS below — zero core changes
 // (docs/adapter.md, "Adding a harness").
 
-import type { CompleteRequest, CompleteResult, DumpRef, LaunchOptions, OwnerTurn, RelatedTrace, RunSource, TaskResult, TraceRun, TraceSource } from "../core/adapter.ts";
+import type { CompleteRequest, CompleteResult, DumpRef, LaunchOptions, OwnerTurn, RelatedTrace, Run, RunSource, TaskResult, TraceRun, TraceSource } from "../core/adapter.ts";
 import type { Config } from "../core/config.ts";
 import type { AgentRunner, RunnerAgentInfo, SpawnProfile } from "../core/runner.ts";
 import { resolveSpawnProfile } from "../core/runner.ts";
 import type { ProviderStatus } from "../core/provider-state.ts";
-import type { Episode } from "../core/episodes.ts";
+import type { Episode, EpisodeScoreEvent } from "../core/episodes.ts";
 import type { DumpParts, DumpTokens } from "../core/trace-bloat.ts";
 import type { SpawnBrief } from "../core/trace-briefs.ts";
 import { agyAdapter } from "./agy/adapter.ts";
@@ -66,6 +66,8 @@ export interface HarnessAdapter {
 	paneBusy?(paneText: string): boolean;
 	/** Whether this harness can deliver the post-tool edit hook needed to count review verdicts (P5). */
 	reviewHookStatus?(cfg: Config): { ok: boolean; reason?: string };
+	/** Optional single-pass reader for `labels update`: reads runs, evidence, and briefs once at `minCutoff` and exposes `episodesFor(cutoff)` over those shared inputs; when absent, the CLI calls `episodes` and `runSource.listRuns` separately. */
+	labelUpdateInputs?(cfg: Config, minCutoff: number, events: EpisodeScoreEvent[]): { runs: Run[]; episodesFor: (cutoff: number) => Episode[] };
 }
 
 let adaptersCache: Record<string, HarnessAdapter> | null = null;

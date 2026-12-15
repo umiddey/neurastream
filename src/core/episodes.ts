@@ -53,7 +53,16 @@ function failedRun(run: Run): boolean {
 /** Build one episode per observed attempt; optional unscored attempts support cost attribution. */
 export function buildEpisodes(runs: RunSource | Run[], events: EpisodeScoreEvent[], briefs: SpawnBrief[], since: number, includeUnscored = false): Episode[] {
 	const source = Array.isArray(runs) ? { listRuns: () => runs, mainSession: () => null } : runs;
-	const listed = new MultiRunSource([source]).listRuns(0).filter(run => run.kind === "sub");
+	// Full builds stay window-scoped; pre-window history returns as evidence-only stubs so
+	// reused-name ids and ambiguity rejection keep their unfiltered outcomes. Sources without
+	// the evidence reader keep the unwindowed full listing.
+	const evidence = source.listRunEvidence?.(since, { subOnly: true });
+	const base = new MultiRunSource([source]);
+	const merged = evidence === undefined ? base : new MultiRunSource([{
+		listRuns: () => [...base.listRuns(since, { subOnly: true }), ...evidence],
+		mainSession: () => null,
+	}]);
+	const listed = merged.listRuns(0, { subOnly: true }).filter(run => run.kind === "sub");
 	const eventsByRun = new Map<Run, EpisodeScoreEvent[]>();
 	const briefsByRun = new Map<Run, SpawnBrief>();
 	for (const event of events) {

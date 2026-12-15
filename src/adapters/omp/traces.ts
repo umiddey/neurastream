@@ -8,14 +8,14 @@
 import { closeSync, openSync, readFileSync, readSync, readdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Config } from "../../core/config.ts";
-import type { DumpRef, RelatedTrace, TraceEvent, TraceRun, TraceSource, TraceUsage } from "../../core/adapter.ts";
+import type { DumpRef, RelatedTrace, Run, TraceEvent, TraceRun, TraceSource, TraceUsage } from "../../core/adapter.ts";
 import type { DumpParts, DumpTokens } from "../../core/trace-bloat.ts";
 import type { SpawnBrief } from "../../core/trace-briefs.ts";
-import { jsonlAt, parseTs, runIdOf, defaultRunSource } from "./sessions.ts";
+import { bufferHasJsonToken, fileHasJsonToken, jsonlAt, makeJsonTokenMatcher, parseTs, runIdOf, defaultRunSource } from "./sessions.ts";
 import { asObj } from "../../core/pyjson.ts";
 import { collectTraceRuns, createTraceSource } from "../shared.ts";
 import { readEvents } from "../../core/agent-score.ts";
-import { buildEpisodes, type Episode } from "../../core/episodes.ts";
+import { buildEpisodes, type Episode, type EpisodeScoreEvent } from "../../core/episodes.ts";
 
 function str(v: unknown): string | undefined {
 	return typeof v === "string" && v !== "" ? v : undefined;
@@ -299,20 +299,95 @@ export function subagentTraces(root: string, mainRunId: string): RelatedTrace[] 
 	});
 }
 
+const SPAWNED_MATCHER = makeJsonTokenMatcher("Spawned");
+const TOOL_RESULT_MATCHER = makeJsonTokenMatcher("toolResult");
+const TOOL_CALL_MATCHER = makeJsonTokenMatcher("toolCall");
+const TASK_MATCHER = makeJsonTokenMatcher("task");
+
 /** The spawn briefs in one session file; the CLI calls this per file so it never rescans the root. */
-export function spawnBriefsIn(file: string, runId: string): SpawnBrief[] {
-	const events = parseTraceFile(file, runId);
-	const results = new Map<string, TraceEvent>();
-	for (const e of events) if (e.kind === "toolResult" && e.callId) results.set(e.callId, e);
+export function spawnBriefsIn(file: string, _runId: string): SpawnBrief[] {
+	try {
+		if (!fileHasJsonToken(file, SPAWNED_MATCHER)) return [];
+	} catch {
+		return [];
+	}
+	const results = new Map<string, { isError: boolean; text: string }>();
+	const calls: Array<{ ts: number | null; callId: string; args: Record<string, unknown> }> = [];
+	const processLine = (raw: Buffer): void => {
+		const isResult = bufferHasJsonToken(raw, raw.length, TOOL_RESULT_MATCHER);
+		const isTaskCall = !isResult && bufferHasJsonToken(raw, raw.length, TOOL_CALL_MATCHER) && bufferHasJsonToken(raw, raw.length, TASK_MATCHER);
+		if (!isResult && !isTaskCall) return;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(raw.toString("utf8"));
+		} catch {
+			return;
+		}
+		const d = asObj(parsed);
+		if (!d) return;
+		const m = asObj(d.message) ?? (d.type === "message" || d.role ? d : null);
+		if (!m) return;
+		const role = str(m.role);
+		if (role === "toolResult") {
+			const callId = str(m.toolCallId);
+			if (callId) results.set(callId, { isError: m.isError === true, text: textOf(m.content) });
+			return;
+		}
+		if (role !== "assistant") return;
+		const ts = typeof d.timestamp === "string" ? parseTs(d.timestamp) : null;
+		const content = Array.isArray(m.content) ? m.content : [];
+		for (const part of content) {
+			const p = asObj(part);
+			if (!p || p.type !== "toolCall" || str(p.name) !== "task") continue;
+			const callId = str(p.id);
+			if (callId) calls.push({ ts, callId, args: asObj(p.arguments) ?? {} });
+		}
+	};
+	let fd: number;
+	try {
+		fd = openSync(file, "r");
+	} catch {
+		return [];
+	}
+	try {
+		const buffer = Buffer.allocUnsafe(65536);
+		const pieces: Buffer[] = [];
+		let carryBytes = 0;
+		for (;;) {
+			const count = readSync(fd, buffer, 0, buffer.length, null);
+			if (count === 0) break;
+			let chunk = buffer.subarray(0, count);
+			while (chunk.length > 0) {
+				const nl = chunk.indexOf(0x0a);
+				if (nl < 0) {
+					pieces.push(Buffer.from(chunk));
+					carryBytes += chunk.length;
+					break;
+				}
+				let raw: Buffer;
+				if (pieces.length === 0) {
+					raw = chunk.subarray(0, nl);
+				} else {
+					if (nl > 0) pieces.push(chunk.subarray(0, nl));
+					raw = Buffer.concat(pieces, carryBytes + nl);
+					pieces.length = 0;
+					carryBytes = 0;
+				}
+				if (raw.length) processLine(raw);
+				chunk = chunk.subarray(nl + 1);
+			}
+		}
+		if (pieces.length > 0) processLine(Buffer.concat(pieces, carryBytes));
+	} finally {
+		closeSync(fd);
+	}
 	const out: SpawnBrief[] = [];
-	for (const e of events) {
-		if (e.kind !== "toolCall" || e.tool !== "task" || !e.callId) continue;
+	for (const e of calls) {
 		const res = results.get(e.callId);
-		if (!res || res.isError || !(res.text ?? "").startsWith("Spawned")) continue;
-		const named = new Set([...(res.text ?? "").matchAll(/`([^`]+)`/g)].map((m) => m[1] ?? ""));
-		const args = e.args ?? {};
-		const context = str(args.context) ?? "";
-		const tasks = Array.isArray(args.tasks) ? args.tasks : [];
+		if (!res || res.isError || !res.text.startsWith("Spawned")) continue;
+		const named = new Set([...res.text.matchAll(/`([^`]+)`/g)].map((m) => m[1] ?? ""));
+		const context = str(e.args.context) ?? "";
+		const tasks = Array.isArray(e.args.tasks) ? e.args.tasks : [];
 		for (const t of tasks) {
 			const task = asObj(t);
 			const name = str(task?.name);
@@ -331,4 +406,28 @@ export function ompEpisodes(cfg: Config, cutoff: number): Episode[] {
 		.filter(run => run.mtimeSec >= cutoff)
 		.flatMap(run => spawnBriefsIn(run.file, run.runId));
 	return buildEpisodes(defaultRunSource(cfg), readEvents(cfg), briefs, cutoff);
+}
+
+/** Single-pass `labels update` inputs (P2d): reads full runs, pre-window evidence stubs, and spawn briefs once at `minCutoff` so watermark and window builds share one disk pass. */
+export function ompLabelUpdateInputs(cfg: Config, minCutoff: number, events: EpisodeScoreEvent[]): { runs: Run[]; episodesFor: (cutoff: number) => Episode[] } {
+	const root = cfg.adapter?.sessions || join(cfg.paths.home, ".omp", "agent", "sessions");
+	const source = defaultRunSource(cfg);
+	const runs = source.listRuns(minCutoff, { subOnly: true });
+	const evidence = source.listRunEvidence?.(minCutoff, { subOnly: true }) ?? [];
+	const datedBriefs = ompTraceRuns(root)
+		.filter(run => run.mtimeSec >= minCutoff)
+		.map(run => ({ mtimeSec: run.mtimeSec, briefs: spawnBriefsIn(run.file, run.runId) }));
+	return {
+		runs,
+		episodesFor(cutoff: number): Episode[] {
+			const windowRuns = cutoff <= minCutoff ? runs : runs.filter(r => r.lastWriteAt >= cutoff);
+			const windowEvidence = cutoff <= minCutoff ? evidence : [...runs.filter(r => r.lastWriteAt < cutoff), ...evidence];
+			const briefs = datedBriefs.filter(b => b.mtimeSec >= cutoff).flatMap(b => b.briefs);
+			return buildEpisodes({
+				listRuns: () => windowRuns,
+				listRunEvidence: () => windowEvidence,
+				mainSession: () => null,
+			}, events, briefs, cutoff);
+		},
+	};
 }

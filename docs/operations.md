@@ -58,6 +58,12 @@ Each new problem opens one incident (posting at most `watch.max_posts_per_run`, 
 - `heavy-run` enforces a single-slot lock for heavy test runs (`paths.heavy_lock`) and yields to active local GitLab Runner Docker build jobs on the default-local Docker daemon (ignoring caller `DOCKER_HOST`/`DOCKER_CONTEXT` overrides without reading runner configs, failing closed as unknown on probe or endpoint errors). `machine-guard` treats CI-only busy status as non-local and reports unknown probe status separately.
 - **Pressure alerts (`neurastream pressure`)**: On Linux, the `omp` adapter samples `/proc/pressure/memory`, `/proc/pressure/cpu`, and `/proc/meminfo` every `machine.pressure.sample_sec` (10s). Sustained RED (`red_after_sec`, default 30s) sends a tell-only alert to Main naming any `heavy-run` lock holder; sustained calm (`green_after_sec`, default 120s) sends a GREEN follow-up. State lives in `<queue_state>/pressure.json`.
 
+## Labels update memory
+
+`neurastream labels update --repo <dir>` keeps exact 20,000-character Python-JSON message prefixes without serializing discarded tails. Episode and update lookups request subs only; dated named-helper markers are discovered across the whole file with fixed-size reads. Returned metadata/messages still scale with history, and parsing still needs the largest selected file/record in memory.
+
+The real-history smoke must use a fresh `/tmp/neurastream-home-*` HOME and an independent writable repo clone: `whytrail` resolves cards from the git common directory, so sandbox HOME alone does not protect source cards.
+
 ## Saving unsaved work (`neurastream wip`)
 
 ```sh

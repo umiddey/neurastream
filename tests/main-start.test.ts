@@ -10,7 +10,7 @@ import { dirname, join } from "node:path";
 import { strftime } from "../src/core/clock.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
 import { openIncidents } from "../src/core/incidents.ts";
-import { mainStartText } from "../src/core/main-start.ts";
+import { mainStartText, runDailyLabelsUpdate } from "../src/core/main-start.ts";
 import { watchUnitPaths } from "../src/core/watch.ts";
 
 const DIRS: string[] = [];
@@ -122,4 +122,18 @@ test("no providers key prints neither harness line", async () => {
 	const text = await mainStartText([], cfg, { inheritStdin: false }, STUB_DOCTOR);
 	expect(text).not.toContain("harness providers:");
 	expect(text).not.toContain("provider changes");
+});
+
+test("runDailyLabelsUpdate passes { subOnly: true } to deps.source.listRuns", () => {
+	const { cfg } = sandbox("daily-subonly", false);
+	const testCfg: Config = { ...cfg, labels: { ...cfg.labels, repos: [join(cfg.paths.home, "repo")] } };
+	const listCalls: Array<[number, { subOnly?: boolean } | undefined]> = [];
+	runDailyLabelsUpdate(testCfg, {
+		episodesFor: () => [],
+		source: {
+			listRuns: (since, opts) => { listCalls.push([since, opts]); return []; },
+			mainSession: () => null,
+		},
+	}, 1800000000);
+	expect(listCalls).toEqual([[1800000000 - testCfg.labels.episode_days * 86400, { subOnly: true }]]);
 });

@@ -1,9 +1,11 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import * as childProcess from "node:child_process";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Run } from "../src/core/adapter.ts";
+import * as episodesMod from "../src/core/episodes.ts";
 import type { Episode } from "../src/core/episodes.ts";
 import { appendWatermark, appendLabel, labelEpisodes, readWatermark, readLabelHistory, readLabels } from "../src/core/labels.ts";
 
@@ -94,4 +96,55 @@ test("ledger writes preserve all previous bytes as an unchanged prefix and last 
 	const finalBytes = readFileSync(join(state, "labels.jsonl"));
 	expect(finalBytes.subarray(0, secondBytes.length)).toEqual(secondBytes);
 	expect(readLabels(state)).toEqual([{ ...first, ts: 3, label: "unknown", reason: "relabelled" }]);
+});
+
+test("labelEpisodes pre-matches events once per event, runs git log once per unique repo, and preserves run ambiguity rejection", () => {
+	const repo = join(sandbox(), "repo");
+	mkdirSync(repo);
+	const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { stdio: "ignore" });
+	git("init", "-q");
+	git("config", "user.name", "Test");
+	git("config", "user.email", "test@example.com");
+	writeFileSync(join(repo, "a.txt"), "1\n");
+	git("add", "a.txt");
+	git("commit", "-qm", "c1");
+	const c1 = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+	writeFileSync(join(repo, "a.txt"), "2\n");
+	git("commit", "-qam", "c2");
+	const c2 = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+	writeFileSync(join(repo, "a.txt"), "3\n");
+	git("commit", "-qam", `Revert "c2"\n\nThis reverts commit ${c2}.`);
+
+	const episodes: Episode[] = [
+		episode({ id: "a1:plan:P1@1", agent: "a1", runId: "a1", launchStart: 1, phase: "P1", repo, commits: [c1] }),
+		episode({ id: "a2:plan:P2@2", agent: "a2", runId: "a2", launchStart: 2, phase: "P2", repo, commits: [c2] }),
+		episode({ id: "ambig:plan:P3", agent: "ambig", runId: "ambig", phase: "P3", repo, commits: [c1] }),
+	];
+	const events = [
+		{ type: "accept", agent: "a1", launchStart: 1, plan: "plan", phase: "P1", rework: false },
+		{ type: "penalty", agent: "a1", launchStart: 1, plan: "plan", phase: "P1", kind: "lint" },
+	];
+	const runs: Run[] = [
+		{ ...run("done"), id: "a1", launchStart: 1 },
+		{ ...run("died", "DIED"), id: "ambig", launchStart: 10 },
+		{ ...run("died", "DIED"), id: "ambig", launchStart: 20 },
+	];
+
+	const matchSpy = spyOn(episodesMod, "matchRunEvidence");
+	const execSpy = spyOn(childProcess, "execFileSync");
+	try {
+		const labels = labelEpisodes(episodes, events, runs, 99);
+		expect(labels.map(l => [l.episode, l.label, l.reason])).toEqual([
+			["a1:plan:P1@1", "bad", "penalty"],
+			["a2:plan:P2@2", "bad", "episode commit later reverted"],
+			["ambig:plan:P3", "unknown", "no recorded outcome"],
+		]);
+		// 2 events matched once + at most 3 episode->run lookups (<= 5 calls, never 3 * 2 + 3 = 9)
+		expect(matchSpy.mock.calls.length).toBeLessThanOrEqual(events.length + episodes.length);
+		// 2 episodes reached revertedCommit in the same repo -> 1 git log call
+		expect(execSpy.mock.calls.length).toBe(1);
+	} finally {
+		matchSpy.mockRestore();
+		execSpy.mockRestore();
+	}
 });

@@ -367,7 +367,7 @@ export function runDailyLabelsUpdate(cfg: Config, deps: MainStartDeps, now: numb
 			const r = updateLabels(cfg, repo, {
 				episodesFor: deps.episodesFor,
 				events: readEvents(cfg),
-				runs: deps.source.listRuns(now - cfg.labels.episode_days * DAY),
+				runs: deps.source.listRuns(now - cfg.labels.episode_days * DAY, { subOnly: true }),
 			}, now);
 			const n = r.labels.length + r.imported.length + r.flips.length;
 			out.push(n > 0

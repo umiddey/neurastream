@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.73
+
+### Fixed
+
+- `labels update` no longer grows to 14 GB and gets OOM-killed on a large session history: it bounds transcript-prefix serialization instead of encoding discarded message tails, and skips building unused Main runs. Named helpers are still discovered anywhere in dated transcripts, including escaped markers.
+- The episode builder reads only its window; transcript scans reuse one fixed buffer; spawn briefs are byte-prefiltered; episode labelling matches run evidence once per event and runs `git log` once per repo.
+- `labels update` and `main-start` share one read pass over the session history instead of reading it several times. A real 11 GB history now labels in about 40 s under a 3 GB cap.
+
 ## 0.3.72
 
 ### Fixed

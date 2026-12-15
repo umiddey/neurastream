@@ -60,7 +60,7 @@ export function updateLabels(cfg: Config, repo: string, deps: LabelUpdateDeps, n
 	}
 	// Flip scan (P5b): the ledger's latest labels against a fresh labeller pass over the window.
 	const latest = new Map(readLabels(state).map(l => [l.episode, l]));
-	const windowed = deps.episodesFor(windowStart);
+	const windowed = cutoff === windowStart ? fresh : deps.episodesFor(windowStart);
 	const computed = labelEpisodes(windowed, deps.events, deps.runs, now);
 	const flips: LabelFlip[] = [];
 	windowed.forEach((episode, i) => {
