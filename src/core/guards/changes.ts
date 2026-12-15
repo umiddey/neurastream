@@ -677,7 +677,7 @@ export interface Judgement {
 }
 
 /** The files a write or edit call names, resolved against cwd: named, so their before bytes are in the snapshot.
- * `path`/`file_path`, plus the targets an omp `edit` patch names inside its `input` text: `[PATH#TAG]` hashline headers and `@@:open PATH` lines. */
+ * `path`/`file_path`, plus the targets an `edit` patch names inside its `input` text: `[PATH#TAG]` hashline headers and `@@:open PATH` lines. */
 function namedTarget(input: Record<string, unknown>, cwd: string): string[] {
 	const raws: unknown[] = [input.path ?? input.file_path];
 	if (typeof input.input === "string") for (const m of input.input.matchAll(/^(?:\[(.+)#[0-9A-Fa-f]{4}\]|@@:open\s+(.+?))\s*$/gm)) raws.push(m[1] ?? m[2]);
