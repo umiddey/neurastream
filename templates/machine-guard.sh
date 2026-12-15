@@ -61,8 +61,19 @@ tree_ticks() {
 }
 
 lock_check() {
-  local owner pid now ticks spid sts sticks
-  if [ "$("$HEAVY_STATUS" "$HEAVY_MAIN" heavy-run --status 2>/dev/null)" = "free" ]; then rm -f "$IDLE_STATE"; return; fi
+  local status status_rc owner pid now ticks spid sts sticks
+  status=$("$HEAVY_STATUS" "$HEAVY_MAIN" heavy-run --status 2>&1)
+  status_rc=$?
+  status=${status%%$'\n'*}
+  if [ "$status_rc" -ne 0 ]; then
+    rm -f "$IDLE_STATE"
+    ALERTS+=("heavy-lock CI probe unknown: $status")
+    return
+  fi
+  if [ "$status" = "free" ]; then rm -f "$IDLE_STATE"; return; fi
+  case "$status" in
+    "busy: CI job "*) rm -f "$IDLE_STATE"; return ;;
+  esac
   owner=$(cat "${HEAVY_OWNER:?}" 2>/dev/null)
   pid=$(sed -nE 's/.*\| pid ([0-9]+).*/\1/p' <<<"$owner")
   [ -n "$pid" ] || { ALERTS+=("heavy-lock busy but owner file empty: find holder with fuser $LOCK"); return; }

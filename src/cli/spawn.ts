@@ -6,6 +6,7 @@ import path from "node:path";
 import { allAdapters, getAdapter, helperBusy, reviewHookProblemForAgent, type HarnessAdapter } from "../adapters/index.ts";
 import { MultiRunSource } from "../core/adapter.ts";
 import { nowSec } from "../core/clock.ts";
+import { canonicalPlan } from "../core/episodes.ts";
 import { ConfigError, loadConfig, type Config } from "../core/config.ts";
 import { appendRunRow, endRunRow } from "../core/oc-run.ts";
 import { checkSpawn, reviewSpawnEnd } from "../core/guards.ts";
@@ -18,7 +19,7 @@ import { buildSubagentEnv, resolveSpawnProfile, type AgentLifecycleState, type A
 import { getRunner, knownRunners } from "../runners/index.ts";
 
 export const SPAWN_USAGE = [
-	"usage: neurastream spawn --agent <profile> [--name <id>] [--plan <path>] [--cwd <dir>] (--brief <text> | --brief-file <path>) [--no-wait] [--json]",
+	"usage: neurastream spawn --agent <profile> [--name <id>] [--plan <path>] [--phase <phase>] [--cwd <dir>] (--brief <text> | --brief-file <path>) [--no-wait] [--json]",
 	"       neurastream spawn list [--runner <name>] [--json]",
 	"       neurastream spawn read <target> [--source <visible|recent|recent-unwrapped|detection>] [--lines <N>] [--runner <name>] [--json]",
 	"       neurastream spawn stop <pane_id> [--runner <name>] [--json]",
@@ -45,6 +46,7 @@ interface ParsedLaunchArgs {
 	agent: string;
 	name?: string;
 	plan?: string;
+	phase?: string;
 	cwd?: string;
 	brief?: string;
 	briefFile?: string;
@@ -104,6 +106,7 @@ function parseLaunchArgs(args: string[]): ParsedLaunchArgs | { error: string } {
 	let agent = "";
 	let name: string | undefined;
 	let plan: string | undefined;
+	let phase: string | undefined;
 	let cwd: string | undefined;
 	let brief: string | undefined;
 	let briefFile: string | undefined;
@@ -120,7 +123,7 @@ function parseLaunchArgs(args: string[]): ParsedLaunchArgs | { error: string } {
 			json = true;
 			continue;
 		}
-		const matched = ["--agent", "--name", "--plan", "--cwd", "--brief", "--brief-file"].find(
+		const matched = ["--agent", "--name", "--plan", "--phase", "--cwd", "--brief", "--brief-file"].find(
 			(f) => arg === f || arg.startsWith(`${f}=`),
 		);
 		if (!matched) return { error: `unknown argument: ${arg}` };
@@ -137,6 +140,9 @@ function parseLaunchArgs(args: string[]): ParsedLaunchArgs | { error: string } {
 			case "--plan":
 				plan = taken.value;
 				break;
+			case "--phase":
+				phase = taken.value;
+				break;
 			case "--cwd":
 				cwd = taken.value;
 				break;
@@ -152,7 +158,7 @@ function parseLaunchArgs(args: string[]): ParsedLaunchArgs | { error: string } {
 	if (!agent.trim()) return { error: "--agent <profile> is required" };
 	if (brief !== undefined && briefFile !== undefined) return { error: "pass either --brief or --brief-file, not both" };
 	if (brief === undefined && briefFile === undefined) return { error: "--brief <text> or --brief-file <path> is required" };
-	return { agent: agent.trim(), name, plan, cwd, brief, briefFile, noWait, json };
+	return { agent: agent.trim(), name, plan, phase, cwd, brief, briefFile, noWait, json };
 }
 
 function resolveRunnerName(args: string[], cfg: Config): { runnerName: string; rest: string[]; json: boolean } | { error: string } {
@@ -622,6 +628,8 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 		return 2;
 	}
 
+	if (decision.inject) deps.err(decision.inject);
+
 	const planPath = inferPlanPath(parsed, brief, cfg);
 	let currentAgent = parsed.agent;
 	let failoverFrom: string | undefined;
@@ -640,6 +648,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 		let keepPane = false;
 		let waitingOnHelper = false;
 		let run: number | undefined;
+		let launchStart: number;
 		let outcome: { exit: number; final: boolean } = { exit: 1, final: false };
 		let sweepOwnsPane = false;
 		const handoffPaneToSweep = (detail: string): void => {
@@ -673,9 +682,13 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 					args: resolvedProfile.args,
 					env: resolvedProfile.env,
 				};
+				launchStart = nowSec();
 				const env = buildSubagentEnv({
 					agentId,
+					launchStart,
 					plan: planPath,
+					phase: parsed.phase,
+					role: resolvedProfile.role,
 					extra: { ...resolvedProfile.env, ...spec.env },
 				});
 				targetAdapter.prepareSubagentCwd?.(cwd, cfg);
@@ -711,7 +724,10 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 				run = appendRunRow(cfg, {
 					agent: agentId,
 					model: resolvedProfile.model ?? `${activeHarness}:${resolvedProfile.agent}`,
-					plan: planPath ?? "",
+					plan: planPath ? canonicalPlan(planPath) : "",
+					phase: parsed.phase,
+					role: resolvedProfile.role,
+					start: launchStart!,
 					cwd,
 				});
 			} catch {

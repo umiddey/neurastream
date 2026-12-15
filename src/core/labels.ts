@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import type { Run } from "./adapter.ts";
 import type { Config } from "./config.ts";
-import type { Episode, EpisodeScoreEvent } from "./episodes.ts";
+import { canonicalPlan, matchRunEvidence, type Episode, type EpisodeScoreEvent } from "./episodes.ts";
 import { addIncident } from "./incidents.ts";
 
 export type WorkLabel = "good" | "bad" | "unknown";
@@ -20,9 +20,16 @@ export interface EpisodeLabel {
 }
 
 export function labelEpisodes(episodes: Episode[], events: EpisodeScoreEvent[], runs: Run[], ts: number): EpisodeLabel[] {
-	const byRun = new Map(runs.map(run => [run.id, run]));
+	const attempts = episodes.map(episode => ({
+		id: episode.runId, launchStart: episode.launchStart, plan: episode.plan, phase: episode.phase,
+	}));
 	return episodes.map(episode => {
-		const relevant = events.filter(event => event.agent === episode.agent && (event.plan === undefined || event.plan === episode.plan) && (event.phase === undefined || event.phase === episode.phase));
+		const relevant = events.filter(event => {
+			const match = matchRunEvidence(attempts, event);
+			return match?.id === episode.runId && match.launchStart === episode.launchStart
+				&& (!event.plan || canonicalPlan(String(event.plan)) === canonicalPlan(episode.plan))
+				&& (!event.phase || event.phase === episode.phase);
+		});
 		const acceptance = relevant.find(event => event.type === "accept" || event.type === "validate");
 		const penalty = relevant.find(event => event.type === "penalty");
 		if (penalty) return { ts, episode: episode.id, label: "bad", reason: "penalty", party: "none", evidence: `penalty event: ${String(penalty.kind ?? penalty.note ?? "recorded")}` };
@@ -30,7 +37,7 @@ export function labelEpisodes(episodes: Episode[], events: EpisodeScoreEvent[], 
 		if (reverted) return { ts, episode: episode.id, label: "bad", reason: "episode commit later reverted", party: "none", evidence: `revert commit ${reverted.revert} reverts ${reverted.commit}`, found_by: reverted.revert };
 		if (acceptance && episode.rework) return { ts, episode: episode.id, label: "bad", reason: "accepted with rework", party: "implementer", evidence: `accept event for ${episode.agent} recorded rework` };
 		if (acceptance) return { ts, episode: episode.id, label: "good", reason: "accepted without rework", party: "none", evidence: `accept event for ${episode.agent} without rework` };
-		const run = byRun.get(episode.runId);
+		const run = matchRunEvidence(runs, { agent: episode.runId, launchStart: episode.launchStart, plan: episode.plan, phase: episode.phase });
 		if (run?.status === "died") return { ts, episode: episode.id, label: "bad", reason: "run died without accept", party: "implementer", evidence: `run status: ${run.statusDetail}` };
 		if (run && /OVER-BUDGET\(/i.test(run.statusDetail)) return { ts, episode: episode.id, label: "bad", reason: "run over budget without accept", party: "implementer", evidence: `run status: ${run.statusDetail}` };
 		return { ts, episode: episode.id, label: "unknown", reason: "no recorded outcome", party: "none", evidence: "no qualifying score event, failed run, or revert found" };

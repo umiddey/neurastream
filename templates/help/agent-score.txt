@@ -10,6 +10,9 @@ Cost = the worker's own list cost + Main's steering cost (Main tokens spent on t
   agent-score validate <Agent> --plan <plan.md> --phase P --evidence <report.md> --section "## Heading" [--weight N] [--rework] [--note T]
         validation phase with proof, no commits: phase ticked in the plan, the section body cites a heavy-run label run by <Agent>
   agent-score penalty <Agent> --kind false-claim|rule-break|escaped-defect --note T [--plan <plan.md>]
+        accept/diagnose/validate/penalty: [--start <launch-seconds>] selects a reused name's attempt;
+        [--reviewed-commit <sha>] and [--fixes <plan.md,...>] retain known review and repair links.
+        Without --start, the name and plan/phase must identify one attempt. Transcript time is not a launch key.
   agent-score exempt <sha,...> --note T [--repo R]          commits that are Main's own (merges, rebuilds), not a worker's
   agent-score check [--repo R] [--branch B]                 exit 1 = commits on the branch since the base with no accept/exempt record
   agent-score base <sha> [--repo R] [--branch B]            set where `check` starts (one-time per branch)

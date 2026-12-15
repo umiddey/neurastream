@@ -1,8 +1,9 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Config } from "./config.ts";
-import type { Run, RunSource, TraceSource } from "./adapter.ts";
+import { MultiRunSource, type Run, type RunSource, type TraceSource } from "./adapter.ts";
 import { nowSec, strftime } from "./clock.ts";
+import { canonicalPlan, matchRunEvidence } from "./episodes.ts";
 import { exitText, helpDoc, printText } from "./help.ts";
 import { formatG, pyFixed, pyPercent0 } from "./pyfmt.ts";
 import { PyFloat, pyDumps } from "./pyjson.ts";
@@ -205,7 +206,7 @@ function blankRow(model: string): Row {
 		net: 0, total: 0, ppd: null, pph: null, surv: null, fp: null,
 	};
 }
-function ocRuns(cfg: Config, cut: number): { agent: string; model: string; cost: number; hours: number; survived: boolean; running: boolean; end: string }[] {
+function ocRuns(cfg: Config, cut: number): { agent: string; model: string; launchStart?: number; plan?: string; phase?: string; role?: string; cost: number; hours: number; survived: boolean; running: boolean; end: string }[] {
 	const path = join(cfg.paths.score_state, "oc-runs.jsonl");
 	if (!existsSync(path)) return [];
 	const out = [];
@@ -219,6 +220,10 @@ function ocRuns(cfg: Config, cut: number): { agent: string; model: string; cost:
 		out.push({
 			agent: String(r.agent),
 			model: String(r.model),
+			...(typeof r.launchStart === "number" ? { launchStart: r.launchStart } : {}),
+			...(typeof r.plan === "string" && r.plan ? { plan: canonicalPlan(r.plan) } : {}),
+			...(typeof r.phase === "string" ? { phase: r.phase } : {}),
+			...(typeof r.role === "string" ? { role: r.role } : {}),
 			cost: 0,
 			hours: ((end ?? nowSec()) - start) / 3600,
 			survived: r.exit === 0 && r.final === true,
@@ -229,13 +234,31 @@ function ocRuns(cfg: Config, cut: number): { agent: string; model: string; cost:
 	return out;
 }
 
-/** scoreModel of the named sub-run in the score window, else the external-run log's model, else null. */
-function namedRunModel(cfg: Config, source: RunSource, agent: string): string | null {
+/** Resolve one compatible attempt; a reused name alone cannot select an outcome's recipient. */
+function namedRunEvidence(cfg: Config, source: RunSource, agent: string, rest: string[]): Record<string, unknown> | null {
 	const cut = nowSec() - cfg.score.board_days * 86400;
-	const sub = source.listRuns(cut, { subOnly: true }).find(r => r.kind === "sub" && r.id === agent);
-	if (sub) return sub.scoreModel;
-	const oc = ocRuns(cfg, cut).findLast(r => r.agent === agent);
-	return oc ? oc.model : null;
+	const candidates = new MultiRunSource([source]).listRuns(cut, { subOnly: true })
+		.filter(run => run.kind === "sub" && run.id === agent)
+		.map(run => ({ id: run.id, launchStart: run.launchStart, plan: run.plan, phase: run.phase, role: run.role, model: run.scoreModel }));
+	for (const row of ocRuns(cfg, cut).filter(candidate => candidate.agent === agent)) {
+		if (row.launchStart !== undefined && candidates.some(run => run.launchStart === row.launchStart)) continue;
+		candidates.push({ id: row.agent, launchStart: row.launchStart, plan: row.plan, phase: row.phase, role: row.role, model: row.model });
+	}
+	const start = opt(rest, "--start");
+	const match = matchRunEvidence(candidates, {
+		agent, plan: opt(rest, "--plan"), phase: opt(rest, "--phase"),
+		...(start === undefined ? {} : { launchStart: Number(start) }),
+	});
+	if (!match) return null;
+	return {
+		model: match.model, runId: agent,
+		...(match.launchStart === undefined ? {} : { launchStart: match.launchStart }),
+		...(match.role ? { role: match.role } : {}),
+		...(match.plan ? { plan: match.plan } : {}),
+		...(match.phase ? { phase: match.phase } : {}),
+		...(opt(rest, "--reviewed-commit") ? { reviewedCommit: needOpt(rest, "--reviewed-commit") } : {}),
+		...(opt(rest, "--fixes") ? { fixes: needOpt(rest, "--fixes").split(",").map(canonicalPlan) } : {}),
+	};
 }
 
 // --- planner scoring (plan 20261209_1521): a closed plan earns each named planner one
@@ -407,17 +430,42 @@ function unnamedRefusal(agent: string): number {
 	return exitText(`refused: no run named "${agent}" — use the task name (e.g. NsOneIndex3Glm), not the worker type`);
 }
 
-function steering(runs: Run[], names: string[]): Record<string, number> {
-	const ordered = names.toSorted((a, b) => b.length - a.length);
-	const out: Record<string, number> = {};
-	for (const n of names) out[n] = 0;
+/** One observed attempt on the board (plan 20261213_0302 P3): P2's run ID + launch start pairs
+ *  retries and duplicate observations, so every lookup, share and score event below keys on the
+ *  attempt, never the bare name. */
+interface Attempt {
+	key: string;
+	id: string;
+	launchStart?: number;
+	plan?: string;
+	phase?: string;
+	model: string;
+	cost: number;
+	hours: number;
+	survived: boolean;
+	running: boolean;
+	firstText: string;
+}
+
+const attemptKey = (id: string, launchStart?: number): string => (launchStart === undefined ? id : `${id}\u0000${launchStart}`);
+
+/** Main assistant-message $ naming an agent, split evenly over the mentioned names and again
+ *  over each name's attempts: every attempt keeps its own share and one message's cost lands
+ *  exactly once across the board (the same shares the ledger's text estimates use). */
+function steeringShares(runs: Run[], attempts: Attempt[]): Map<string, number> {
+	const byName = new Map<string, Attempt[]>();
+	for (const a of attempts) byName.set(a.id, [...(byName.get(a.id) ?? []), a]);
+	const ordered = [...byName.keys()].toSorted((a, b) => b.length - a.length);
+	const out = new Map<string, number>();
 	for (const run of runs) {
 		if (run.kind !== "main") continue;
 		let prev = "";
 		for (const msg of run.messages) {
 			if (msg.role === "assistant" && msg.cost) {
 				const hit = ordered.filter(n => msg.text.includes(n) || prev.includes(n));
-				for (const n of hit) out[n] = (out[n] ?? 0) + msg.cost / hit.length;
+				for (const n of hit)
+					for (const a of byName.get(n)!)
+						out.set(a.key, (out.get(a.key) ?? 0) + msg.cost / hit.length / byName.get(n)!.length);
 			}
 			if (msg.role !== "assistant") prev = msg.text;
 		}
@@ -433,20 +481,50 @@ function table(days: number, cfg: Config, source: RunSource): {
 } {
 	const cut = nowSec() - days * 86400;
 	const listed = source.listRuns(cut);
-	const subs = listed.filter(r => r.kind === "sub");
-	const byAgent = new Map<string, { model: string; cost: number; hours: number; survived: boolean; running: boolean }>();
-	for (const r of subs) {
-		byAgent.set(r.id, {
+	// One attempt per (run ID + launch start): two same-name retries keep both rows, a duplicate
+	// observation of one attempt collapses before any row grows (plan 20261213_0302 P3).
+	const attempts: Attempt[] = [];
+	const seen = new Set<string>();
+	for (const r of listed) {
+		if (r.kind !== "sub") continue;
+		const key = attemptKey(r.id, r.launchStart);
+		if (seen.has(key)) continue;
+		seen.add(key);
+		attempts.push({
+			key,
+			id: r.id,
+			...(r.launchStart === undefined ? {} : { launchStart: r.launchStart }),
+			...(r.plan === undefined ? {} : { plan: r.plan }),
+			...(r.phase === undefined ? {} : { phase: r.phase }),
 			model: r.scoreModel,
 			cost: r.scoreCost,
 			hours: r.scoreHours,
 			survived: r.scoreSurvived,
 			running: r.scoreRunning,
+			firstText: r.messages[0]?.text ?? "",
 		});
 	}
 	for (const r of ocRuns(cfg, cut)) {
-		if (byAgent.has(r.agent)) continue; // a named sub run (with cost) wins over the agent's cost-0 oc row
-		byAgent.set(r.agent, { model: r.model, cost: 0, hours: r.hours, survived: r.survived, running: r.running });
+		// A cost-0 oc row is suppressed only when it matches a sub attempt — the exact launch
+		// pair, else the name's unique sub attempt (the legacy rule). An unmatched oc row stays
+		// its own zero-cost attempt.
+		if (matchRunEvidence(attempts, { agent: r.agent, ...(r.launchStart === undefined ? {} : { launchStart: r.launchStart }) })) continue;
+		const ocKey = attemptKey(r.agent, r.launchStart);
+		if (seen.has(ocKey)) continue;
+		seen.add(ocKey);
+		attempts.push({
+			key: ocKey,
+			id: r.agent,
+			...(r.launchStart === undefined ? {} : { launchStart: r.launchStart }),
+			...(r.plan === undefined ? {} : { plan: r.plan }),
+			...(r.phase === undefined ? {} : { phase: r.phase }),
+			model: r.model,
+			cost: 0,
+			hours: r.hours,
+			survived: r.survived,
+			running: r.running,
+			firstText: "",
+		});
 	}
 	const evs = readEvents(cfg).filter(e => Number(e.ts) >= cut);
 	// Planner runs and planner points never mix into the Workers table; the signals are per-run,
@@ -455,38 +533,39 @@ function table(days: number, cfg: Config, source: RunSource): {
 	const planEventAgents = new Set<string>();
 	for (const e of evs) if (e.type === "plan") planEventAgents.add(String(e.agent));
 	const plannerSpawns = readPlannerSpawns(cfg.paths);
-	const runById = new Map(subs.map(r => [r.id, r]));
+	const byName = new Map<string, Attempt[]>();
+	for (const a of attempts) byName.set(a.id, [...(byName.get(a.id) ?? []), a]);
+	// gate resolves a bare name to the name's newest attempt (listed order is newest first).
+	const byAgent = new Map<string, { model: string }>();
+	for (const a of attempts) if (!byAgent.has(a.id)) byAgent.set(a.id, { model: a.model });
 	const isPlanner = (name: string): boolean =>
 		planEventAgents.has(name)
 		|| spawnNames(name).some(n => Object.hasOwn(plannerSpawns, n))
 		|| cfg.spawn.profiles[name]?.role === "planner"
-		|| plannerRolePlan(runById.get(name)?.messages[0]?.text ?? "") !== null;
-	const steer = steering(listed, [...byAgent.keys()]);
-	const agentModel = new Map<string, string>();
-	for (const [n, r] of byAgent) agentModel.set(n, r.model);
+		|| (byName.get(name) ?? []).some(a => plannerRolePlan(a.firstText) !== null);
+	const shares = steeringShares(listed, attempts);
 	const rows = new Map<string, Row>();
 	const plannerRows = new Map<string, Row>();
 	const tableFor = (name: string): Map<string, Row> => (isPlanner(name) ? plannerRows : rows);
-	for (const [n, r] of byAgent) {
-		const target = tableFor(n);
-		const m = target.get(r.model) ?? blankRow(r.model);
+	for (const a of attempts) {
+		const target = tableFor(a.id);
+		const m = target.get(a.model) ?? blankRow(a.model);
 		m.runs += 1;
-		m.running += r.running ? 1 : 0;
-		m.done += r.survived ? 1 : 0;
-		m.cost += r.cost;
-		m.hours += Math.max(r.hours, 0);
-		target.set(r.model, m);
-	}
-	for (const [n, r] of byAgent) {
-		const target = tableFor(n);
-		const m = target.get(r.model)!;
-		m.steer += steer[n] ?? 0;
-		target.set(r.model, m);
+		m.running += a.running ? 1 : 0;
+		m.done += a.survived ? 1 : 0;
+		m.cost += a.cost;
+		m.hours += Math.max(a.hours, 0);
+		m.steer += shares.get(a.key) ?? 0;
+		target.set(a.model, m);
 	}
 	const flips = new Map(flippedEpisodes(cfg.paths.score_state).map(f => [f.episode, f.party]));
 	for (const e of evs) {
 		const agent = String(e.agent ?? "");
-		const model = (typeof e.model === "string" && e.model) || agentModel.get(agent) || "?";
+		// Acceptance lands only on the attempt the event's launch evidence names; a legacy event
+		// without evidence resolves only against the name's unique attempt.
+		const attempt = matchRunEvidence(byName.get(agent) ?? [], e);
+		const named = byName.get(agent);
+		const model = (typeof e.model === "string" && e.model) || attempt?.model || (named?.length === 1 ? named[0]!.model : undefined) || "?";
 		const target = tableFor(agent);
 		const m = target.get(model) ?? blankRow(model);
 		if (e.type === "accept" || e.type === "diagnose" || e.type === "validate") {
@@ -611,19 +690,19 @@ function exitUsage(cmd: string): number {
 
 const CMD_OPTS: Record<string, { val: Record<string, true>; bool: Record<string, true> }> = {
 	accept: {
-		val: { "--plan": true, "--phase": true, "--commits": true, "--repo": true, "--branch": true, "--weight": true, "--units": true, "--note": true },
+		val: { "--plan": true, "--phase": true, "--commits": true, "--repo": true, "--branch": true, "--weight": true, "--units": true, "--note": true, "--start": true, "--reviewed-commit": true, "--fixes": true },
 		bool: { "--rework": true },
 	},
 	diagnose: {
-		val: { "--plan": true, "--phase": true, "--evidence": true, "--weight": true, "--note": true, "--repo": true, "--branch": true },
+		val: { "--plan": true, "--phase": true, "--evidence": true, "--weight": true, "--note": true, "--repo": true, "--branch": true, "--start": true, "--reviewed-commit": true, "--fixes": true },
 		bool: {},
 	},
 	validate: {
-		val: { "--plan": true, "--phase": true, "--evidence": true, "--section": true, "--weight": true, "--note": true, "--repo": true, "--branch": true },
+		val: { "--plan": true, "--phase": true, "--evidence": true, "--section": true, "--weight": true, "--note": true, "--repo": true, "--branch": true, "--start": true, "--reviewed-commit": true, "--fixes": true },
 		bool: { "--rework": true },
 	},
 	penalty: {
-		val: { "--kind": true, "--note": true, "--plan": true, "--repo": true, "--branch": true },
+		val: { "--kind": true, "--note": true, "--plan": true, "--repo": true, "--branch": true, "--start": true, "--reviewed-commit": true, "--fixes": true },
 		bool: {},
 	},
 };
@@ -672,13 +751,13 @@ export function agentScore(args: string[], cfg: Config, source: RunSource, trace
 			if (bad.length) return exitText(`refused: not on ${branch} yet (merge first): ${bad.join(" ")}`);
 			const { w, src } = weightFor(rest, plan, phase, cfg, null);
 			const units = Number(rest.includes("--units") ? needOpt(rest, "--units") : "1");
-			const model = namedRunModel(cfg, source, agent);
-			if (model === null) return unnamedRefusal(agent);
+			const attempt = namedRunEvidence(cfg, source, agent, rest);
+			if (attempt === null) return unnamedRefusal(agent);
 			record({
-				type: "accept", agent, plan, phase, weight: w * units, unit_weight: w, units, weight_src: src,
+				type: "accept", agent, plan: canonicalPlan(plan), phase, weight: w * units, unit_weight: w, units, weight_src: src,
 				repo, branch, commits, rework: rest.includes("--rework"), note: opt(rest, "--note") ?? "",
 				...wasteOf(traces, cfg, agent),
-				model,
+				...attempt,
 			}, cfg);
 			return 0;
 		}
@@ -691,12 +770,12 @@ export function agentScore(args: string[], cfg: Config, source: RunSource, trace
 			const ev = opt(rest, "--evidence");
 			if (!plan || !phase || !ev || !existsSync(ev)) return exitText("diagnose needs --plan, --phase and an existing --evidence file");
 			const weighted = rest.includes("--weight") ? weightFor(rest, plan, phase, cfg, cfg.score.diagnose_weight) : { w: cfg.score.diagnose_weight, src: "default" };
-			const model = namedRunModel(cfg, source, agent);
-			if (model === null) return unnamedRefusal(agent);
+			const attempt = namedRunEvidence(cfg, source, agent, rest);
+			if (attempt === null) return unnamedRefusal(agent);
 			record({
-				type: "diagnose", agent, plan, phase, weight: weighted.w, weight_src: weighted.src, evidence: ev, note: opt(rest, "--note") ?? "",
+				type: "diagnose", agent, plan: canonicalPlan(plan), phase, weight: weighted.w, weight_src: weighted.src, evidence: ev, note: opt(rest, "--note") ?? "",
 				...wasteOf(traces, cfg, agent),
-				model,
+				...attempt,
 			}, cfg);
 			return 0;
 		}
@@ -717,15 +796,17 @@ export function agentScore(args: string[], cfg: Config, source: RunSource, trace
 			if (!body.split("\n").some(l => l.trim())) return exitText(`refused: section ${section} has no body in ${ev}`);
 			const labels = heavyEndLabels(cfg.paths.heavy_log, agent).filter(l => body.includes(l));
 			if (labels.length === 0) return exitText(`refused: section cites no heavy-run label run by ${agent}`);
-			const scored = readEvents(cfg).some(e => (e.type === "accept" || e.type === "validate") && e.agent === agent && e.plan === plan && e.phase === phase);
+			const attempt = namedRunEvidence(cfg, source, agent, rest);
+			// Already-scored is decided from events before the unnamed refusal (P5): a legacy/untagged
+			// event blocks regardless of the lookup; a tagged event blocks only its own launch.
+			const scored = readEvents(cfg).some(e => (e.type === "accept" || e.type === "validate") && e.agent === agent && canonicalPlan(String(e.plan ?? "")) === canonicalPlan(plan) && e.phase === phase && (e.launchStart === undefined || e.launchStart === attempt?.launchStart));
 			if (scored) return exitText("refused: already scored");
-			const model = namedRunModel(cfg, source, agent);
-			if (model === null) return unnamedRefusal(agent);
+			if (attempt === null) return unnamedRefusal(agent);
 			record({
-				type: "validate", agent, plan, phase, weight: w, weight_src: src, evidence: ev, section,
+				type: "validate", agent, plan: canonicalPlan(plan), phase, weight: w, weight_src: src, evidence: ev, section,
 				labels, rework: rest.includes("--rework"), note: opt(rest, "--note") ?? "",
 				...wasteOf(traces, cfg, agent),
-				model,
+				...attempt,
 			}, cfg);
 			return 0;
 		}
@@ -737,9 +818,9 @@ export function agentScore(args: string[], cfg: Config, source: RunSource, trace
 			const note = opt(rest, "--note");
 			const kinds = Object.keys(cfg.score.penalties);
 			if (!kind || !kinds.includes(kind) || !note) return exitText(`penalty needs --kind ${kinds.join("|")} and --note`);
-			const model = namedRunModel(cfg, source, agent);
-			if (model === null) return unnamedRefusal(agent);
-			record({ type: "penalty", agent, kind, plan: opt(rest, "--plan") ?? "", note, model }, cfg);
+			const attempt = namedRunEvidence(cfg, source, agent, rest);
+			if (attempt === null) return unnamedRefusal(agent);
+			record({ type: "penalty", agent, kind, plan: opt(rest, "--plan") ? canonicalPlan(needOpt(rest, "--plan")) : "", note, ...attempt }, cfg);
 			return 0;
 		}
 		if (cmd === "exempt") {

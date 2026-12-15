@@ -205,7 +205,7 @@ export function resolveSpawnProfile(agentName: string, cfg: Config, opts: Resolv
 
 /**
  * Builds deterministic subagent guard environment variables (`NEURASTREAM_ROLE=sub`,
- * `NEURASTREAM_AGENT_ID`, and optional `NEURASTREAM_PLAN`) merged over any extra env pairs.
+ * `NEURASTREAM_AGENT_ID`, and optional launch/plan/phase/role evidence) over extra env pairs.
  *
  * Args:
  *     opts ({ agentId: string; plan?: string; extra?: Record<string, string> }): Subagent identity and optional plan/extra env
@@ -213,12 +213,15 @@ export function resolveSpawnProfile(agentName: string, cfg: Config, opts: Resolv
  * Returns:
  *     Record<string, string>: Environment map ready for runner injection
  */
-export function buildSubagentEnv(opts: { agentId: string; plan?: string; extra?: Record<string, string> }): Record<string, string> {
+export function buildSubagentEnv(opts: { agentId: string; launchStart?: number; plan?: string; phase?: string; role?: string; extra?: Record<string, string> }): Record<string, string> {
 	const agentId = opts.agentId.trim();
 	if (!agentId) throw new Error("buildSubagentEnv: agentId must be non-empty");
 	const env: Record<string, string> = { ...opts.extra };
 	env.NEURASTREAM_ROLE = "sub";
 	env.NEURASTREAM_AGENT_ID = agentId;
+	if (opts.launchStart !== undefined) env.NEURASTREAM_LAUNCH_START = String(opts.launchStart);
+	if (opts.phase) env.NEURASTREAM_PHASE = opts.phase;
+	if (opts.role) env.NEURASTREAM_ATTEMPT_ROLE = opts.role;
 	if (opts.plan && opts.plan.trim() !== "") {
 		env.NEURASTREAM_PLAN = opts.plan.trim();
 	}

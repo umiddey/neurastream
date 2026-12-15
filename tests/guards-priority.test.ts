@@ -542,3 +542,75 @@ test("live name: a name holding a review role is refused while a job runs it, an
 	expect(readStaffingEntries(cfg.paths)[MID]?.names).toContain("gfr");
 	expect(readStaffingEntries(cfg.paths)[HIGH]?.names).not.toContain("gfr");
 });
+
+// --- P2 (queue_readiness): implementation-spawn refusal for open prerequisites ---
+
+test("P2: implementation of a plan with an open prerequisite is refused on both spawn paths, even in a batch, when parent is staffed, or with unknown jobs", () => {
+	resetHigh();
+	writeFileSync(MID, planText(`\nWaits on: ${HIGH}\n`));
+	writeFileSync(STAFFING, JSON.stringify({ [HIGH]: ["w-high"] }));
+	writeFileSync(join(STATE, "owner-messages.jsonl"), `${JSON.stringify({ at: NOW, text: "the traces series gets first prio today" })}\n`);
+	const skipProof = `Priority skip: ${HIGH} — owner: "traces series gets first"`;
+	const expected = `plan ${MID} has open prerequisite(s): ${HIGH} (rank 1)`;
+
+	try {
+		// Direct checkSpawn: parent staffed, unknown jobs, and even with an owner skip proof
+		refresh(MID);
+		expect(checkSpawn(spawnEv(`Work ${MID} on P1`, ["w-high"]), cfg)).toMatchObject({ allow: false, reason: expect.stringContaining(expected) });
+		expect(checkSpawn(spawnEv(`Work ${MID} on P1`), cfg)).toMatchObject({ allow: false, reason: expect.stringContaining(expected) });
+		expect(checkSpawn(spawnEv(`Work ${MID} on P1\n${skipProof}`, ["w-high"]), cfg)).toMatchObject({ allow: false, reason: expect.stringContaining(expected) });
+
+		// taskLaunch: single spawn with parent staffed, unknown jobs, and batch naming both parent and child
+		expect(taskLaunch({ tasks: [{ name: "w-mid", agent: "toy-worker", task: `Work ${MID} on P1`, context: "" }], context: "" }, cfg, ["w-high"], "main")).toContain(expected);
+		expect(taskLaunch({ tasks: [{ name: "w-mid", agent: "toy-worker", task: `Work ${MID} on P1`, context: "" }], context: "" }, cfg, undefined, "main")).toContain(expected);
+		expect(
+			taskLaunch(
+				{
+					tasks: [
+						{ name: "w-high2", agent: "toy-worker", task: `Work ${HIGH} on P1`, context: "" },
+						{ name: "w-mid", agent: "toy-worker", task: `Work ${MID} on P1`, context: "" },
+					],
+					context: "",
+				},
+				cfg,
+				[],
+				"main",
+			),
+		).toContain(expected);
+	} finally {
+		writeFileSync(MID, planText());
+		writeFileSync(STAFFING, "{}");
+	}
+});
+
+test("P2: reviews and delegated planning are allowed on a plan with an open prerequisite, and completion makes implementation immediately eligible", () => {
+	resetHigh();
+	writeFileSync(MID, planText(`\nWaits on: ${HIGH}\n`).replace("## Progress", "## Reuse\n- new: none — checked: src/a.ts:1 — reuse: the existing helper\n\n## Progress"));
+	writeFileSync(STAFFING, "{}");
+	const plannerCfg: Config = { ...reviewCfg, autonomy: { ...reviewCfg.autonomy, planner: "delegated" } };
+
+	try {
+		// Review spawn is allowed on both checkSpawn and taskLaunch even though HIGH is open
+		refresh(MID);
+		expect(checkSpawn({ agent: "toy-worker", invocationKind: "task", brief: REVIEW_BRIEF(MID), name: "rev-mid", runningJobs: [] }, reviewCfg)).toMatchObject({ allow: true });
+		refresh(MID);
+		expect(taskLaunch({ tasks: [{ name: "rev-mid2", agent: "toy-worker", task: REVIEW_BRIEF(MID), context: "" }], context: "" }, reviewCfg, [], "main")).toBeNull();
+
+		// Delegated planning is allowed on both checkSpawn and taskLaunch
+		const planBrief = `Planner role for ${MID}\nReuse map: none\n\nUpdate ${MID}.`;
+		expect(checkSpawn({ agent: "toy-worker", invocationKind: "task", brief: planBrief, name: "plan-mid", runningJobs: [] }, plannerCfg)).toMatchObject({ allow: true });
+		expect(taskLaunch({ tasks: [{ name: "plan-mid2", agent: "toy-worker", task: planBrief, context: "" }], context: "" }, plannerCfg, [], "main")).toBeNull();
+
+		// Completing the prerequisite (awaiting merge) immediately unlocks MID on both spawn paths
+		writeFileSync(HIGH, planText().replace("Status: open", "Status: complete"));
+		appendFileSync(closeLog(HIGH, cfg.paths), "queue-close: AWAITING merge: done check green; branch feat/high is not merged yet\n");
+		refresh(MID);
+		expect(checkSpawn(spawnEv(`Work ${MID} on P1`, []), cfg)).toMatchObject({ allow: true });
+		refresh(MID);
+		expect(taskLaunch({ tasks: [{ name: "w-mid-ok", agent: "toy-worker", task: `Work ${MID} on P1`, context: "" }], context: "" }, cfg, [], "main")).toBeNull();
+	} finally {
+		resetHigh();
+		writeFileSync(MID, planText());
+		writeFileSync(STAFFING, "{}");
+	}
+});

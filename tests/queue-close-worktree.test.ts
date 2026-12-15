@@ -214,6 +214,8 @@ test("a worktree git cannot remove is kept, not force-deleted, and docker is nev
 	const log = join(home, "docker.log");
 	writeFileSync(join(bin, "docker"), `#!/bin/sh\necho "$@" >> ${log}\nexit 0\n`);
 	chmodSync(join(bin, "docker"), 0o755);
+	writeFileSync(join(bin, "ps"), "#!/bin/sh\nexit 0\n"); // no host gitlab-runner: heavy-run's CI probe stays off docker
+	chmodSync(join(bin, "ps"), 0o755);
 	indexHome(home, join(R, "docs/plans", PLAN));
 	const r = runClose(home, join(R, "docs/plans", PLAN), bin);
 	expect(r.code).toBe(0);

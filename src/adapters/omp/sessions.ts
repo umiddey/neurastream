@@ -3,6 +3,7 @@ import { basename, dirname, join } from "node:path";
 import type { Config } from "../../core/config.ts";
 import type { MainSession, OwnerTurn, Run, RunMessage, RunSource, RunStatus, TaskResult } from "../../core/adapter.ts";
 import { bootSec, nowSec } from "../../core/clock.ts";
+import { canonicalPlan } from "../../core/episodes.ts";
 import { readBudgets } from "../../core/guards.ts";
 import { asObj, pyDumps } from "../../core/pyjson.ts";
 import { readLines } from "../../core/owner-log.ts";
@@ -53,10 +54,13 @@ export function parseTs(ts: string): number | null {
 	return local.getTime() / 1000;
 }
 
-function costOf(m: Record<string, unknown>): number {
+/** The line's recorded cost total, or null when the line carried no price: absent stays null
+ *  (never folded to 0) so a later fallback cannot mistake unpriced usage for an explicit zero
+ *  (plan 20261213_0302 P3). */
+function costOf(m: Record<string, unknown>): number | null {
 	const u = asObj(m.usage);
 	const c = u ? asObj(u.cost) : null;
-	return c && typeof c.total === "number" ? c.total : 0;
+	return c && typeof c.total === "number" ? c.total : null;
 }
 
 /** Custom session-entry type that names a herdr-spawned helper (plan 20261205_1947): the
@@ -129,6 +133,7 @@ function build(file: string, cfg: Config, mtime: number, agentsDir: string): Run
 	// seeing it flips both below so the file builds as a named sub.
 	let isMain = /^\d{4}/.test(stem);
 	let id = runIdOf(file);
+	const attempt: Pick<Run, "launchStart" | "plan" | "phase" | "role"> = {};
 	let model = "unknown";
 	let scoreModel = "unknown";
 	let sawProviderModel = false;
@@ -163,7 +168,12 @@ function build(file: string, cfg: Config, mtime: number, agentsDir: string): Run
 			continue;
 		}
 		if (d.type === "custom" && d.customType === SPAWN_NAME_ENTRY) {
-			const named = asObj(d.data)?.id;
+			const data = asObj(d.data);
+			const named = data?.id;
+			if (typeof data?.launchStart === "number" && Number.isFinite(data.launchStart)) attempt.launchStart = data.launchStart;
+			if (typeof data?.plan === "string" && data.plan) attempt.plan = canonicalPlan(data.plan);
+			if (typeof data?.phase === "string") attempt.phase = data.phase;
+			if (typeof data?.role === "string") attempt.role = data.role;
 			if (typeof named === "string" && named) {
 				// The spawn --name replaces the dated file's `MAIN hh-mm-ss` id; every
 				// isMain / id.startsWith("MAIN") check below now sees a sub.
@@ -204,7 +214,7 @@ function build(file: string, cfg: Config, mtime: number, agentsDir: string): Run
 		}
 		const u = asObj(m.usage);
 		const lineCost = costOf(m);
-		scoreCost += lineCost;
+		scoreCost += lineCost ?? 0;
 		if (u && "totalTokens" in u) {
 			calls += 1;
 			tokens += typeof u.totalTokens === "number" ? u.totalTokens : 0;
@@ -281,6 +291,7 @@ function build(file: string, cfg: Config, mtime: number, agentsDir: string): Run
 	else if (state.startsWith("DIED")) status = "died";
 
 	const run: Run = {
+		...attempt,
 		id,
 		kind: isMain ? "main" : "sub",
 		model,

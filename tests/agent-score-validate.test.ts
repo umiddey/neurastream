@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -14,7 +14,7 @@ afterAll(() => {
 });
 
 function home(): string {
-	const h = mkdtempSync(join(tmpdir(), "neurastream-validate-"));
+	const h = realpathSync(mkdtempSync(join(tmpdir(), "neurastream-validate-")));
 	ROOTS.push(h);
 	mkdirSync(join(h, "Work"), { recursive: true });
 	return h;
@@ -199,6 +199,36 @@ test("validate refuses an already scored agent+plan+phase (validate and accept)"
 	const r2 = run(h2, ["validate", "WorkerV", "--plan", plan2, "--phase", "P1", "--evidence", ev2, "--section", "## CP"]);
 	expect(r2.code).toBe(1);
 	expect(r2.stderr).toBe("refused: already scored\n");
+});
+
+test("validate --start selecting another launch than a tagged accept event records instead of refusing", () => {
+	const h = home();
+	const plan = writePlan(h);
+	writeHeavyLog(h, HEAVY);
+	const ev = writeEvidence(h, "report.md", `ran ${LABEL}\n`);
+	const start = Date.now() / 1000 - 100;
+	const retry = start + 50;
+	// The tagged retry run, planted like tests/agent-score-run.test.ts builds launch evidence.
+	const dir = join(h, ".omp/agent/sessions/proj");
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(
+		join(dir, `WorkerV-${retry}.jsonl`),
+		`${JSON.stringify({ type: "custom", customType: "neurastream.agent", data: { id: "WorkerV", launchStart: retry, plan, phase: "P1", role: "implementer" } })}\n${JSON.stringify({ timestamp: new Date((retry + 17) * 1000).toISOString(), message: { role: "assistant", provider: "zai", model: "glm", usage: { totalTokens: 1, cacheRead: 0, cost: { total: 0.01 } }, stopReason: "end_turn", content: [{ type: "text", text: "done" }] } })}\n`,
+	);
+	// A tagged accept event for the EARLIER launch of the same name (h2-style plant) must not
+	// block a validate whose --start resolves the retry's launch.
+	const eventsDir = join(h, ".local/state/agent-score");
+	mkdirSync(eventsDir, { recursive: true });
+	writeFileSync(
+		join(eventsDir, "events.jsonl"),
+		`${JSON.stringify({ type: "accept", agent: "WorkerV", plan, phase: "P1", weight: 3, weight_src: "plan", repo: "/x", branch: "main", commits: ["a"], rework: false, note: "", launchStart: start, ts: Date.now() / 1000 })}\n`,
+	);
+	const r = run(h, ["validate", "WorkerV", "--plan", plan, "--phase", "P1", "--evidence", ev, "--section", "## CP", "--start", String(retry)]);
+	expect(r.code).toBe(0);
+	expect(r.stderr).toBe("");
+	const evs = events(h);
+	expect(evs).toHaveLength(2);
+	expect(evs[1]).toMatchObject({ type: "validate", agent: "WorkerV", launchStart: retry, runId: "WorkerV" });
 });
 
 test("board counts validate next to diagnose: Accepted (diag/val) cell N (d/v)", () => {

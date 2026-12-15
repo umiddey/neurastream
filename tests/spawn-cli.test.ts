@@ -3,7 +3,7 @@
 
 import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getAdapter, type HarnessAdapter } from "../src/adapters/index.ts";
@@ -16,10 +16,11 @@ import { loadConfig, type Config } from "../src/core/config.ts";
 import { writeWindow } from "../src/core/guards.ts";
 import { readSweepPanes } from "../src/core/spawn-panes.ts";
 import { nowSec, strftime } from "../src/core/clock.ts";
+import { defaultRunSource } from "../src/adapters/omp/sessions.ts";
 import type { AgentRunner, RunnerAgentInfo, SpawnHandle, SpawnLaunchSpec } from "../src/core/runner.ts";
 
 const REPO = join(import.meta.dir, "..");
-const TMP = mkdtempSync(join(tmpdir(), "neurastream-home-spawn-cli-"));
+const TMP = realpathSync(mkdtempSync(join(tmpdir(), "neurastream-home-spawn-cli-")));
 const HOME = join(TMP, "home");
 const TOY = join(TMP, "repo");
 const PLAN = join(TOY, "docs/plans/20261129_toy.md");
@@ -219,6 +220,39 @@ function fakeRunner(opts: { sendState?: "idle" | "done" | "blocked"; sendError?:
 		},
 	};
 }
+
+for (const json of [false, true]) test(`named CLI shows overlap advice and exits zero (json=${json})`, async () => {
+	const cfg = setupSandbox();
+	const git = (args: string[]) => {
+		const r = spawnSync("git", ["-C", TOY, ...args], { encoding: "utf8" });
+		expect(r.status).toBe(0);
+	};
+	git(["add", "src/a.ts"]);
+	git(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base"]);
+	git(["update-ref", "refs/remotes/origin/trunk", "HEAD"]);
+	git(["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk"]);
+	git(["checkout", "-qb", "feat/live"]);
+	writeFileSync(join(TOY, "src/a.ts"), "export const a = 2;\n");
+	git(["add", "src/a.ts"]);
+	git(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "live edit"]);
+	const live = join(TOY, "docs/plans/live.md");
+	writeFileSync(live, PLAN_TEXT.replace("feat/toy", "feat/live"));
+	writeFileSync(INDEX, `${PLAN}\n${live}\n`);
+	writeFileSync(join(STATE, "staffing.json"), JSON.stringify({ [live]: { names: ["keeper"] } }));
+	const fake = fakeRunner({ agents: [{ name: "keeper", kind: "omp", paneId: "w1:p1", state: "working", cwd: TOY }], waitStates: ["working"] });
+	const err: string[] = [];
+	const out: string[] = [];
+	const code = await runSpawn(["--agent", "omp-coder", "--name", "next", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1\nWrites: src/a.ts", "--no-wait", ...(json ? ["--json"] : [])], {
+		loadConfig: () => cfg, getRunner: () => fake.runner, out: l => out.push(l), err: l => err.push(l),
+	});
+	expect(code).toBe(0);
+	expect(err.join("\n")).toContain("spawn overlap (direct)");
+	expect(err.join("\n")).toContain(PLAN);
+	expect(err.join("\n")).toContain(live);
+	expect(err.join("\n")).toContain("src/a.ts");
+	if (json) expect(JSON.parse(out[0]!).ok).toBe(true);
+	else expect(out.join("\n")).toContain("spawned next");
+});
 
 test("ompAdapter.subagentLaunchSpec builds omp args with optional model and env", () => {
 	const adapter = getAdapter({ harness: "omp" });
@@ -456,6 +490,7 @@ test("neurastream spawn: happy path runs start -> send(wait) -> read -> stop wit
 		startTimeoutMs: 30000,
 		args: ["--model", "zai/glm-5", "--no-skills"],
 		env: {
+			NEURASTREAM_LAUNCH_START: expect.any(String),
 			PROFILE_VAR: "yes",
 			NEURASTREAM_ROLE: "sub",
 			NEURASTREAM_AGENT_ID: "omp-coder",
@@ -825,6 +860,46 @@ test("neurastream spawn writes one oc-runs row per attempt: ended on wait, open 
 	expect(lostRows[0]).toMatchObject({ agent: "xl", exit: 1, final: false });
 	expect(typeof lostRows[0]!.end).toBe("number");
 	expect(readSweepPanes(cfgLost)).toEqual({});
+});
+
+test("launch identity survives a delayed row write and a later transcript timestamp", async () => {
+	const cfg = setupSandbox(OC_PROFILE);
+	writeFileSync(PLAN, PLAN_TEXT.replaceAll("P1", "P2"));
+	const fake = fakeRunner({ readOutput: "P2 complete" });
+	const startRunner = fake.runner.start;
+	let launch: SpawnLaunchSpec | undefined;
+	let rowClock = 0;
+	fake.runner.start = async spec => {
+		launch = spec;
+		const handle = await startRunner(spec);
+		const start = Number(spec.env?.NEURASTREAM_LAUNCH_START);
+		rowClock = start + 11;
+		const dir = join(HOME, ".omp/agent/sessions/identity-test");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "retry.jsonl"), [
+			{ type: "custom", customType: "neurastream.agent", data: {
+				id: spec.env?.NEURASTREAM_AGENT_ID, launchStart: start,
+				plan: spec.env?.NEURASTREAM_PLAN, phase: spec.env?.NEURASTREAM_PHASE,
+				role: spec.env?.NEURASTREAM_ATTEMPT_ROLE,
+			} },
+			{ timestamp: new Date((start + 17) * 1000).toISOString(), message: { role: "assistant", provider: "test", model: "model", stopReason: "end_turn", content: [{ type: "text", text: "done" }] } },
+		].map(record => JSON.stringify(record)).join("\n") + "\n");
+		Date.now = () => rowClock * 1000;
+		return handle;
+	};
+	const clock = Date.now;
+	try {
+		expect(await runSpawn(["--agent", "omp-coder", "--name", "retry", "--plan", PLAN, "--phase", "P2", "--cwd", TOY, "--brief", "Do P2"], {
+			loadConfig: () => cfg, getRunner: () => fake.runner, out: () => {}, err: () => {},
+		})).toBe(0);
+	} finally {
+		Date.now = clock;
+	}
+	const start = Number(launch!.env?.NEURASTREAM_LAUNCH_START);
+	expect(start).not.toBe(rowClock);
+	expect(ocRows(cfg)[0]).toMatchObject({ agent: "retry", start, launchStart: start, phase: "P2" });
+	const observed = defaultRunSource(cfg).listRuns(0).find(run => run.id === "retry");
+	expect(observed).toMatchObject({ launchStart: start, phase: "P2", startedAt: Math.floor(start + 17) });
 });
 
 test("neurastream spawn list, read, and stop management subcommands", async () => {

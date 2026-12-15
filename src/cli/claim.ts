@@ -9,7 +9,7 @@ import path from "node:path";
 import { fileClaimStore, heldByOther, type Claim, type ClaimStore } from "../core/claims.ts";
 import { nowSec, strftime } from "../core/clock.ts";
 import { mainId } from "../core/guards.ts";
-import { activePlans, openWaits } from "../core/queue/lib.ts";
+import { activePlans, openWaits, queueDependencies } from "../core/queue/lib.ts";
 import { claimStoreFor, remoteStoreFor, type TeamEntry } from "../core/team-client.ts";
 import type { Config } from "../core/config.ts";
 
@@ -26,9 +26,9 @@ export function claimCli(args: string[], cfg: Config): number {
 		// Index order IS priority; the skips are queueSummary's flags minus plans another live
 		// Main holds. A claim that races away mid-loop just moves the pick to the next plan.
 		const plans = activePlans(cfg.paths);
-		const rank = new Map(plans.map((p, i) => [p.file, i + 1] as const));
+		const dependencies = queueDependencies(plans);
 		for (const p of plans) {
-			if (p.status !== "open" || p.waiting || openWaits(p, plans, rank).length) continue;
+			if (p.status !== "open" || p.waiting || openWaits(p, dependencies).length) continue;
 			const store = claimStoreFor(p.file, cfg);
 			const h = store.holder(p.file);
 			// heldByOther covers an unreachable server too: the plan is skipped either way.

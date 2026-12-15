@@ -2,7 +2,83 @@ import { spawnSync } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Config } from "./config.ts";
-import { isBusy, lock, tryLock } from "./file-lock.ts";
+import { isBusy, lock, tryLock, type HeldLock } from "./file-lock.ts";
+
+const PROBE_TIMEOUT_MS = 2000;
+const CI_POLL_MS = 2000;
+
+type CiProbeResult = { ok: true; blockers: string[] } | { ok: false; diagnostic: string };
+
+// Necessity: flock cannot identify host CI and both admission and --status need the same probe,
+// so one private helper inside this file is justified rather than another module or API.
+function probeCiJobs(): CiProbeResult {
+	const psRes = spawnSync("ps", ["-A", "-o", "comm="], { encoding: "utf8", timeout: PROBE_TIMEOUT_MS, env: process.env });
+	if (psRes.error || psRes.signal || psRes.status !== 0) {
+		return { ok: false, diagnostic: "CI probe failed: process enumeration (ps) failed or timed out" };
+	}
+	const hasRunner = (psRes.stdout ?? "")
+		.split("\n")
+		.some((raw) => {
+			const comm = raw.trim();
+			return comm.length > 0 && path.basename(comm) === "gitlab-runner";
+		});
+	if (!hasRunner) return { ok: true, blockers: [] };
+
+	const dockerEnv: NodeJS.ProcessEnv = { ...process.env };
+	delete dockerEnv.DOCKER_HOST;
+	delete dockerEnv.DOCKER_CONTEXT;
+
+	const ctxRes = spawnSync("docker", ["context", "inspect", "default", "--format", "{{.Endpoints.docker.Host}}"], {
+		encoding: "utf8",
+		timeout: PROBE_TIMEOUT_MS,
+		env: dockerEnv,
+	});
+	if (ctxRes.error || ctxRes.signal || ctxRes.status !== 0) {
+		return { ok: false, diagnostic: "CI probe failed: unable to resolve default Docker endpoint (docker context inspect default failed)" };
+	}
+	const endpointLines = (ctxRes.stdout ?? "")
+		.split("\n")
+		.map((l) => l.trim())
+		.filter(Boolean);
+	if (endpointLines.length !== 1) {
+		return { ok: false, diagnostic: `CI probe failed: expected one default Docker endpoint, got ${endpointLines.length}` };
+	}
+	const endpoint = endpointLines[0]!;
+	if (!endpoint.startsWith("unix:///") || endpoint.length <= "unix:///".length) {
+		return { ok: false, diagnostic: `CI probe failed: default Docker endpoint "${endpoint}" is not an absolute local Unix socket` };
+	}
+
+	const dockerRes = spawnSync(
+		"docker",
+		[
+			"--host",
+			endpoint,
+			"ps",
+			"--filter",
+			"label=com.gitlab.gitlab-runner.managed=true",
+			"--filter",
+			"label=com.gitlab.gitlab-runner.type=build",
+			"--format",
+			'{{.ID}}\t{{.Label "com.gitlab.gitlab-runner.job.id"}}\t{{.Label "com.gitlab.gitlab-runner.job.url"}}',
+		],
+		{ encoding: "utf8", timeout: PROBE_TIMEOUT_MS, env: dockerEnv },
+	);
+	if (dockerRes.error || dockerRes.signal || dockerRes.status !== 0) {
+		return { ok: false, diagnostic: "CI probe failed: docker ps failed or timed out" };
+	}
+	const blockers = new Set<string>();
+	for (const raw of (dockerRes.stdout ?? "").split("\n")) {
+		if (!raw.trim()) continue;
+		const parts = raw.split("\t");
+		if (parts.length !== 3 || !parts[0]!.trim()) {
+			return { ok: false, diagnostic: "CI probe failed: malformed docker ps output" };
+		}
+		const id = parts[1]!.trim() || parts[0]!.trim();
+		const url = parts[2]!.trim();
+		blockers.add(url ? `CI job ${id} | ${url}` : `CI job ${id}`);
+	}
+	return { ok: true, blockers: Array.from(blockers).sort() };
+}
 
 // The original cats the owner file with 2>/dev/null: missing/unreadable is just an empty name.
 function ownerName(owner: string): string {
@@ -49,8 +125,20 @@ export function heavyRun(args: string[], cfg: Config, opts?: { cwd?: string; tim
 	const owner = cfg.paths.heavy_owner;
 	const log = cfg.paths.heavy_log;
 	if (args[0] === "--status") {
-		if (isBusy(lockPath)) console.log(`busy: ${ownerName(owner)}`);
-		else console.log("free");
+		if (isBusy(lockPath)) {
+			console.log(`busy: ${ownerName(owner)}`);
+			return 0;
+		}
+		const ci = probeCiJobs();
+		if (!ci.ok) {
+			process.stderr.write(`${ci.diagnostic}\n`);
+			return 1;
+		}
+		if (ci.blockers.length > 0) {
+			console.log(`busy: ${ci.blockers.join("; ")}`);
+			return 0;
+		}
+		console.log("free");
 		return 0;
 	}
 	if (args.length < 4 || args[2] !== "--") {
@@ -60,18 +148,36 @@ export function heavyRun(args: string[], cfg: Config, opts?: { cwd?: string; tim
 	const who = args[0]!;
 	const what = args[1]!;
 	const cmdArgs = args.slice(3);
-	let held = tryLock(lockPath);
-	if (!held) {
-		if (isReentrant(lockPath)) {
-			const r = spawnSync(cmdArgs[0]!, cmdArgs.slice(1), { stdio: "inherit", cwd: opts?.cwd, timeout: opts?.timeout });
-			return isTimedOut(r, opts?.timeout) ? 124 : (r.status ?? 1);
+	let held: HeldLock | null = null;
+	let lastCiKey = "";
+	for (;;) {
+		held = tryLock(lockPath);
+		if (!held) {
+			if (isReentrant(lockPath)) {
+				const r = spawnSync(cmdArgs[0]!, cmdArgs.slice(1), { stdio: "inherit", cwd: opts?.cwd, timeout: opts?.timeout });
+				return isTimedOut(r, opts?.timeout) ? 124 : (r.status ?? 1);
+			}
+			process.stderr.write(`[heavy-run] waiting — busy: ${ownerName(owner)}\n`);
+			try {
+				held = lock(lockPath);
+			} catch {
+				return 1;
+			}
 		}
-		process.stderr.write(`[heavy-run] waiting — busy: ${ownerName(owner)}\n`);
-		try {
-			held = lock(lockPath);
-		} catch {
+		const ci = probeCiJobs();
+		if (!ci.ok) {
+			held.release();
+			process.stderr.write(`${ci.diagnostic}\n`);
 			return 1;
 		}
+		if (ci.blockers.length === 0) break;
+		held.release();
+		const ciKey = ci.blockers.join("; ");
+		if (ciKey !== lastCiKey) {
+			process.stderr.write(`[heavy-run] waiting — busy: ${ciKey}\n`);
+			lastCiKey = ciKey;
+		}
+		Bun.sleepSync(CI_POLL_MS);
 	}
 	try {
 		mkdirSync(path.dirname(owner), { recursive: true });

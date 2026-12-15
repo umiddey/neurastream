@@ -18,7 +18,7 @@ import {
 	windows,
 	type Inputs,
 } from "../src/core/metrics.ts";
-import { recordCi, recordFalseAlarm, recordRule, reportCmd } from "../src/cli/metrics.ts";
+import { featuresCmd, recordCi, recordFalseAlarm, recordRule, releasesCmd, reportCmd } from "../src/cli/metrics.ts";
 import { buildReport, m6 } from "../src/core/report.ts";
 import type { IncidentView } from "../src/core/incidents.ts";
 import { buildHandoff, noteRequest } from "../src/core/rollover.ts";
@@ -457,4 +457,80 @@ test("metrics.product_cmds validates shape; the template default is {}", () => {
 	expect(() => loadConfig({ home, file })).toThrow(/product_cmds\.\/repo\.dist_mb/);
 	writeFileSync(file, "metrics:\n  product_cmds:\n    /repo:\n      dist_mb: \"du -sm frontend/dist | cut -f1\"\n");
 	expect(loadConfig({ home, file }).metrics.product_cmds).toEqual({ "/repo": { dist_mb: "du -sm frontend/dist | cut -f1" } });
+});
+
+// --- P4: CLI listRuns(0), coverage & incomplete history labels ---
+
+test("featuresCmd and releasesCmd call listRuns(0), label coverage/incomplete history and separate totals", () => {
+	const home = join(TMP, "home-p4-cli");
+	const work = join(TMP, "work-p4-cli");
+	const plansDir = join(work, "proj", "docs", "plans");
+	mkdirSync(plansDir, { recursive: true });
+	mkdirSync(home, { recursive: true });
+	const cfg = cfgWith(home, "printf '[1]'");
+	cfg.paths.work_roots = [work];
+
+	const stamp = (ts: number) => {
+		const d = new Date(ts * 1000);
+		const two = (n: number) => String(n).padStart(2, "0");
+		return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
+	};
+	const stem = "20010801_0900_alpha";
+	const fix = "20010907_0900_fix_alpha";
+	writeFileSync(join(plansDir, `${stem}.md`), `# Alpha\n## Goal\n- build alpha\n## Progress\nStatus: complete\n- ${stamp(NOW - 20 * DAY)} Main: initial. Findings: none\n`);
+	writeFileSync(join(plansDir, `${fix}.md`), `# Fix\n## Goal\n- fix ${stem}\n## Progress\nStatus: complete\n- ${stamp(NOW - 2 * DAY)} Main: fixed. Findings: none\n`);
+
+	const preWindow = NOW - 20 * DAY;
+	const inWindow = NOW - 2 * DAY;
+	const runs: Run[] = [
+		run({
+			id: "m-pre",
+			kind: "main",
+			lastWriteAt: preWindow,
+			messages: [{ role: "assistant", cost: 4, ts: preWindow, text: `work ${stem}` }],
+		}),
+		run({
+			id: "m-in",
+			kind: "main",
+			lastWriteAt: inWindow,
+			messages: [
+				{ role: "assistant", cost: 3, ts: inWindow, text: `work ${fix}` },
+				{ role: "assistant", cost: null, ts: inWindow + 60, text: "unpriced" },
+				{ role: "assistant", cost: 1.5, ts: inWindow + 7200, text: "bare overhead" },
+			],
+		}),
+	];
+	const asked: number[] = [];
+	const source = {
+		listRuns(since: number) {
+			asked.push(since);
+			return runs;
+		},
+		mainSession: () => null,
+	} as unknown as RunSource;
+
+	const out: string[] = [];
+	const origLog = console.log;
+	console.log = (m?: unknown) => out.push(String(m));
+	try {
+		expect(featuresCmd(cfg, source, ["--days", "7"], NOW)).toBe(0);
+		expect(featuresCmd(cfg, source, ["--days", "7", "--json"], NOW)).toBe(0);
+		expect(releasesCmd(cfg, source, ["--days", "7"], NOW)).toBe(0);
+	} finally {
+		console.log = origLog;
+	}
+	expect(asked).toEqual([0, 0, 0]);
+	const textOut = out[0]!;
+	expect(textOut).toContain("totals: product $7.00, maintenance $0.00, overhead $1.50 (windowed)");
+	expect(textOut).toContain("missing prices 1");
+	expect(textOut).toContain("unknown beginnings 1");
+	expect(textOut).toContain("incomplete history:");
+	expect(textOut.toLowerCase()).not.toContain("lifetime");
+
+	const jsonOut = JSON.parse(out[1]!);
+	expect(jsonOut.rows[0].total).toBeCloseTo(7);
+	expect(jsonOut.coverage.missingPrices).toBe(1);
+	expect(jsonOut.coverage.unknownBeginnings).toBe(1);
+	expect(jsonOut.coverage.totals).toEqual({ product: 7, maintenance: 0, overhead: 1.5 });
+	expect(out[2]!).toContain("coverage:");
 });

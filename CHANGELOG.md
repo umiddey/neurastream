@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.69
+
+### Added
+
+- Concurrent implementer spawns warn about shared write paths or fresh mapped interface dependencies in the same repository. Warnings show both plans and a suggested order; they do not refuse the launch or replace pending-work proof. Named CLI launches show warnings on stderr, including JSON mode.
+- Queue readiness: dependency snapshots with cycle diagnostics, readiness metrics in the queue summary and owner UI, and implementation spawns refused while a plan's prerequisites are still open.
+- Outcome costs: Results chains and cost attribution keyed by repo and plan stem, retries kept as distinct attempts, absent prices shown as absent instead of zero, close dates separated from retained history, and one incomplete-reason list shared by the CLI and the Results tab.
+
+### Fixed
+
+- `heavy-run` (including `queue-close` done checks) now yields to active local GitLab Runner Docker build jobs on the default-local Docker daemon (ignoring caller `DOCKER_HOST`/`DOCKER_CONTEXT` overrides for the probe), printing the blocking job ID/URL while waiting and failing closed (`exit 1`) on probe or endpoint errors. `templates/machine-guard.sh` distinguishes CI-only and unknown probe statuses from local lock holders.
+
 ## 0.3.68
 
 ### Fixed

@@ -377,7 +377,13 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 		// marker the dated file builds as `MAIN hh-mm-ss`, kind main, and agent-score refuses
 		// the spawn --name. Task subs (no ROLE) and Main write nothing.
 		if (process.env.NEURASTREAM_ROLE === "sub" && process.env.NEURASTREAM_AGENT_ID) {
-			pi.appendEntry(SPAWN_NAME_ENTRY, { id: process.env.NEURASTREAM_AGENT_ID });
+			pi.appendEntry(SPAWN_NAME_ENTRY, {
+				id: process.env.NEURASTREAM_AGENT_ID,
+				...(process.env.NEURASTREAM_LAUNCH_START ? { launchStart: Number(process.env.NEURASTREAM_LAUNCH_START) } : {}),
+				...(process.env.NEURASTREAM_PLAN ? { plan: process.env.NEURASTREAM_PLAN } : {}),
+				...(process.env.NEURASTREAM_PHASE ? { phase: process.env.NEURASTREAM_PHASE } : {}),
+				...(process.env.NEURASTREAM_ATTEMPT_ROLE ? { role: process.env.NEURASTREAM_ATTEMPT_ROLE } : {}),
+			});
 		}
 		// Original: proceed only when no agent is set or it is the main session.
 		if (c.hasAgent && c.kind !== "main") return;

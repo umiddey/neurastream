@@ -102,6 +102,10 @@ function envFor(home: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv 
 	delete env.WIP_DAYS;
 	delete env.WIP_BACKUP_MAX_REPO_MB;
 	delete env.WIP_SNAPSHOT_MAX_MB;
+	// The invoking shell may carry NEURASTREAM_* identity (a worker spawn); the golden pins its
+	// own env — ambient NEURASTREAM_PLAN would hijack oc-run's row plan ahead of PLAN=demo.
+	// NOW and BOOT are pins (NEURASTREAM_BOOT arrives via extra), not identity: keep them.
+	for (const k of Object.keys(env)) if (k.startsWith("NEURASTREAM_") && k !== "NEURASTREAM_NOW" && k !== "NEURASTREAM_BOOT") delete env[k];
 	return env;
 }
 
@@ -127,7 +131,8 @@ test("oc-run matches the original", () => {
 	expect(port.code).toBe(py.code);
 	expect(port.stdout).toBe(py.stdout);
 	const pyLog = readFileSync(join(home, ".local/state/agent-score/oc-runs.jsonl"), "utf8");
-	const portLog = readFileSync(join(portHome, ".local/state/agent-score/oc-runs.jsonl"), "utf8");
+	// P2's launch identity writes launchStart on every oc-runs row; the frozen oracle does not.
+	const portLog = readFileSync(join(portHome, ".local/state/agent-score/oc-runs.jsonl"), "utf8").replace(/, "launchStart": [0-9.eE+-]+/g, "");
 	expect(portLog).toBe(pyLog);
 });
 
@@ -345,7 +350,9 @@ test("agent-score matches the original", () => {
 	const toOracle = (s: string): string =>
 		s.split("\n")
 			.filter(l => !l.startsWith("  agent-score validate") && !l.startsWith("        validation phase with proof")
-				&& !l.startsWith("  agent-score backfill-planners") && !l.startsWith("        score every archived closed plan"))
+				&& !l.startsWith("  agent-score backfill-planners") && !l.startsWith("        score every archived closed plan")
+				&& !l.startsWith("        accept/diagnose/validate/penalty: [--start") && !l.startsWith("        [--reviewed-commit <sha>]")
+				&& !l.startsWith("        Without --start,"))
 			.join("\n")
 			.replaceAll("Accepted (diag/val)", "Accepted (diag)")
 			.replace(/\((\d+)\/(\d+)\)/g, "($1)")
@@ -357,7 +364,9 @@ test("agent-score matches the original", () => {
 			.replace(/ \| (?:[\d.]+|-) \| (?:[\d.]+%|-) \|$/gm, " |")
 			.replace(/\|---\|---\|$/gm, "|")
 			// P18 stores the run's model on the event; the frozen oracle does not
-			.replace(/, "model": "[^"]*"/g, "");
+			.replace(/, "model": "[^"]*"/g, "")
+			// P2 stores the run id on accept/diagnose/validate/penalty events; the frozen oracle does not
+			.replace(/, "runId": "[^"]*"/g, "");
 	for (const args of cases) {
 		const py = runPy(oracle, args, pyEnv, pyHome);
 		// The live help string hardcodes this machine. The package ships ~/Work/pm-counts and no owner date (P9 scrub).
@@ -366,7 +375,7 @@ test("agent-score matches the original", () => {
 		const port = runPort("agent-score", args, portEnv, portHome);
 		match({ ...py, stdout, stderr }, { code: port.code, stdout: toOracle(port.stdout), stderr: toOracle(port.stderr) });
 	}
-	expect(readFileSync(join(portHome, ".local/state/agent-score/events.jsonl"), "utf8").replace(/, "model": "[^"]*"/g, "")).toBe(
+	expect(readFileSync(join(portHome, ".local/state/agent-score/events.jsonl"), "utf8").replace(/, "model": "[^"]*"/g, "").replace(/, "runId": "[^"]*"/g, "")).toBe(
 		readFileSync(join(pyHome, ".local/state/agent-score/events.jsonl"), "utf8"),
 	);
 	expect(toOracle(readFileSync(join(portHome, ".omp/agent/notes/subagent-ranking.md"), "utf8"))).toBe(

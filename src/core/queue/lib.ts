@@ -1293,25 +1293,64 @@ export function lastCloseFailed(file: string, paths: Pick<QueuePaths, "queue_sta
 	return !!last && !last.startsWith("queue-close: CLOSED") && !last.startsWith("queue-close: already");
 }
 
-/**
- * I-20261025-208: index order is priority, so an open plan must never sit above an open plan of
- * this list it waits on. A "Waits on" target that is not an open plan of the list (complete,
- * cancelled, gone from the index) imposes no order. Pure: queueProblems, queueSummary and the
- * page's /reorder refusal all read it.
- */
-export function dependencyOrderProblems(plans: Plan[]): string[] {
-	const rank = new Map(plans.map((p, i) => [p.file, i] as const));
-	const open = new Map(plans.filter(p => p.status === "open").map(p => [p.file, p] as const));
-	const problems: string[] = [];
-	plans.forEach((p, i) => {
-		if (p.status !== "open") return;
-		for (const f of p.waitsOn) {
-			const j = rank.get(f);
-			const target = open.get(f);
-			if (j === undefined || j <= i || !target) continue;
-			problems.push(`#${i + 1} ${p.title} waits on #${j + 1} ${target.title}; it cannot sit above it — move #${j + 1} up first or remove the "Waits on" line`);
+/** Resolved, unique open prerequisites and unresolved names for one ordered queue snapshot. */
+export interface QueueDependencies {
+	plans: Plan[];
+	rank: Map<string, number>;
+	waits: Map<string, number[]>;
+	unresolved: Map<string, string[]>;
+}
+
+/** Build adjacency once from the snapshot; closed and absent targets never become blockers. */
+export function queueDependencies(plans: Plan[]): QueueDependencies {
+	const rank = new Map(plans.map((p, i) => [p.file, i + 1] as const));
+	const waits = new Map<string, number[]>();
+	const unresolved = new Map<string, string[]>();
+	for (const p of plans) {
+		if (p.status !== "open") continue;
+		const edges: number[] = [];
+		const names: string[] = [];
+		for (const f of new Set(p.waitsOn)) {
+			const at = rank.get(f);
+			const target = at === undefined ? undefined : plans[at - 1];
+			if (target?.status === "open") edges.push(at!);
+			else if (!target || target.status === null) names.push(f);
 		}
-	});
+		waits.set(p.file, edges);
+		if (names.length) unresolved.set(p.file, names);
+	}
+	return { plans, rank, waits, unresolved };
+}
+
+/** Preserve index-order refusals and report concrete self/multi-plan cycle paths. */
+export function dependencyOrderProblems(plans: Plan[], dependencies = queueDependencies(plans)): string[] {
+	const problems: string[] = [];
+	const label = (at: number) => `#${at} ${plans[at - 1]!.title}`;
+	for (const [file, edges] of dependencies.waits) {
+		const at = dependencies.rank.get(file)!;
+		for (const target of edges) {
+			if (target <= at) continue;
+			problems.push(`${label(at)} waits on ${label(target)}; it cannot sit above it — move #${target} up first or remove the "Waits on" line`);
+		}
+	}
+	const visited = new Set<number>();
+	const active = new Map<number, number>();
+	const trail: number[] = [];
+	const visit = (at: number): void => {
+		const start = active.get(at);
+		if (start !== undefined) {
+			problems.push(`${label(at)} dependency cycle: ${[...trail.slice(start), at].map(label).join(" -> ")}; remove a "Waits on" edge to break the cycle`);
+			return;
+		}
+		if (visited.has(at)) return;
+		visited.add(at);
+		active.set(at, trail.length);
+		trail.push(at);
+		for (const target of dependencies.waits.get(plans[at - 1]!.file) ?? []) visit(target);
+		trail.pop();
+		active.delete(at);
+	};
+	for (const file of dependencies.waits.keys()) visit(dependencies.rank.get(file)!);
 	return problems;
 }
 
@@ -1320,11 +1359,11 @@ export interface QueueProblem {
 	problem: string;
 }
 
-export function queueProblems(paths: QueuePaths, reviewAgents: string[] = []): QueueProblem[] {
+export function queueProblems(paths: QueuePaths, reviewAgents: string[] = [], dependencies = queueDependencies(activePlans(paths, reviewAgents))): QueueProblem[] {
 	const index = paths.queue_index;
 	const probs: QueueProblem[] = [];
 	if (!existsSync(index)) probs.push({ where: index, problem: "main index missing: create it (empty = no open work)" });
-	const plans = activePlans(paths, reviewAgents);
+	const plans = dependencies.plans;
 	const byWorktree = new Map<string, Plan[]>();
 	for (const p of plans) {
 		for (const e of p.errors) probs.push({ where: p.file, problem: e });
@@ -1352,18 +1391,82 @@ export function queueProblems(paths: QueuePaths, reviewAgents: string[] = []): Q
 	for (const [wt, ps] of byWorktree)
 		if (ps.length > 1)
 			probs.push({ where: wt, problem: `${ps.length} open plans name this worktree (${ps.map(p => p.file).join(", ")}); one plan = one worktree` });
-	// I-20261025-208: one problem per misranked plan, so queue-check exits 1 and the summary lists it.
-	for (const m of dependencyOrderProblems(plans)) {
+	// Order violations and cycles fail queue-check and appear in the summary.
+	for (const m of dependencyOrderProblems(plans, dependencies)) {
 		const i = Number(/^#(\d+) /.exec(m)?.[1] ?? 0);
 		probs.push({ where: plans[i - 1]?.file ?? index, problem: m });
 	}
 	return probs;
 }
 
+/** Readiness metrics derived from one QueueDependencies snapshot (input for 5D scheduling). */
+export interface QueueReadiness {
+	/** 1-based ranks of open plans with no owner hold and no open prerequisites, in index order. */
+	eligible: number[];
+	/** Direct open dependents (1-based ranks in index order) per plan file. */
+	dependents: Map<string, number[]>;
+	/** Unique open downstream plan count per open plan file (shared descendants counted once). */
+	downstream: Map<string, number>;
+	/** Longest remaining open chain starting at each open plan file, in plan units (1 = leaf). */
+	chain: Map<string, number>;
+}
+
+/** Derive eligibility, direct dependents, unique downstream counts, and longest remaining chains from one snapshot. */
+export function queueReadiness(dependencies: QueueDependencies): QueueReadiness {
+	const { plans, rank, waits } = dependencies;
+	const eligible: number[] = [];
+	const dependents = new Map<string, number[]>();
+	for (const p of plans) {
+		if (p.status !== "open") continue;
+		const at = rank.get(p.file)!;
+		const blockers = waits.get(p.file) ?? [];
+		if (!p.waiting && blockers.length === 0) eligible.push(at);
+		for (const blocker of blockers) {
+			if (blocker === at) continue;
+			const blockerFile = plans[blocker - 1]!.file;
+			const list = dependents.get(blockerFile);
+			if (list) list.push(at);
+			else dependents.set(blockerFile, [at]);
+		}
+	}
+	const downstream = new Map<string, number>();
+	const chain = new Map<string, number>();
+	const memo = new Map<number, number>();
+	const active = new Set<number>();
+	const longest = (at: number): number => {
+		const cached = memo.get(at);
+		if (cached !== undefined) return cached;
+		if (active.has(at)) return 0;
+		active.add(at);
+		let best = 0;
+		for (const child of dependents.get(plans[at - 1]!.file) ?? []) {
+			best = Math.max(best, longest(child));
+		}
+		active.delete(at);
+		const val = 1 + best;
+		memo.set(at, val);
+		return val;
+	};
+	for (const p of plans) {
+		if (p.status !== "open") continue;
+		const start = rank.get(p.file)!;
+		const seen = new Set<number>([start]);
+		const stack = [...(dependents.get(p.file) ?? [])];
+		while (stack.length) {
+			const next = stack.pop()!;
+			if (seen.has(next)) continue;
+			seen.add(next);
+			stack.push(...(dependents.get(plans[next - 1]!.file) ?? []));
+		}
+		downstream.set(p.file, seen.size - 1);
+		chain.set(p.file, longest(start));
+	}
+	return { eligible, dependents, downstream, chain };
+}
+
 /** Queue ranks of the open queue plans an open plan waits on (I-20261025-208); empty when it is free to start. */
-export function openWaits(p: Plan, plans: Plan[], rank: Map<string, number>): number[] {
-	if (p.status !== "open") return [];
-	return p.waitsOn.map(f => rank.get(f)).filter((at): at is number => at !== undefined && plans[at - 1]!.status === "open");
+export function openWaits(p: Plan, dependencies: QueueDependencies): number[] {
+	return dependencies.waits.get(p.file) ?? [];
 }
 
 // P4 (plan 20261027_0915): from this day on, a Progress entry claiming a phase done/complete/
@@ -1440,10 +1543,19 @@ export function queueSummary(paths: QueuePaths, reviewAgents: string[] = [], sta
 	// Index order IS priority (20261025_0215_index_priority): the list is flat and ranked,
 	// rank 1 = the index's top line; repos only surface through each plan's own path.
 	const index = paths.queue_index;
-	const plans = activePlans(paths);
-	const rank = new Map(plans.map((p, i) => [p.file, i + 1] as const));
+	const plans = activePlans(paths, reviewAgents);
+	const dependencies = queueDependencies(plans);
+	const readiness = queueReadiness(dependencies);
 	const repos = [...new Set(plans.map(p => p.repo))];
 	const lines = [`Queue (${index}): ${plans.length ? `${plans.length} plan(s) in ${repos.length} repo(s)` : "empty, no open work"}`];
+	if (plans.length) {
+		const shownEligible = readiness.eligible.slice(0, cap).map(at => `#${at}`);
+		const moreEligible = readiness.eligible.length - shownEligible.length;
+		const eligibleText = shownEligible.length
+			? `${shownEligible.join(", ")}${moreEligible > 0 ? ` (+${moreEligible} more)` : ""}`
+			: "none";
+		lines.push(`Eligible: ${eligibleText}`);
+	}
 	let claimStore: Pick<ClaimStore, "holder"> | null = null;
 	let stale: ReadonlySet<string> = new Set<string>();
 	if (staleOrClaims != null && typeof (staleOrClaims as Pick<ClaimStore, "holder">).holder === 'function') {
@@ -1456,13 +1568,7 @@ export function queueSummary(paths: QueuePaths, reviewAgents: string[] = [], sta
 		const ask = (p.waitingLine ?? "").slice(0, 80);
 		const hold = p.waiting ? (stale?.has(p.file) ? `[STALE?] ${ask}` : `WAITING on owner: ${ask}`) : "";
 		// I-20261025-208: an open plan waiting on an open plan of the queue shows the target's rank.
-		const waits: string[] = [];
-		if (p.status === "open")
-			for (const f of p.waitsOn) {
-				const at = rank.get(f);
-				if (at === undefined || plans[at - 1]!.status !== "open") continue;
-				waits.push(`waits on #${at}`);
-			}
+		const waits = openWaits(p, dependencies).map(at => `waits on #${at}`);
 		const done = p.phases.total ? `${p.phases.done}/${p.phases.total} done` : "";
 		// P4 multi-main (20261027_1300): with the claim store handed in (guards' inject and
 		// queue-check pass it), every plan shows `held by <id> since HH:MM` or `free`.
@@ -1475,14 +1581,20 @@ export function queueSummary(paths: QueuePaths, reviewAgents: string[] = [], sta
 					: `held by ${holder.main} since ${strftime(holder.since, "%H:%M")}`)
 			: "";
 		const flags = [status, done, hold, ...waits, claimFlag, p.priorityId ?? ""].filter(Boolean).join(", ");
+		const impact = p.status === "open"
+			? `(unblocks ${readiness.downstream.get(p.file) ?? 0}, chain ${readiness.chain.get(p.file) ?? 1})`
+			: "";
 		const goal = items(sections(p.text).get("goal") ?? "")[0]?.slice(0, 100) ?? "";
-		lines.push(`  ${i + 1}. ${p.file} [${flags}] ${goal}`);
+		const tail = [impact, goal].filter(Boolean).join(" ");
+		lines.push(`  ${i + 1}. ${p.file} [${flags}]${tail ? ` ${tail}` : ""}`);
+		for (const name of dependencies.unresolved.get(p.file) ?? [])
+			lines.push(`    warning: unresolved Waits on: ${name} — Main: verify this target; nonblocking until it is an open indexed plan`);
 	});
 	const nCancelled = repos.reduce((n, repo) => n + readCancelled(repo).length, 0);
 	if (nCancelled) lines.push(`Cancelled rules: ${nCancelled}`);
 	const more = plans.length - Math.min(plans.length, cap);
 	if (more > 0) lines.push(`… ${more} more plans (queue-check lists all)`);
-	const probs = queueProblems(paths, reviewAgents);
+	const probs = queueProblems(paths, reviewAgents, dependencies);
 	const shown = new Set(plans.slice(0, cap).map(p => p.file));
 	const planProbs = probs.filter(x => shown.has(x.where));
 	const hidden = probs.length - planProbs.length;

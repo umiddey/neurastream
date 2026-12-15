@@ -320,8 +320,9 @@ function subShellHides(command: string, dynamic: string[]): boolean {
 
 function mainTool(e: ToolEvent, input: Record<string, unknown>, cfg: Config, runs?: RunSource): Decision {
 	if (e.tool === "task") {
-		const why = taskLaunch(input, cfg, e.runningJobs, "main", runs);
-		return why ? deny(`main-guard: ${why}`, "main.task-launch") : ALLOW;
+		const advice: string[] = [];
+		const why = taskLaunch(input, cfg, e.runningJobs, "main", runs, advice);
+		return why ? deny(`main-guard: ${why}`, "main.task-launch") : advice.length ? { ...ALLOW, inject: advice.join("\n") } : ALLOW;
 	}
 	if (cfg.guards.shell_tools.includes(e.tool)) {
 		// Strict landing gate (20261025_1940 P2, P5): in tier strict every push/merge waits for the

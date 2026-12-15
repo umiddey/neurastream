@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { ompRunSource } from "../src/adapters/omp/sessions.ts";
 import type { Run, RunMessage } from "../src/core/adapter.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
-import { chains, closeTime, featuresReport, gatherTags, loadPlans, registryTags, releasesReport } from "../src/core/results.ts";
+import { attributeCosts, chains, closeTime, featuresReport, gatherTags, loadPlans, prepareLedger, registryTags, releasesReport } from "../src/core/results.ts";
 import { appendMetric, type Ev } from "../src/core/metrics.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "ns-results-"));
@@ -148,6 +148,27 @@ test("P1: a sub run carries its first user message with ts", () => {
 	expect(run?.messages[0]?.ts).not.toBeNull();
 });
 
+test("P3: an absent price stays null on the message; an explicit zero keeps its zero", () => {
+	const noPrice = JSON.stringify({
+		type: "message",
+		timestamp: "2026-10-27T10:06:00",
+		message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }], usage: { totalTokens: 10, input: 5, cacheRead: 0, cacheWrite: 0 } },
+	});
+	const priced = join(PROJ, "20261028_1130_main.jsonl");
+	writeFileSync(priced, [
+		userLine("2026-10-27T10:05:00", "start"),
+		noPrice,
+		assistantLine("2026-10-27T10:08:00", "done", 0),
+	].join("\n") + "\n");
+	// An mtime before the earlier window test's since keeps this file out of its listRuns.
+	utimesSync(priced, new Date(Date.UTC(2026, 9, 20)), new Date(Date.UTC(2026, 9, 20)));
+	const [u, x, z] = ompRunSource(SESSIONS, CFG).listRuns(0).find(r => r.id === "MAIN 30_main")!.messages;
+	expect(u!.cost).toBeNull(); // the user line carried no usage at all
+	expect(x!.cost).toBeNull(); // usage without a cost key stays unpriced, never folded to 0
+	expect(z!.cost).toBe(0); // the explicit zero keeps its price
+	expect(z!.ts! - u!.ts!).toBe(180);
+});
+
 // --- P2: close times ---
 
 test("closeTime reads the newest dated Progress entry; CEST/CET are zone offsets, a bare stamp is local", () => {
@@ -167,17 +188,24 @@ test("plans are discovered in docs/plans and archive; progress archives and unst
 });
 
 test("a two-plan chain closes only when its fix closes", () => {
-	const plans = loadPlans(CFG);
-	const cs = chains(plans, null);
-	expect(cs.map(c => c.stem).sort()).toEqual([ALPHA, GAMMA, OLD, NS].sort());
-	const alpha = cs.find(c => c.stem === ALPHA)!;
-	expect(alpha.stems).toEqual([ALPHA, FIX]);
-	expect(alpha.fixPlans).toBe(1);
-	expect(alpha.closed).toBe(false);
-	writeFileSync(join(PLANS, `${FIX}.md`), planText("Fix alpha", [`fix ${ALPHA}: the widget leaked`], "complete", ["- 2026-10-27 12:00 CET Main: fix shipped. Findings: none"]));
-	const after = chains(loadPlans(CFG), null).find(c => c.stem === ALPHA)!;
-	expect(after.closed).toBe(true);
-	expect(after.closedAt).toBe(Date.UTC(2026, 9, 27, 12) / 1000 - 3600);
+	// The closed FIX write is undone: later cases own their snapshots instead of inheriting this one.
+	const fixPath = join(PLANS, `${FIX}.md`);
+	const fixKeep = readFileSync(fixPath, "utf8");
+	try {
+		const plans = loadPlans(CFG);
+		const cs = chains(plans, null);
+		expect(cs.map(c => c.stem).sort()).toEqual([ALPHA, GAMMA, OLD, NS].sort());
+		const alpha = cs.find(c => c.stem === ALPHA)!;
+		expect(alpha.stems).toEqual([ALPHA, FIX]);
+		expect(alpha.fixPlans).toBe(1);
+		expect(alpha.closed).toBe(false);
+		writeFileSync(fixPath, planText("Fix alpha", [`fix ${ALPHA}: the widget leaked`], "complete", ["- 2026-10-27 12:00 CET Main: fix shipped. Findings: none"]));
+		const after = chains(loadPlans(CFG), null).find(c => c.stem === ALPHA)!;
+		expect(after.closed).toBe(true);
+		expect(after.closedAt).toBe(Date.UTC(2026, 9, 27, 12) / 1000 - 3600);
+	} finally {
+		writeFileSync(fixPath, fixKeep);
+	}
 });
 
 test("chain kind follows the self repo", () => {
@@ -222,14 +250,28 @@ test("a linked worktree's plan copy collapses onto the main checkout (one chain,
 	// The copy closes while the main checkout's copy stays open and is touched last: closed
 	// beats open, so the newest-mtime open copy must not win.
 	writeFileSync(join(copy, "docs/plans", `${WT}.md`), planText("Wt", ["worktree copy of the plan"], "complete", ["- 2026-10-26 10:00 CEST Main: done. Findings: none"]));
+	// A relocated archive of the same plan (the worktree's own archive dir) is still the same
+	// (canonical repo, stem); an unrelated repo sharing the bare stem is a different plan.
+	mkdirSync(join(copy, "docs/plans/archive"), { recursive: true });
+	writeFileSync(join(copy, "docs/plans/archive", `${WT}.md`), planText("Wt", ["worktree copy of the plan"], "complete", ["- 2026-10-26 10:00 CEST Main: done. Findings: none"]));
+	const other = join(WTROOT, "otherrepo");
+	mkdirSync(join(other, "docs/plans"), { recursive: true });
+	writeFileSync(join(other, "docs/plans", `${WT}.md`), planText("Wt", ["unrelated repo, same stem"], "complete", ["- 2026-10-27 10:00 CEST Main: done. Findings: none"]));
+	git(["init", "-q"], other);
 	utimesSync(join(mainRepo, "docs/plans", `${WT}.md`), new Date(), new Date());
 	const nodes = loadPlans(WT_CFG).filter(p => p.stem === WT);
-	expect(nodes.length).toBe(1);
-	expect(nodes[0]!.repo).toBe(mainRepo);
-	expect(nodes[0]!.closed).toBe(true);
-	expect(nodes[0]!.closedAt).toBe(Date.UTC(2026, 9, 26, 10) / 1000 - 7200);
-	expect(chains(nodes, mainRepo).map(c => c.kind)).toEqual(["neurastream"]);
-	expect(chains(nodes, null).map(c => c.kind)).toEqual(["product"]);
+	expect(nodes.length).toBe(2); // main + worktree + its relocated archive collapse; the other repo keeps its own node
+	const self = nodes.find(n => n.repo === mainRepo)!;
+	expect(self.closed).toBe(true);
+	expect(self.closedAt).toBe(Date.UTC(2026, 9, 26, 10) / 1000 - 7200);
+	expect(chains(nodes, mainRepo).map(c => c.kind).toSorted()).toEqual(["neurastream", "product"]);
+	// Costs key on repo + stem: a Main hour naming the bare stem prices the self chain only.
+	const t = Date.UTC(2026, 9, 26, 9, 10) / 1000;
+	const runs = [fakeRun("wtmain", "main", 6, [msg("user", 0, t, `plan ${WT} together`), msg("assistant", 6, t + 60, "ok")])];
+	const rep = featuresReport(runs, nodes, mainRepo, Date.UTC(2026, 9, 25) / 1000, Date.UTC(2026, 9, 29) / 1000);
+	expect(rep.rows.map(r => r.kind).toSorted()).toEqual(["neurastream", "product"]);
+	expect(rep.rows.find(r => r.kind === "neurastream")!.total).toBe(6);
+	expect(rep.rows.find(r => r.kind === "product")!.total).toBe(0);
 });
 
 function msg(role: string, cost: number, ts: number | null, text: string): RunMessage {
@@ -282,7 +324,17 @@ const RUNS: Run[] = [
 ];
 
 test("feature rows and the per-kind summary price finished chains", () => {
-	const report = featuresReport(RUNS, loadPlans(CFG), NSREPO, NOW - DAYS * DAY, NOW);
+	// This case owns its closed FIX snapshot: the chain test above restores the open file.
+	const fixPath = join(PLANS, `${FIX}.md`);
+	const fixKeep = readFileSync(fixPath, "utf8");
+	writeFileSync(fixPath, planText("Fix alpha", [`fix ${ALPHA}: the widget leaked`], "complete", ["- 2026-10-27 12:00 CET Main: fix shipped. Findings: none"]));
+	try {
+		featureLedgerAssertions();
+	} finally {
+		writeFileSync(fixPath, fixKeep);
+	}
+	function featureLedgerAssertions(): void {
+		const report = featuresReport(RUNS, loadPlans(CFG), NSREPO, NOW - DAYS * DAY, NOW);
 	// The Main hour naming two plans splits 50/50: alpha and fix get 1 each of the 2.
 	// The hour naming none is overhead, as is the sub naming none.
 	const row = report.rows.find(r => r.stem === ALPHA)!;
@@ -298,8 +350,9 @@ test("feature rows and the per-kind summary price finished chains", () => {
 	expect(product.perDay).toBeCloseTo(1 / DAYS);
 	expect(product.perFeature).toBeCloseTo(9);
 	expect(product.firstPass).toBeCloseTo(4);
-	// Main $ in window = 2+3+3 = 8; overhead = 3 (bare hour) + 1 (bare sub) = 4 → 50%.
-	expect(product.overheadPct).toBeCloseTo(50);
+	// Main $ in window = 2+3+3 = 8; overhead = the bare Main hour's 3 only (the bare sub is
+	// unattributed, not overhead) → 37.5%.
+	expect(product.overheadPct).toBeCloseTo(37.5);
 	expect(product.openChains).toBe(1);
 	expect(product.openSunk).toBeCloseTo(2);
 	const ns = report.summaries.find(s => s.kind === "neurastream")!;
@@ -307,6 +360,41 @@ test("feature rows and the per-kind summary price finished chains", () => {
 	expect(ns.perFeature).toBeNull();
 	// The old archived chain closed outside the window: no row, no $.
 	expect(report.rows.find(r => r.stem === OLD)).toBeUndefined();
+	}
+});
+
+test("P3: direct + estimated + unattributed equal the window spend once; overhead stays a subset; undated separate", () => {
+	const keys = ["/w/plan_a", "/w/plan_b"];
+	const retry = (n: number, plan: string, cost: number): Run => ({
+		...fakeRun("NsSame", "sub", cost, [msg("user", 0, 10 + n, `attempt ${n}`)]),
+		model: n === 1 ? "m1" : "m2",
+		plan,
+		launchStart: n * 10,
+		startedAt: 5,
+		lastWriteAt: 20 + n,
+	});
+	const runs: Run[] = [
+		retry(1, "/w/docs/plans/plan_a.md", 2),
+		retry(2, "/w/docs/plans/plan_b.md", 3), // same name, own evidence, own model, own cost
+		{ ...retry(3, "/w/docs/plans/plan_a.md", 1), id: "NsNamed", launchStart: undefined, plan: undefined, messages: [msg("user", 0, 12, "continue plan_a tonight")] },
+		{ ...retry(4, "/w/docs/plans/plan_a.md", 1.5), id: "NsBare", launchStart: undefined, plan: undefined, status: "died", statusDetail: "DIED" }, // a failure prices nothing
+		fakeRun("ovmain", "main", 0, [
+			msg("assistant", 4, 100, "plan_a with plan_b split"),
+			msg("assistant", 2, 3700, "nothing named here"),
+			msg("assistant", 5, null, "undated counts nowhere"),
+		]),
+	];
+	const att = attributeCosts(runs, keys, 0, 8000);
+	expect(att.direct).toBe(5); // each same-name retry keeps its own evidenced cost exactly once
+	expect(att.estimated).toBe(5); // the named sub 1 + the Main hour's 4 split 2/2
+	expect(att.unattributed).toBe(3.5); // the died bare sub's 1.5 + the bare Main hour's 2
+	expect(att.overhead).toBe(2); // a subset of unattributed
+	expect(att.spend).toBeCloseTo(att.direct + att.estimated + att.unattributed);
+	expect(att.spend).toBeCloseTo(13.5);
+	expect(att.undated).toBe(5); // outside every window, kept separate
+	expect(att.mainTotal).toBe(6);
+	expect(att.byPlan.get("/w/plan_a")).toBeCloseTo(5);
+	expect(att.byPlan.get("/w/plan_b")).toBeCloseTo(5);
 });
 
 // --- the real-CLI tests: every fixture hangs off BASE (P4 step 0) ---
@@ -425,8 +513,18 @@ test("registryTags turns the npm publish dates into v* release dates and skips c
 
 test("releases: a 10-day-old tag shows both sides, a 2-day-old tag is measuring, product values are picked per repo", () => {
 	// A second neurastream chain closing inside v1.0.0's after window. Written here so the P2
-	// tests above keep their exact fixture.
+	// tests above keep their exact fixture. This case owns its closed FIX snapshot: the alpha
+	// chain must be closed for the product merge row below.
+	const fixPath = join(PLANS, `${FIX}.md`);
+	const fixKeep = readFileSync(fixPath, "utf8");
+	writeFileSync(fixPath, planText("Fix alpha", [`fix ${ALPHA}: the widget leaked`], "complete", ["- 2026-10-27 12:00 CET Main: fix shipped. Findings: none"]));
 	writeFileSync(join(NSREPO, "docs/plans", `${NS2}.md`), planText("Ns2", ["engine work two"], "complete", ["- 2026-10-26 15:00 CEST Main: ns2 done. Findings: none"]));
+	try {
+		releaseAssertions();
+	} finally {
+		writeFileSync(fixPath, fixKeep);
+	}
+	function releaseAssertions(): void {
 	const cmsg = (cost: number, ts: number, text: string): RunMessage => ({ role: "assistant", cost, text, ts });
 	const runs: Run[] = [
 		// The cmsg runs carry only $: calls/tokens stay 0 so the tokens-per-call windows below
@@ -508,6 +606,7 @@ test("releases: a 10-day-old tag shows both sides, a 2-day-old tag is measuring,
 		{ repo: NSREPO, name: "dist_mb", value: null },
 		{ repo: REPO, name: "dist_mb", value: null },
 	]);
+	}
 });
 
 test("metrics releases prints one row per release with before and after through the real CLI", () => {
@@ -544,6 +643,80 @@ test("metrics releases prints one row per release with before and after through 
 			encoding: "utf8",
 		}).stdout.split("\n").filter(Boolean).length;
 		expect(r.stdout.split("\n").filter(l => l.includes("→")).length).toBe(vtags + 1);
+	} finally {
+		writeFileSync(alphaPath, alphaKeep);
+		writeFileSync(fixPath, fixKeep);
+		writeFileSync(ns2Path, ns2Keep);
+	}
+});
+
+// --- P4: close-date selection vs retained history, coverage, incomplete history, release boundaries ---
+
+test("P4: pre-window attempt + in-window fix sums retained work < to, keeps overhead/calls/tokens windowed, repeated reads & late regression", () => {
+	const alphaPath = join(PLANS, `${ALPHA}.md`);
+	const fixPath = join(PLANS, `${FIX}.md`);
+	const ns2Path = join(NSREPO, "docs/plans", `${NS2}.md`);
+	const alphaKeep = readFileSync(alphaPath, "utf8");
+	const fixKeep = readFileSync(fixPath, "utf8");
+	const ns2Keep = readFileSync(ns2Path, "utf8");
+	// Close ALPHA+FIX in [NOW - 7d, NOW) and NS2 (maintenance) in [NOW - 7d, NOW).
+	// ALPHA's attempt happened 20 days ago (pre-window); FIX's attempt happened 2 days ago (in-window).
+	writeFileSync(alphaPath, planText("Alpha", ["build the alpha widget"], "complete", ["- 2026-10-27 12:00 CET Main: alpha shipped. Findings: none"]));
+	writeFileSync(fixPath, planText("Fix alpha", [`fix ${ALPHA}: the widget leaked`], "complete", ["- 2026-10-28 12:00 CET Main: fix shipped. Findings: none"]));
+	writeFileSync(ns2Path, planText("Ns2", ["engine work two"], "complete", ["- 2026-10-28 14:00 CET Main: ns2 done. Findings: none"]));
+	try {
+		const preWindow = NOW - 20 * DAY;
+		const inWindow = NOW - 2 * DAY;
+		const afterWindow = NOW + 2 * DAY;
+		const unpricedMsg: RunMessage = { role: "assistant", cost: null, text: "unpriced assistant", ts: inWindow + 10 };
+		const runs: Run[] = [
+			// Pre-window attempt on ALPHA ($4) + pre-window overhead ($10, must NOT leak into windowed overhead).
+			{ ...fakeRun("pre-main", "main", 14, [msg("assistant", 4, preWindow, `work ${ALPHA}`), msg("assistant", 10, preWindow + 7200, "pre-window bare overhead")]), calls: 8, tokens: 1600, lastWriteAt: preWindow + 7200 },
+			// In-window fix on FIX ($3) + maintenance on NS2 ($2) + in-window overhead ($1) + unpriced assistant message.
+			{ ...fakeRun("in-main", "main", 6, [msg("assistant", 3, inWindow, `work ${FIX}`), msg("assistant", 2, inWindow + 7200, `work ${NS2}`), msg("assistant", 1, inWindow + 14400, "in-window bare overhead"), unpricedMsg]), calls: 4, tokens: 800, lastWriteAt: inWindow + 14400 },
+			// Post-to work ($50) on ALPHA must NOT be summed into [from, to) (< to only).
+			{ ...fakeRun("post-main", "main", 50, [msg("assistant", 50, afterWindow, `future ${ALPHA}`)]), calls: 99, tokens: 9900, lastWriteAt: afterWindow },
+		];
+		const plans = loadPlans(CFG);
+		const ledger = prepareLedger(runs, plans, NSREPO);
+		const from = NOW - DAYS * DAY;
+		const rep1 = featuresReport(runs, plans, NSREPO, from, NOW, ledger);
+		const rep2 = featuresReport(runs, plans, NSREPO, from, NOW, ledger);
+		expect(rep2).toEqual(rep1); // repeated reads with shared ledger are identical
+
+		const alphaRow = rep1.rows.find(r => r.stem === ALPHA)!;
+		expect(alphaRow.total).toBeCloseTo(7); // $4 pre-window + $3 in-window fix; $50 post-to excluded
+		expect(alphaRow.first).toBeCloseTo(4);
+		const nsRow = rep1.rows.find(r => r.stem === NS2)!;
+		expect(nsRow.total).toBeCloseTo(2);
+
+		// Separate product, maintenance, and windowed overhead totals.
+		expect(rep1.coverage?.totals.product).toBeCloseTo(7);
+		expect(rep1.coverage?.totals.maintenance).toBeCloseTo(2);
+		expect(rep1.coverage?.totals.overhead).toBeCloseTo(1); // only in-window bare Main hour, not pre-window $10
+		expect(rep1.coverage?.missingPrices).toBe(1); // unpriced assistant message
+		expect(rep1.coverage?.historyFrom).toBe(preWindow);
+		expect(rep1.coverage?.unknownBeginnings).toBe(0); // preWindow (Oct 10) predates ALPHA/NS2 stems (Oct 24/25)
+
+		// Release boundary: release at NOW - 5d splits pre-release window (NS closed with $0) from post-release close (NS2 closed with $2, calls/tokens windowed).
+		const rel = releasesReport(runs, plans, NSREPO, DAYS, NOW, [{ name: "v1.0.0", ts: NOW - 5 * DAY }], [], ledger);
+		expect(rel.rows[0]!.before.perFeature).toBeCloseTo(0);
+		expect(rel.rows[0]!.after.perFeature).toBeCloseTo(2); // NS2 (neurastream) closed in after
+		expect(rel.rows[0]!.after.callsPerFeature).toBeCloseTo(4); // windowed main calls only
+		expect(rel.rows[0]!.after.tokensPerCall).toBeCloseTo(200); // 800 / 4
+
+		// Late regression on ALPHA only changes ALPHA's chain, leaving NS2 untouched.
+		const lateFix = join(PLANS, "20261029_0900_late_fix.md");
+		writeFileSync(lateFix, planText("Late fix", [`fix ${ALPHA}: another regression`], "complete", ["- 2026-10-29 12:00 CET Main: late fix. Findings: none"]));
+		try {
+			const runsWithLate = [...runs, { ...fakeRun("late-main", "main", 5, [msg("assistant", 5, NOW - DAY, "work 20261029_0900_late_fix")]), calls: 1, tokens: 100, lastWriteAt: NOW - DAY }];
+			const lateRep = featuresReport(runsWithLate, loadPlans(CFG), NSREPO, from, NOW);
+			expect(lateRep.rows.find(r => r.stem === ALPHA)!.total).toBeCloseTo(12);
+			expect(lateRep.rows.find(r => r.stem === ALPHA)!.fixPlans).toBe(2);
+			expect(lateRep.rows.find(r => r.stem === NS2)!.total).toBeCloseTo(2);
+		} finally {
+			rmSync(lateFix, { force: true });
+		}
 	} finally {
 		writeFileSync(alphaPath, alphaKeep);
 		writeFileSync(fixPath, fixKeep);

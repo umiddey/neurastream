@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Run, RunSource } from "../src/core/adapter.ts";
 import { buildEpisodes } from "../src/core/episodes.ts";
+import { attributeCosts } from "../src/core/results.ts";
+import { labelEpisodes } from "../src/core/labels.ts";
 import { runLabels } from "../src/cli/labels.ts";
 
 const dirs: string[] = [];
@@ -20,6 +22,62 @@ function source(...rows: Run[]): RunSource {
 test("joins accept events with run data and the matching spawn brief", () => {
 	const result = buildEpisodes(source(run("AgentA")), [{ type: "accept", agent: "AgentA", plan: "plan.md", phase: "P1", repo: "/repo", commits: ["abc"], ts: 150, rework: false }], [{ agent: "AgentA", brief: "build feature", ts: 90 }], 0);
 	expect(result).toEqual([{ id: "AgentA:plan.md:P1", agent: "AgentA", model: "test-model", plan: "plan.md", phase: "P1", repo: "/repo", commits: ["abc"], runId: "AgentA", briefRef: "90:AgentA", acceptedAt: 150, rework: false }]);
+});
+
+test("retries retain their own costs, outcomes, review and fix evidence despite clock differences and duplicate events", () => {
+	const plan = "/product/docs/plans/20261213_0302_feature.md";
+	const failed = { ...run("reuse", "died"), launchStart: 80, startedAt: 103, plan, phase: "P2", role: "implementer", cost: 2 };
+	const accepted = { ...run("reuse"), launchStart: 180, startedAt: 197, lastWriteAt: 290, plan, phase: "P2", role: "reviewer", cost: 3 };
+	const event = { type: "accept", agent: "reuse", runId: "reuse", launchStart: 180, plan, phase: "P2", ts: 350, commits: ["abc"], reviewedCommit: "abc", fixes: ["/product/docs/plans/fix.md"] };
+	const events = [event, { ...event }, { type: "penalty", agent: "reuse", launchStart: 80, plan, phase: "P2", ts: 160 }];
+	const rows = [failed, accepted, { ...accepted, lastWriteAt: 291 }];
+	const episodes = buildEpisodes(rows, events, [
+		{ agent: "reuse", launchStart: 80, brief: "first", ts: 79 },
+		{ agent: "reuse", launchStart: 180, brief: "retry", ts: 179 },
+	], 0);
+	expect(episodes).toHaveLength(2);
+	const first = episodes.find(e => e.launchStart === 80)!;
+	const retry = episodes.find(e => e.launchStart === 180)!;
+	expect(first.acceptedAt).toBeNull();
+	expect(first.commits).toEqual([]);
+	expect(first.role).toBe("implementer");
+	expect(retry).toMatchObject({ acceptedAt: 350, commits: ["abc"], role: "reviewer", reviewedCommit: "abc", fixes: ["/product/docs/plans/fix.md"], briefRef: "179:reuse" });
+	expect(first.id).not.toBe(retry.id);
+	const labels = labelEpisodes(episodes, events, rows, 400);
+	expect(labels.find(label => label.episode === first.id)?.label).toBe("bad");
+	expect(labels.find(label => label.episode === retry.id)?.label).toBe("good");
+	const att = attributeCosts(rows, ["/product/20261213_0302_feature"], 0, 400, events);
+	expect(att.byPlan.get("/product/20261213_0302_feature")).toBe(5);
+	expect(att.overhead).toBe(0);
+});
+
+test("explicit plan evidence keeps unrelated repositories with the same stem separate", () => {
+	const first = { ...run("a"), launchStart: 80, plan: "/one/docs/plans/feature.md", cost: 2 };
+	const second = { ...run("b"), launchStart: 180, plan: "/two/docs/plans/archive/202612/feature.md", cost: 7 };
+	const att = attributeCosts([first, second], ["/one/feature", "/two/feature"], 0, 400);
+	expect([...att.byPlan.entries()].toSorted()).toEqual([["/one/feature", 2], ["/two/feature", 7]]);
+});
+
+test("ambiguous legacy outcomes and briefs cannot transfer acceptance between reused names", () => {
+	const rows = [{ ...run("old", "died"), startedAt: 100 }, { ...run("old"), startedAt: 200 }];
+	const events = [{ type: "accept", agent: "old", plan: "/repo/docs/plans/a.md", phase: "P1", ts: 300, commits: ["abc"] }];
+	const episodes = buildEpisodes(rows, events, [{ agent: "old", brief: "uncertain", ts: 90 }], 0, true);
+	expect(episodes).toHaveLength(2);
+	expect(episodes.every(e => e.acceptedAt === null && e.commits.length === 0 && e.briefRef === null)).toBe(true);
+	expect(new Set(episodes.map(e => e.id)).size).toBe(2);
+	expect(buildEpisodes(source(...rows), events, [], 150).every(e => e.acceptedAt === null)).toBe(true);
+});
+
+test("plan and phase evidence must agree even when the launch pair matches", () => {
+	const row = { ...run("same"), launchStart: 80, plan: "/one/docs/plans/p.md", phase: "P2" };
+	const events = [
+		{ type: "accept", agent: "same", launchStart: 80, plan: "/other/docs/plans/p.md", phase: "P2" },
+		{ type: "accept", agent: "same", launchStart: 80, plan: row.plan, phase: "P1" },
+		{ type: "accept", agent: "same", launchStart: 100, plan: row.plan, phase: "P2" },
+	];
+	expect(buildEpisodes([row], events, [], 0)).toEqual([]);
+	const legacy = buildEpisodes([row], [{ type: "accept", agent: "same", plan: row.plan, phase: "P2", ts: 300 }], [], 0);
+	expect(legacy[0]?.acceptedAt).toBe(300);
 });
 
 test("DIED runs without accept become commitless episodes", () => {

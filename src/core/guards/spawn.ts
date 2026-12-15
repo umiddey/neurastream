@@ -17,6 +17,7 @@ import type { Plan } from "../queue/lib.ts";
 import { realGraphify, type ReuseGraph } from "../reuse-map.ts";
 import { claimStoreFor, pathId, routeTeam, teamDir, type TeamEntry } from "../team-client.ts";
 import { plannerPlanProblem, plannerRolePlan, recordPlannerSpawn } from "./planner.ts";
+import { overlapAdvice, type OverlapLaunch } from "./overlap.ts";
 import { reuseMapBriefProblems } from "./plan-edit.ts";
 import { isReviewSpawn, pendingWorkProblem, readMrCache, recordReviewSpawn, reviewPassProblem, reviewRole } from "./review.ts";
 import {
@@ -128,13 +129,15 @@ export interface PriorityOutcome {
 const SKIP_LINE = /^\s*(?:[-*]\s+)?priority skip:\s*(.+?)\s+[—–-]\s*(.+?)\s*$/gim;
 
 /** One plan is idle when a subagent could start on it right now: open, no owner hold, not awaiting merge, no template errors, an unticked phase left, and not waiting on another open plan of the active index. */
-function priorityIdle(p: Plan, plans: Plan[], paths?: Pick<q.QueuePaths, "queue_state">): boolean {
-	if (p.waitsOn.some(f => plans.some(w => w.file === f && w.status === "open"))) return false;
+function priorityIdle(p: Plan, dependencies: q.QueueDependencies, paths?: Pick<q.QueuePaths, "queue_state">): boolean {
+	if (q.openWaits(p, dependencies).length > 0) return false;
 	return p.status === "open" && !p.waiting && !(paths ? q.awaitingMerge(p, paths) : false) && !p.errors.length && unticked(p).length > 0;
 }
 
 /**
- * Pure priority gate: for the brief's named plans, every higher plan in index order that is idle
+ * Pure priority gate: for the brief's named plans, any named plan with an open `Waits on:`
+ * prerequisite in the active index is refused immediately (even in a batch, when the parent is
+ * staffed, or when job info is unknown). Otherwise every higher plan in index order that is idle
  * and unstaffed needs proof before a lower plan takes a free slot; otherwise the spawn is refused.
  * Proof is either the higher plan's own `Waits on: <plan>` line for a plan still open in the index
  * (then it is not idle at all) or a `Priority skip: <path> — owner: "<words>"` line whose quoted
@@ -146,9 +149,21 @@ function priorityIdle(p: Plan, plans: Plan[], paths?: Pick<q.QueuePaths, "queue_
  * `Priority skip: <path> — Main: "<reason>"` line with ≥ 4 words is proof too; without `cfg` the
  * refusal behaviour is the pre-tier one. Any other skip line is refused.
  * `staffed === undefined` means the caller had no running-job info (CLI spawn without it): never
- * refuse. Plans already named by this call never block it.
+ * refuse for rank priority (open prerequisites still refuse). Plans already named by this call
+ * never block it for rank priority.
  */
 export function priorityProblem(plans: Plan[], named: string[], staffed: string[] | undefined, brief: string, messages: OwnerMessage[] = [], now: number = nowSec(), cfg?: Config): PriorityOutcome | null {
+	const dependencies = q.queueDependencies(plans);
+	for (const file of named) {
+		const at = dependencies.rank.get(file);
+		if (at === undefined) continue;
+		const plan = plans[at - 1]!;
+		const waits = q.openWaits(plan, dependencies);
+		if (waits.length) {
+			const blockers = waits.map(b => `${plans[b - 1]!.file} (rank ${b})`).join(", ");
+			return { problem: `plan ${plan.file} has open prerequisite(s): ${blockers} — finish or close them before implementing it` };
+		}
+	}
 	if (staffed === undefined) return { unknown: true };
 	const namedRanks = named.map(f => plans.findIndex(p => p.file === f)).filter(n => n >= 0);
 	if (!namedRanks.length) return null;
@@ -165,7 +180,7 @@ export function priorityProblem(plans: Plan[], named: string[], staffed: string[
 	const fresh = cfg ? now - cache.at < cfg.review.mr_cache_minutes * 60 : false;
 	for (let i = 0; i < higher.length; i++) {
 		const p = higher[i]!;
-		if (!priorityIdle(p, plans, cfg?.paths) || staffed.includes(p.file)) continue;
+		if (!priorityIdle(p, dependencies, cfg?.paths) || staffed.includes(p.file)) continue;
 		if (fresh && p.branch && (cache.repos[p.repo] ?? []).some(mr => mr.branch === p.branch)) continue;
 		const why = skipLines[p.file];
 		// Tier full (20261025_1940 P2): Main's own >= 4-word reason is proof enough; every other
@@ -508,7 +523,10 @@ export function spawnProblem(
 	runner: CommandRunner = defaultRunner,
 	spawner: Spawner = "main",
 	graph: ReuseGraph = realGraphify,
+	advice: string[] = [],
+	runs?: RunSource,
 ): string | null {
+	const launches: OverlapLaunch[] = [];
 	const roles: Record<string, string | null> = {};
 	const plannerRoles: Record<string, string> = {};
 	const tasks = Array.isArray(input?.tasks) ? input.tasks : [];
@@ -599,6 +617,7 @@ export function spawnProblem(
 			for (const f of plans) staffing[f] = { ...staffing[f], [label]: role.plan === f ? "review" : "implementer" };
 		}
 		files.push(...plans);
+		if (!role.plan) launches.push({ plans, brief: text, name: label });
 	}
 	Object.assign(budgets, named);
 	// Who is limited and who goes first come from live data and ledger.prefer (plan 20261025_1700
@@ -643,6 +662,7 @@ export function spawnProblem(
 		cfg,
 	);
 	if (verdict) return verdict;
+	advice.push(...overlapAdvice(launches, cfg, runningJobs, runner, runs));
 	for (const [name, plan] of Object.entries(roles)) recordReviewSpawn(name, plan, cfg.paths);
 	for (const [name, plan] of Object.entries(plannerRoles)) recordPlannerSpawn(name, plan, cfg.paths);
 	return null;
@@ -652,7 +672,7 @@ export function spawnProblem(
  * A `task` launch: the cancel check, the spawn gates, then the records. Main's and a sub's launch
  * both come through here (plan 20261028_1600 P4i). Returns the refusal, or null.
  */
-export function taskLaunch(input: Record<string, unknown>, cfg: Config, runningJobs: string[] | undefined, spawner: Spawner, runs?: RunSource): string | null {
+export function taskLaunch(input: Record<string, unknown>, cfg: Config, runningJobs: string[] | undefined, spawner: Spawner, runs?: RunSource, advice: string[] = []): string | null {
 	const pending = q.cancelPending(cfg.paths);
 	if (pending) {
 		log(cfg.paths.guard_log, `BLOCK spawn: cancel pending (${pending.words})`);
@@ -663,7 +683,7 @@ export function taskLaunch(input: Record<string, unknown>, cfg: Config, runningJ
 	const files: string[] = [];
 	const budgets: Record<string, number | null> = {};
 	const staffing: Record<string, StaffingRoles> = {};
-	const why = spawnProblem(input, cfg, files, budgets, staffing, runningJobs, defaultRunner, spawner);
+	const why = spawnProblem(input, cfg, files, budgets, staffing, runningJobs, defaultRunner, spawner, realGraphify, advice, runs);
 	if (why) {
 		log(cfg.paths.guard_log, `BLOCK spawn: ${why}`);
 		return why;
@@ -804,6 +824,7 @@ function checkSpawnRules(e: SpawnEvent, cfg: Config, runner: CommandRunner = def
 	const staffing: Record<string, StaffingRoles> = {};
 	if (delegatedPlanner && e.name && plannerFor) staffing[plannerFor] = { [e.name]: "planner" };
 	else for (const f of named) staffing[f] = { [e.name || e.agent]: e.name ? (role.plan === f ? "review" : "implementer") : null };
+	const advice = delegatedPlanner || role.plan ? [] : overlapAdvice([{ plans: named, brief: e.brief, name: e.name ?? e.agent }], cfg, e.runningJobs, runner, runs);
 	const staffFail = recordSpawns(named, cfg.paths, staffing);
 	if (staffFail) {
 		const staffRefusal = staffingProblem(staffFail);
@@ -813,5 +834,5 @@ function checkSpawnRules(e: SpawnEvent, cfg: Config, runner: CommandRunner = def
 	if (e.name) recordReviewSpawn(e.name, role.plan, cfg.paths);
 	// planner mode P2 (b): the approved planner spawn binds its name to the plan its brief named.
 	if (delegatedPlanner && e.name && plannerFor) recordPlannerSpawn(e.name, plannerFor, cfg.paths);
-	return ALLOW;
+	return advice.length ? { ...ALLOW, inject: advice.join("\n") } : ALLOW;
 }
