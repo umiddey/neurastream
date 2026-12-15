@@ -77,8 +77,8 @@ export function queueCancel(args: string[], cfg: Config): number {
 		console.log(`queue-cancel: recorded in ${list}: ${line}`);
 		if (repo) {
 			const rel = path.relative(repo, list);
-			spawnSync("git", ["-C", repo, "add", "--", rel]);
-			const c = spawnSync("git", ["-C", repo, "commit", "-q", "-m", `chore(plans): owner cancelled: ${what.slice(0, 60)}`, "--", rel], { stdio: "inherit" });
+			spawnSync("git", ["-C", repo, "add", "--", rel], { env: process.env });
+			const c = spawnSync("git", ["-C", repo, "commit", "-q", "-m", `chore(plans): owner cancelled: ${what.slice(0, 60)}`, "--", rel], { stdio: "inherit", env: process.env });
 			console.log(c.status === 0 ? `queue-cancel: committed in ${repo}; push it with the usual rules` : `queue-cancel: WARNING commit failed (hooks above); the line is in the file and already enforced, commit it later`);
 		}
 		clearPending(`never: ${line}`);

@@ -154,7 +154,7 @@ export function heavyRun(args: string[], cfg: Config, opts?: { cwd?: string; tim
 		held = tryLock(lockPath);
 		if (!held) {
 			if (isReentrant(lockPath)) {
-				const r = spawnSync(cmdArgs[0]!, cmdArgs.slice(1), { stdio: "inherit", cwd: opts?.cwd, timeout: opts?.timeout });
+				const r = spawnSync(cmdArgs[0]!, cmdArgs.slice(1), { stdio: "inherit", cwd: opts?.cwd, timeout: opts?.timeout, env: process.env });
 				return isTimedOut(r, opts?.timeout) ? 124 : (r.status ?? 1);
 			}
 			process.stderr.write(`[heavy-run] waiting — busy: ${ownerName(owner)}\n`);
@@ -182,7 +182,7 @@ export function heavyRun(args: string[], cfg: Config, opts?: { cwd?: string; tim
 	try {
 		mkdirSync(path.dirname(owner), { recursive: true });
 		mkdirSync(path.dirname(log), { recursive: true });
-		const stamp = spawnSync("date", ["+%F %T"], { encoding: "utf8" }).stdout?.trim() ?? "";
+		const stamp = spawnSync("date", ["+%F %T"], { encoding: "utf8", env: process.env }).stdout?.trim() ?? "";
 		writeFileSync(owner, `${who} | ${what} | since ${stamp} | pid ${process.pid}\n`);
 		appendFileSync(log, `${stamp} START ${who} | ${what}\n`);
 		const canon = canonicalPath(lockPath);
@@ -191,7 +191,7 @@ export function heavyRun(args: string[], cfg: Config, opts?: { cwd?: string; tim
 		const r = spawnSync(cmdArgs[0]!, cmdArgs.slice(1), { stdio: "inherit", cwd: opts?.cwd, timeout: opts?.timeout, env });
 		const timedOut = isTimedOut(r, opts?.timeout);
 		const rc = timedOut ? 124 : (r.status ?? 1);
-		const end = spawnSync("date", ["+%F %T"], { encoding: "utf8" }).stdout?.trim() ?? "";
+		const end = spawnSync("date", ["+%F %T"], { encoding: "utf8", env: process.env }).stdout?.trim() ?? "";
 		appendFileSync(log, `${end} END   ${who} | ${what} | ${timedOut ? "timeout" : `exit ${rc}`}\n`);
 		writeFileSync(owner, "");
 		return rc;

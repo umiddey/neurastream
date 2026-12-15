@@ -177,6 +177,7 @@ function defaultSend(req: WireRequest): WireResponse | null {
 		timeout: REQUEST_TIMEOUT_MS,
 		encoding: "utf8",
 		maxBuffer: 8 * 1024 * 1024,
+		env: process.env,
 	});
 	if (r.error || r.status !== 0 || !r.stdout) return { error: r.error ? String(r.error) : `request entry exited ${r.status}` };
 	try {

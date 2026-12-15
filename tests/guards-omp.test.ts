@@ -210,6 +210,21 @@ console.log(JSON.stringify(out));
 	expect(out[1]).toBeUndefined();
 });
 
+test.each(["'", '"'])("quoted du1 P6j verify passes adapter and CLI with notify enabled (%s)", quote => {
+	fresh();
+	const cfgFile = join(HOME, ".config/neurastream/config.yml");
+	writeFileSync(cfgFile, `${readFileSync(cfgFile, "utf8")}\nnotify:\n  discord_webhook_file: "${join(HOME, ".config/neurastream/secrets/discord-webhook")}"\n`);
+	const command = `! git diff 485aa9b3f -U0 -- frontend | grep -qE ${quote}^\\+.*(eslint-disable|@ts-expect-error|@ts-ignore|@ts-nocheck)${quote}`;
+	const cli = guardCli("pre-tool", toolEvent("bash", { command }, "sub"));
+	expect(cli.code).toBe(0);
+	expect(cli.d.allow).toBe(true);
+	const out = adapterRun(`${REGISTER}
+const result = await h["tool_call"]({ toolName: "bash", input: { command: ${JSON.stringify(command)} }, toolCallId: "quoted-verify" }, ${SUB_CTX});
+console.log(JSON.stringify([result]));
+`);
+	expect(out[0]).toBeUndefined();
+});
+
 test("denied path: adapter refuses the sub write, other writes pass", () => {
 	fresh();
 	const bad = join(TOY, "secret/x.md");

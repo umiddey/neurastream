@@ -58,7 +58,7 @@ export interface ReuseGraph {
 }
 
 function runGraphify(repo: string, args: string[], timeoutMs: number): GraphifyResult {
-	const r = spawnSync("graphify", args, { cwd: repo || undefined, encoding: "utf8", timeout: timeoutMs });
+	const r = spawnSync("graphify", args, { cwd: repo || undefined, encoding: "utf8", timeout: timeoutMs, env: process.env });
 	return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
 }
 
@@ -393,7 +393,7 @@ export function readConfined(abs: string, roots: string[], beforeOpen: () => voi
 		}
 	}).find((r) => inside(r, real));
 	if (root === undefined) return null;
-	if (spawnSync("git", ["-C", root, "cat-file", "-e", `HEAD:${path.relative(root, real)}`]).status !== 0) return null;
+	if (spawnSync("git", ["-C", root, "cat-file", "-e", `HEAD:${path.relative(root, real)}`], { env: process.env }).status !== 0) return null;
 	beforeOpen();
 	let fd: number;
 	try {

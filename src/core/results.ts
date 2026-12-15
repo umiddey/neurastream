@@ -490,6 +490,7 @@ export function gatherTags(repo: string | null): ReleaseTag[] {
 	const proc = Bun.spawnSync(["git", "-C", repo, "for-each-ref", "refs/tags/v*", "--format=%(refname:short) %(creatordate:unix)"], {
 		stdout: "pipe",
 		stderr: "pipe",
+		env: process.env,
 	});
 	if (proc.exitCode !== 0) return [];
 	const out: ReleaseTag[] = [];
@@ -518,7 +519,7 @@ export function gatherReleaseTags(repo: string | null): ReleaseTag[] {
 	try {
 		const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { name?: string };
 		if (!pkg.name) return [];
-		const proc = Bun.spawnSync(["curl", "-fsS", "--max-time", "10", `https://registry.npmjs.org/${pkg.name}`], { stdout: "pipe", stderr: "pipe" });
+		const proc = Bun.spawnSync(["curl", "-fsS", "--max-time", "10", `https://registry.npmjs.org/${pkg.name}`], { stdout: "pipe", stderr: "pipe", env: process.env });
 		return proc.exitCode === 0 ? registryTags(JSON.parse(proc.stdout.toString())) : [];
 	} catch {
 		return [];

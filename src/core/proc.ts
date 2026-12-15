@@ -12,7 +12,7 @@ export function cmd(
 ): CmdResult {
 	const r = spawnSync(args[0]!, args.slice(1), {
 		cwd: opts.cwd,
-		env: opts.env,
+		env: opts.env ?? process.env,
 		input: opts.input,
 		encoding: "utf8",
 		maxBuffer: 32 * 1024 * 1024,

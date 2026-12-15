@@ -50,7 +50,7 @@ export type ProbeRunner = (
 	opts: { timeout: number },
 ) => { status: number | null; stderr: string; error?: Error };
 
-const defaultRun: ProbeRunner = (file, args, opts) => spawnSync(file, args, { ...opts, encoding: "utf8" as const });
+const defaultRun: ProbeRunner = (file, args, opts) => spawnSync(file, args, { ...opts, env: process.env, encoding: "utf8" as const });
 
 const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
 

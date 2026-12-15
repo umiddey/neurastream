@@ -306,7 +306,7 @@ function secretPath(p: string, cfg: Config, cwd: string, toolCwd: string, globs:
 // P7 (plan 20261028_1600): option tokens that write or execute on an otherwise allowed command;
 // `-w`/`--web` are denied on gh/glab segments only (they open a browser), `-c` only right after
 // `git` (config injection, e.g. core.pager=sh).
-const SHELL_DENY_OPTS = ["--output", "--pre", "--ext-diff", "--textconv", "--open-files-in-pager", "--exec", "-O"];
+const SHELL_DENY_OPTS = ["--output", "--pre", "--hostname-bin", "--ext-diff", "--textconv", "--open-files-in-pager", "--exec", "-O"];
 
 /** P7 (plan 20261028_1600): why a review spawn's bash command is not allowed, or null. Single
  * line, no substitution or raw ANSI-C/locale quoting, and no `>` outside quotes under

@@ -525,6 +525,37 @@ test("a brief naming the plan copy in a same-root worktree is refused; the index
 	expect(briefLint([mainCopy], scopeCfg)).toBe(0);
 });
 
+test.each(["20261215_1200_new.md", "new-subfolder/20261215_1201_new.md"])("a planner may create an absent canonical target: %s", target => {
+	scopeFixture();
+	const plan = join(ROOT, "docs/plans", target);
+	const result = captureLint([scopeBrief("planner-create.md", `Planner role for ${plan}`)], scopeCfg);
+	expect(result.out).not.toContain("no line names the plan's absolute path");
+	expect(result.rc).toBe(0);
+	expect(result.out).not.toContain("path does not exist");
+});
+
+test("planner creation keeps ordinary briefs, existing unindexed targets, wrong copies and missing inputs strict", () => {
+	scopeFixture();
+	const target = join(ROOT, "docs/plans/20261215_1202_unindexed.md");
+	expect(captureLint([scopeBrief("ordinary-create.md", `Plan: ${target}`)], scopeCfg).rc).toBe(1);
+	writeFileSync(target, "# existing unindexed plan\n");
+	expect(captureLint([scopeBrief("planner-existing.md", `Planner role for ${target}`)], scopeCfg).rc).toBe(1);
+	const wrong = captureLint([scopeBrief("planner-copy.md", `Planner role for ${join(WT, "docs/plans/immediate", SUB_BASE)}`)], scopeCfg);
+	expect(wrong.rc).toBe(1);
+	expect(wrong.out).toContain("worktree path");
+	const missing = captureLint([scopeBrief("planner-input.md", `Planner role for ${join(ROOT, "docs/plans/20261215_1203_new.md")}\nRead ${GONE}`)], scopeCfg);
+	expect(missing.rc).toBe(1);
+	expect(missing.out).toContain(`path does not exist: ${GONE}`);
+	const otherPlan = captureLint([scopeBrief("planner-other-plan.md", `Planner role for ${join(ROOT, "docs/plans/20261215_1204_new.md")}\nRead ${target}`)], scopeCfg);
+	expect(otherPlan.rc).toBe(1);
+	expect(captureLint([scopeBrief("planner-indexed.md", `Planner role for ${join(ROOT, "docs/plans", PLAN_BASE)}`)], scopeCfg).rc).toBe(0);
+});
+
+test.each(["docs/plans/new.md", "not-a-plan", join(ROOT, "outside/new.md"), join(ROOT, "docs/plans/new.txt")])("invalid planner target remains refused: %s", target => {
+	scopeFixture();
+	expect(captureLint([scopeBrief("planner-invalid.md", `Planner role for ${target}`)], scopeCfg).rc).toBe(1);
+});
+
 test("a subdir plan (docs/plans/immediate/) passes when the brief names its indexed main-checkout path", () => {
 	scopeFixture();
 	const sub = scopeBrief("20261029_1545_subdir.md", `Plan: ${join(ROOT, "docs/plans/immediate", SUB_BASE)} has the phases.`);

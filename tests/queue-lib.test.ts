@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { dependencyOrderProblems, expandHome, openWaits, parsePlan, queueDependencies, queueProblems, queueSummary, splitWaiting, type Plan, type QueuePaths } from "../src/core/queue/lib";
+import { dependencyOrderProblems, expandHome, openWaits, parsePlan, queueDependencies, queueProblems, queueSummary, splitWaiting, touchedPaths, type Plan, type QueuePaths } from "../src/core/queue/lib";
 
 function queuePaths(dir: string, index: string): QueuePaths {
 	return {
@@ -77,6 +77,19 @@ test("a fresh snapshot reflects completion and reopening without stale edges", (
 	expect(openWaits(child, queueDependencies([parent, child]))).toEqual([]);
 	parent.status = "open";
 	expect(openWaits(child, queueDependencies([parent, child]))).toEqual([1]);
+});
+
+test.each(["'", '"'])("quoted verify regex is not a filesystem operand (%s)", quote => {
+	const command = `! git diff 485aa9b3f -U0 -- frontend | grep -qE ${quote}^\\+.*(eslint-disable|@ts-expect-error|@ts-ignore|@ts-nocheck)${quote}`;
+	expect(touchedPaths("bash", { command }, "/tmp/repo")).toEqual(["/tmp/repo"]);
+});
+
+test("quoted patterns keep separators, spaces and escaped quotes opaque; quoted paths stay checked", () => {
+	const command = String.raw`grep -e "a\".*(x|y); z" "src/file with spaces.ts" && cd 'sub dir' && cat '../secret/**'`;
+	expect(touchedPaths("bash", { command }, "/tmp/repo")).toEqual([
+		"/tmp/repo", "/tmp/repo/src/file with spaces.ts", "/tmp/repo/secret/**",
+	]);
+	expect(touchedPaths("bash", { command: "cat **/private/*" }, "/tmp/repo")).toContain("/tmp/repo/**/private/*");
 });
 
 const CHECK = " — still true if: ";

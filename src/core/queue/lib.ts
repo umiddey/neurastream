@@ -16,7 +16,7 @@ import { MAX_TERMS, NONE_TERMS_MIN, citedQuotes, hasBareChecked, isMapOrNoneLine
 
 /** `{ ok, out }` from a git run in `cwd` (stdout+stderr, trimmed). */
 export function gitOut(cwd: string, ...args: string[]): { ok: boolean; out: string } {
-	const r = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8" });
+	const r = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", env: process.env });
 	return { ok: r.status === 0, out: `${r.stdout ?? ""}${r.stderr ?? ""}`.trim() };
 }
 
@@ -788,14 +788,40 @@ export function touchedPaths(toolName: string, input: Record<string, unknown>, c
 	if (SHELL_TOOLS.has(toolName)) {
 		out.add(base);
 		let dir = base;
-		for (const seg of String(input?.command ?? input?.code ?? "").split(SHELL_SEGMENT)) {
-			for (const word of seg.split(/[\s<>()'"`,=]+/)) {
-				const w = word.trim();
+		// Mask quoted words before splitting: regex separators are data, not shell operators.
+		const quotes: string[] = [];
+		const command = String(input?.command ?? input?.code ?? "").replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, raw => {
+			const value = raw[0] === "'" ? raw.slice(1, -1) : raw.slice(1, -1).replace(/\\(["\\$`])/g, "$1");
+			return `\0${quotes.push(value) - 1}\0`;
+		});
+		for (const seg of command.split(SHELL_SEGMENT)) {
+			const words = seg.split(/[\s<>()'"`,=]+/).filter(Boolean).map(raw => ({
+				quoted: raw.includes("\0"),
+				value: raw.replace(/\0(\d+)\0/g, (_, n: string) => quotes[Number(n)] ?? ""),
+			}));
+			const commandIndex = words.findIndex(w => w.value !== "!");
+			const grep = /^(?:grep|egrep|fgrep|rg)$/.test(path.basename(words[commandIndex]?.value ?? ""));
+			let patternSeen = false;
+			let operandOption = false;
+			let patternOption = false;
+			for (let i = 0; i < words.length; i++) {
+				const { value: w, quoted } = words[i]!;
+				let pattern = false;
+				if (grep && i > commandIndex) {
+					if (operandOption) operandOption = false;
+					else if (patternOption) { pattern = true; patternOption = false; }
+					else if (/^(?:-[A-Za-z]*e|--regexp)$/.test(w)) { patternSeen = true; patternOption = true; }
+					else if (/^(?:-[A-Za-z]*[ef].+|--regexp.+|--file.+)$/.test(w)) patternSeen = true;
+					else if (/^(?:-[A-Za-z]*f|--file|--glob|-g|--iglob|--include|--exclude|-A|-B|-C|--after-context|--before-context|--context)$/.test(w)) {
+						if (/^(?:-[A-Za-z]*f|--file)$/.test(w)) patternSeen = true;
+						operandOption = true;
+					} else if (!w.startsWith("-") && !patternSeen) { pattern = true; patternSeen = true; }
+				}
+				if (quoted && pattern) continue;
 				if (!w || w.startsWith("-") || w.includes("://") || !/[./]/.test(w) || /^\d+(\.\d+)*$/.test(w)) continue;
 				add(w, dir);
 			}
-			const cd = CD_SEGMENT.exec(seg);
-			if (cd) dir = path.resolve(dir, expandHome(cd[1] ?? ""));
+			if (words[0]?.value === "cd" && words[1]) dir = path.resolve(dir, expandHome(words[1].value, home));
 		}
 	}
 	return [...out];
