@@ -15,6 +15,7 @@ import { checkPlanEdit, checkSpawn, pendingWorkProblem, reviewHash, spawnProblem
 import { listOpenMrs, type CommandResult, type CommandRunner } from "../src/core/mr-sweep.ts";
 import { unlandedRows } from "../src/core/wip-check.ts";
 import { fixturePlan } from "./fixtures/plan.ts";
+import { overlapCandidates } from "../src/core/guards/overlap.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "spawn-mr-"));
 const HOME = join(TMP, "home");
@@ -237,6 +238,63 @@ test("pendingWorkProblem passes a clean plan through", () => {
 	resetForge("[]", "");
 	refresh();
 	expect(pendingWorkProblem([PLAN], `Work ${PLAN} on P1`, cfg, runner)).toBeNull();
+});
+
+/** Each overlap case has its own index and staffing; no live queue or forge is used. */
+function overlapFixture() {
+	const root = join(TMP, `overlap-${Math.random().toString(36).slice(2)}`);
+	const repo = join(root, "repo");
+	const tree = join(root, "tree");
+	const other = join(root, "other", "repo");
+	const files = [repo, tree, other].map((dir, i) => {
+		mkdirSync(join(dir, "docs/plans"), { recursive: true });
+		const file = join(dir, "docs/plans", `plan${i}.md`);
+		writeFileSync(file, fixturePlan({ branch: `feat/part${i}`, reuse: '## Reuse\n- new: reader — checked: src/read.ts:1 "read" — reuse: reader\n\n' }));
+		return file;
+	});
+	mkdirSync(join(repo, ".git/worktrees/tree"), { recursive: true });
+	writeFileSync(join(tree, ".git"), `gitdir: ${repo}/.git/worktrees/tree\n`);
+	mkdirSync(join(other, ".git"), { recursive: true });
+	const state = join(root, "state");
+	mkdirSync(state);
+	const index = join(root, "INDEX.md");
+	writeFileSync(index, files.join("\n"));
+	const config = { ...cfg, paths: { ...cfg.paths, queue_index: index, queue_state: state } };
+	return { repo, tree, other, files: files as [string, string, string], state, config };
+}
+
+const renameRunner: CommandRunner = args => ({
+	code: 0, stderr: "",
+	stdout: args.includes("symbolic-ref") ? "refs/remotes/origin/trunk\n" : "R100\0src/old.ts\0src/new.ts\0M\0tests/shared.ts\0",
+});
+
+test("overlap evidence resolves linked repos and retains both renamed paths, not read citations", () => {
+	const f = overlapFixture();
+	const found = overlapCandidates([{ plans: [f.files[1]], brief: "Writes: src/intended.ts\nchecked: src/read.ts:1 \"read\"" }], f.config, [], renameRunner);
+	expect(found).toHaveLength(1);
+	expect(found[0]).toMatchObject({
+		plan: f.files[1], repo: f.repo, incoming: true,
+		writes: ["src/intended.ts", "src/old.ts", "src/new.ts", "tests/shared.ts"],
+		reads: ["src/read.ts"], unavailable: false,
+	});
+});
+
+test("overlap evidence ignores stale staffing, planners, reviewers and distinct repositories", () => {
+	const f = overlapFixture();
+	writeFileSync(join(f.state, "staffing.json"), JSON.stringify({
+		[f.files[0]]: { names: ["stale", "review", "planner", "live"], roles: { review: "review", planner: "planner" } },
+		[f.files[2]]: { names: ["foreign"] },
+	}));
+	const found = overlapCandidates([{ plans: [f.files[1]], brief: "Writes: src/a.ts" }], f.config, ["review", "planner", "live-2", "foreign"], NO_ORIGIN_RUNNER);
+	expect(found.map(c => c.plan)).toEqual([f.files[1], f.files[0]]);
+	expect(found[1]).toMatchObject({ name: "live", incoming: false, writes: [], unavailable: true });
+	expect(overlapCandidates([{ plans: [f.files[1]], brief: "" }], f.config, undefined, NO_ORIGIN_RUNNER)).toHaveLength(1);
+});
+
+test("overlap evidence distinguishes unavailable diffs and constrains intended writes to the repo", () => {
+	const f = overlapFixture();
+	const [c] = overlapCandidates([{ plans: [f.files[0]], brief: `Writes: src/a.ts, ${f.tree}/src/b.ts, ../escape.ts\nReads: src/common.ts` }], f.config, [], NO_ORIGIN_RUNNER);
+	expect(c).toMatchObject({ writes: ["src/a.ts", "src/b.ts"], reads: ["src/read.ts"], unavailable: true });
 });
 
 afterAll(() => {
