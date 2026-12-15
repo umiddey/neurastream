@@ -206,7 +206,7 @@ function blankRow(model: string): Row {
 		net: 0, total: 0, ppd: null, pph: null, surv: null, fp: null,
 	};
 }
-function ocRuns(cfg: Config, cut: number): { agent: string; model: string; launchStart?: number; plan?: string; phase?: string; role?: string; cost: number; hours: number; survived: boolean; running: boolean; end: string }[] {
+function ocRuns(cfg: Config, cut: number): { agent: string; model: string; launchStart?: number; plan?: string; phase?: string; role?: string; cost: number; hours: number; survived: boolean; running: boolean; end: string; failedOver: boolean }[] {
 	const path = join(cfg.paths.score_state, "oc-runs.jsonl");
 	if (!existsSync(path)) return [];
 	const out = [];
@@ -229,6 +229,7 @@ function ocRuns(cfg: Config, cut: number): { agent: string; model: string; launc
 			survived: r.exit === 0 && r.final === true,
 			running,
 			end: running ? "running" : `exit ${String(r.exit)}`,
+			failedOver: r.failedOver === true,
 		});
 	}
 	return out;
@@ -237,10 +238,14 @@ function ocRuns(cfg: Config, cut: number): { agent: string; model: string; launc
 /** Resolve one compatible attempt; a reused name alone cannot select an outcome's recipient. */
 function namedRunEvidence(cfg: Config, source: RunSource, agent: string, rest: string[]): Record<string, unknown> | null {
 	const cut = nowSec() - cfg.score.board_days * 86400;
+	const oc = ocRuns(cfg, cut).filter(candidate => candidate.agent === agent);
+	// A rate-limited attempt whose name failed over to the next agent did no work: never its recipient.
+	const failedOver = new Set(oc.filter(row => row.failedOver).map(row => row.launchStart));
 	const candidates = new MultiRunSource([source]).listRuns(cut, { subOnly: true })
-		.filter(run => run.kind === "sub" && run.id === agent)
+		.filter(run => run.kind === "sub" && run.id === agent && !failedOver.has(run.launchStart))
 		.map(run => ({ id: run.id, launchStart: run.launchStart, plan: run.plan, phase: run.phase, role: run.role, model: run.scoreModel }));
-	for (const row of ocRuns(cfg, cut).filter(candidate => candidate.agent === agent)) {
+	for (const row of oc) {
+		if (row.failedOver) continue;
 		if (row.launchStart !== undefined && candidates.some(run => run.launchStart === row.launchStart)) continue;
 		candidates.push({ id: row.agent, launchStart: row.launchStart, plan: row.plan, phase: row.phase, role: row.role, model: row.model });
 	}
