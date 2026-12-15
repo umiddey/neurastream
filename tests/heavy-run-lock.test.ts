@@ -170,3 +170,34 @@ test("(5) machine-guard does not alert busy on a free lock when heavy_path is mi
   const text = r.stdout.toString() + r.stderr.toString();
   expect(text).not.toContain("heavy-lock busy");
 });
+
+test("(6) P8: timeout exits 124 with END … timeout; command exit 1 stays 1", async () => {
+  const s = sandbox();
+  const timeoutDriver = join(s.dir, "timeout-driver.ts");
+  const cfgFile = join(s.dir, "cfg.json");
+  writeFileSync(
+    timeoutDriver,
+    `import { readFileSync } from "node:fs";
+import { heavyRun } from ${JSON.stringify(HEAVY_MODULE)};
+const cfg = JSON.parse(readFileSync(${JSON.stringify(cfgFile)}, "utf8"));
+const timeout = Number(process.argv[2]);
+process.exit(heavyRun(process.argv.slice(3), cfg, { timeout }));
+`,
+  );
+  const runWithTimeout = async (timeout: number, who: string, what: string, cmd: string[]) => {
+    const p = Bun.spawn([process.execPath, timeoutDriver, String(timeout), who, what, "--", ...cmd], {
+      env: s.env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    return await p.exited;
+  };
+
+  expect(await runWithTimeout(50, "D", "slow", ["sleep", "5"])).toBe(124);
+  expect(await runWithTimeout(5000, "E", "fail", ["sh", "-c", "exit 1"])).toBe(1);
+
+  const log = readFileSync(join(s.dir, "heavy.log"), "utf8");
+  expect(log).toMatch(/END\s+D \| slow \| timeout\n/);
+  expect(log).toMatch(/END\s+E \| fail \| exit 1\n/);
+  expect(statusOf(s)).toBe("free\n");
+});

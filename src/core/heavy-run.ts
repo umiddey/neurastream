@@ -28,6 +28,11 @@ function isReentrant(lockPath: string): boolean {
 	return raw.split(path.delimiter).some((entry) => entry.length > 0 && canonicalPath(entry) === target);
 }
 
+function isTimedOut(r: ReturnType<typeof spawnSync>, timeout?: number): boolean {
+	if (timeout === undefined || r.status !== null) return false;
+	return (r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT" || r.signal !== null;
+}
+
 /**
  * Run a command under the serialized heavy-run lock, or bypass locking on canonical-path re-entrancy.
  *
@@ -59,7 +64,7 @@ export function heavyRun(args: string[], cfg: Config, opts?: { cwd?: string; tim
 	if (!held) {
 		if (isReentrant(lockPath)) {
 			const r = spawnSync(cmdArgs[0]!, cmdArgs.slice(1), { stdio: "inherit", cwd: opts?.cwd, timeout: opts?.timeout });
-			return r.status ?? 1;
+			return isTimedOut(r, opts?.timeout) ? 124 : (r.status ?? 1);
 		}
 		process.stderr.write(`[heavy-run] waiting — busy: ${ownerName(owner)}\n`);
 		try {
@@ -78,9 +83,10 @@ export function heavyRun(args: string[], cfg: Config, opts?: { cwd?: string; tim
 		const prev = process.env.NEURASTREAM_HEAVY_LOCK;
 		const env = { ...process.env, NEURASTREAM_HEAVY_LOCK: prev ? `${prev}${path.delimiter}${canon}` : canon };
 		const r = spawnSync(cmdArgs[0]!, cmdArgs.slice(1), { stdio: "inherit", cwd: opts?.cwd, timeout: opts?.timeout, env });
-		const rc = r.status ?? 1;
+		const timedOut = isTimedOut(r, opts?.timeout);
+		const rc = timedOut ? 124 : (r.status ?? 1);
 		const end = spawnSync("date", ["+%F %T"], { encoding: "utf8" }).stdout?.trim() ?? "";
-		appendFileSync(log, `${end} END   ${who} | ${what} | exit ${rc}\n`);
+		appendFileSync(log, `${end} END   ${who} | ${what} | ${timedOut ? "timeout" : `exit ${rc}`}\n`);
 		writeFileSync(owner, "");
 		return rc;
 	} finally {
