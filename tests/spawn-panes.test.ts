@@ -8,7 +8,7 @@ import { join } from "node:path";
 import type { Config } from "../src/core/config.ts";
 import type { RunnerAgentInfo } from "../src/core/runner.ts";
 import { readPlanReviews, recordReviewSpawn } from "../src/core/guards/review.ts";
-import { readSweepPanes, recordSweepPane, SWEEP_ENDED_GRACE_MS, sweepDoneSpawns, sweepPanesFile, type SweepSeams } from "../src/core/spawn-panes.ts";
+import { readSweepPanes, recordSweepPane, removeSweepPane, SWEEP_ENDED_GRACE_MS, sweepDoneSpawns, sweepPanesFile, type SweepSeams } from "../src/core/spawn-panes.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "ns-spawn-panes-"));
 afterAll(() => rmSync(TMP, { recursive: true, force: true }));
@@ -50,6 +50,17 @@ test("recordSweepPane upserts under lock and drops a stale entry for a reused pa
 		"w2:p2": { name: "other", ts: 200 },
 		"w1:p1": { name: "new-name", ts: 300 },
 	});
+});
+
+test("removeSweepPane deletes one entry under the same lock and leaves the rest", () => {
+	const { cfg } = sandbox();
+	recordSweepPane(cfg, "w1:p1", "a", 100);
+	recordSweepPane(cfg, "w2:p2", "b", 200);
+	removeSweepPane(cfg, "w1:p1");
+	expect(readSweepPanes(cfg)).toEqual({ "w2:p2": { name: "b", ts: 200 } });
+	// an absent paneId is a no-op: the file keeps its other entries
+	removeSweepPane(cfg, "w9:p9");
+	expect(readSweepPanes(cfg)).toEqual({ "w2:p2": { name: "b", ts: 200 } });
 });
 
 test("a corrupt or malformed allow-list file reads as {}", () => {

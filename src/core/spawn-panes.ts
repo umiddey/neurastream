@@ -70,6 +70,21 @@ export function recordSweepPane(cfg: Config, paneId: string, name: string, now: 
 	});
 }
 
+/**
+ * Deletes one entry under the same queue_state lock: a `--no-wait` pane whose pick-up was never
+ * confirmed is never the sweep's to close, so the spawner takes its own record back out. An
+ * absent paneId is a no-op.
+ */
+export function removeSweepPane(cfg: Config, paneId: string): void {
+	const file = sweepPanesFile(cfg);
+	withFileLock(`${file}.lock`, () => {
+		const panes = readSweepPanes(cfg);
+		if (!(paneId in panes)) return;
+		delete panes[paneId];
+		writeAtomicSync(file, `${JSON.stringify(panes, null, 2)}\n`);
+	});
+}
+
 /** Predicate returning true when a pane whose turn ended is still running its own background work. */
 export type HelperBusyCheck = (row: Pick<RunnerAgentInfo, "kind" | "paneId">) => Promise<boolean>;
 

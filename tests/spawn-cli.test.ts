@@ -613,7 +613,8 @@ test("neurastream spawn: --no-wait leaves pane open; blocked state exits 1", asy
 	);
 	expect(asyncCode).toBe(0);
 	// Two SUBMIT_WAIT_MS waits follow every --no-wait send; the mock has no sendKeys and never
-	// picks up, so the pane is never recorded — it stays open exactly as before the sweep existed.
+	// picks up. The pane was recorded the moment it existed and the no-pickup removal takes the
+	// entry back out: the end state is an empty sweep file, and only a hand can stop the pane.
 	expect(asyncRun.calls.map((c) => c.op)).toEqual(["start", "send", "wait", "wait"]);
 	expect(readSweepPanes(cfgAsync)).toEqual({});
 
@@ -762,6 +763,39 @@ test("neurastream spawn: an unsent --no-wait brief gets exactly one Enter and th
 	expect(calls.map((c) => c.op)).toEqual(["start", "send", "wait", "sendKeys", "wait"]);
 	expect(calls[3]!.arg).toEqual({ target: expect.anything(), keys: "Enter" });
 	expect(readSweepPanes(cfg)).toEqual({ "w1:p42": { name: "omp-coder", ts: expect.any(Number), run: expect.any(Number) } });
+});
+
+test("neurastream spawn: --no-wait records the pane as soon as it exists, before pick-up confirm", async () => {
+	const cfg = setupSandbox();
+	const base = fakeRunner({ waitStates: ["idle"] });
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	let first = true;
+	const runner: AgentRunner = {
+		...base.runner,
+		async wait(target, waitOpts) {
+			if (first) {
+				first = false;
+				entered.resolve(); // the pick-up confirm is now hanging, like a dead herdr
+				await release.promise;
+			}
+			return base.runner.wait(target, waitOpts);
+		},
+	};
+	const pending = runSpawn(["--agent", "omp-coder", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1", "--no-wait", "--json"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: () => {},
+		err: () => {},
+	});
+	await entered.promise;
+	// While the pick-up confirm still hangs, the sweep file already carries the pane: a spawner
+	// killed here leaves a record the sweep can close, never an orphan pane.
+	expect(readSweepPanes(cfg)).toEqual({ "w1:p42": { name: "omp-coder", ts: expect.any(Number), run: expect.any(Number) } });
+	release.resolve();
+	expect(await pending).toBe(0);
+	// never picked up: the record is removed again, the end state stays an empty allow-list
+	expect(readSweepPanes(cfg)).toEqual({});
 });
 
 test("neurastream spawn: a helper that never picks up gets one Enter, records nothing, still exits 0", async () => {
