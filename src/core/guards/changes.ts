@@ -11,7 +11,7 @@ import { currentPlanner, currentTier } from "../autonomy.ts";
 import type { Config } from "../config.ts";
 import { withFileLock, writeAtomicSync } from "../file-lock.ts";
 import { notifyProtectedPaths } from "../notify.ts";
-import { activePlans, expandHome, guardCodePaths, isOrchestrationPath, type Plan, packagePaths, planAt, planCovers, protectedHit as queueProtectedHit, protectedPaths } from "../queue/lib.ts";
+import { activePlans, expandHome, guardCodePaths, isOrchestrationPath, type Plan, packagePaths, pathArgs, planAt, planCovers, protectedHit as queueProtectedHit, protectedPaths, shellWriteTargets, touchedPaths } from "../queue/lib.ts";
 import { PLACEHOLDER } from "../secret-redact.ts";
 import { actionsRules, globMatch } from "../trace-actions.ts";
 import { checkWrite } from "../write-check.ts";
@@ -68,6 +68,8 @@ export interface Snapshot {
 	files: Record<string, Fact>;
 	/** Calls the agent made before this one: the cap count the post-tool judge checks against. */
 	calls: number;
+	/** The call's own targeted paths, resolved at save time (the result hook may carry no input). */
+	targets?: string[];
 	taken: boolean;
 }
 
@@ -680,6 +682,19 @@ function namedTarget(input: Record<string, unknown>, cwd: string): string[] {
 	return typeof raw === "string" && raw !== "" && !raw.includes("://") ? [resolve(cwd, raw)] : [];
 }
 
+/**
+ * The paths one call names as its own write targets: the named target plus the input-derived
+ * writes the pre-tool check computes (queue/lib `touchedPaths` / `shellWriteTargets`). A shell
+ * call with no literal write target names none — its named-entry changes are then treated as a
+ * concurrent writer's and rebased, never refused and restored (the stated tradeoff for indirect
+ * writes; plan 20261215_1355).
+ */
+function targetedPaths(tool: string, input: Record<string, unknown>, cwd: string, cfg: Config): string[] {
+	const named = namedTarget(input, cwd);
+	const writes = cfg.guards.write_tools.includes(tool) ? touchedPaths(tool, pathArgs(input), cwd) : shellWriteTargets(tool, input, cwd, cfg.paths);
+	return [...new Set([...named, ...writes])];
+}
+
 /** The roots and copy set of one call: the cwd and the bound plans' `Worktree:` dirs; bound plans first, then guard code, then the other indexed plans, then the call's own target. */
 function scopeOf(who: Who, cwd: string, cfg: Config, input: Record<string, unknown>, store: string): Scope {
 	const bound = helperPlan(who.agentId, readStaffingEntries(cfg.paths))?.plans ?? [];
@@ -700,7 +715,9 @@ function scopeOf(who: Who, cwd: string, cfg: Config, input: Record<string, unkno
 export function saveCall(stateDir: string, who: Who, callId: string | undefined, tool: string, input: Record<string, unknown>, cwd: string, cfg: Config, calls: number, now = Date.now()): void {
 	if (tool === "task" || cfg.guards.skip_tools.includes(tool) || cfg.guards.read_tools.includes(tool)) return;
 	const key = callKey(tool, callId, input);
-	saveSnapshot(stateDir, takeSnapshot(who.agentId, key, scopeOf(who, cwd, cfg, input, storeRoot(stateDir)), now, calls), now);
+	const snap = takeSnapshot(who.agentId, key, scopeOf(who, cwd, cfg, input, storeRoot(stateDir)), now, calls);
+	snap.targets = targetedPaths(tool, input, cwd, cfg);
+	saveSnapshot(stateDir, snap, now);
 }
 
 function textOf(path: string): string | null {
@@ -722,13 +739,27 @@ export function postTool(stateDir: string, who: Who, callId: string | undefined,
 	const unjudged: Unjudged[] = [];
 	const changes = diffSnapshot(snap, scope, unjudged);
 	for (const u of unjudged) log(cfg.paths.guard_log, u.why === "git failed" ? `BLOCK tool=${tool} unjudged: ${u.top} git failed rule=tool.unjudged` : `unjudged: ${u.top} ${u.why}`);
-	const { refused, out } = judge(changes, snap, cfg, who, { tool, input, cwd }, failed);
+	// A call is judged on the changes it could have made: its targeted paths, plus everything
+	// outside the snapshot's named entries (its worktree roots, dirty and untracked). A change on
+	// a named entry the call did not target — an indexed plan or guard code another process wrote
+	// while this call ran — is a concurrent writer's: it is rebased onto the caller's stored
+	// baseline, never refused and restored as the caller's (plan 20261215_1355).
+	// the save-time targets: the result hook's input can be empty (callId-keyed calls)
+	const targeted = new Set(snap.targets ?? targetedPaths(tool, input, cwd, cfg));
+	const own: Change[] = [];
+	const foreign: Change[] = [];
+	// a named entry is the entry itself or any file under a "/"-suffixed dir entry
+	for (const c of changes)
+		(pathsOf(c).every((p) => snap.named.some((n) => p === n || (n.endsWith("/") && p.startsWith(n))) && !targeted.has(p)) ? foreign : own).push(c);
+	const { refused, out } = judge(own, snap, cfg, who, { tool, input, cwd }, failed);
 	for (const u of unjudged) if (u.why === "git failed") out.reasons.push(`post-tool: git could not list ${u.top}; this call's changes there were not judged and nothing there was put back. Run git status in ${u.top}. [rule tool.unjudged]`);
 	const applied = applyChangeDecision(snap, scope, refused, ownInputText(input));
 	for (const a of applied) if (a.action === "not restored") out.reasons.push(`${a.path} could not be put back; the change stays`);
 	dropSaved(stateDir, who.agentId, key, snap.id);
-	const allowed = changes.filter((c) => !refused.includes(c));
-	rebasePending(stateDir, who.agentId, allowed, new Set(out.planEdits.map((p) => p.path)));
+	const allowed = own.filter((c) => !refused.includes(c));
+	// The foreign paths go to the cross-agent branch too: another agent's pending entry whose
+	// baseline still matches `c.before` starts from the concurrent writer's after state.
+	rebasePending(stateDir, who.agentId, [...allowed, ...foreign], new Set([...out.planEdits.map((p) => p.path), ...foreign.flatMap(pathsOf)]));
 	return { ...out, allowed };
 }
 
