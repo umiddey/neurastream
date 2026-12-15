@@ -899,6 +899,7 @@ test("a review spawn's bash runs only review.shell_allow commands, single-line a
 		"git log --graph <(git diff)",
 		"sed -n 'e cp a b' x",
 		"rg --pre sh x",
+		"rg --hostname-bin=sh x",
 		"git grep -O x",
 		"git log --output=f",
 		"git -c core.pager=sh log",
@@ -916,7 +917,7 @@ test("a review spawn's bash runs only review.shell_allow commands, single-line a
 		expect(`${command}: ${d.allow}`).toBe(`${command}: false`);
 		expect(d.reason).toMatch(/review spawn/);
 	}
-	for (const command of ["git show origin/main:x | head", "wc -w x", "cat src/a.ts", "git status --short"]) {
+	for (const command of ["git show origin/main:x | head", "wc -w x", "cat src/a.ts", "git status --short", "rg -n needle src"]) {
 		const d = revShell(command);
 		expect(`${command}: ${d.allow}`).toBe(`${command}: true`);
 	}
