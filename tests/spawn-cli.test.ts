@@ -1047,3 +1047,58 @@ autonomy:
 	expect(clean?.isError).toBeUndefined();
 	expect(readFileSync(PLAN, "utf8")).toBe(withPlanner);
 });
+
+test("P19: spawn refusal advice lints the actual brief, not the named plan (--brief and --brief-file)", async () => {
+	const cfg = setupSandbox(`spawn:
+  profiles:
+    omp-coder:
+      harness: omp
+      runner: herdr
+      model: zai/glm-5
+`);
+	const { runner } = fakeRunner({ readOutput: "ok" });
+	const validBrief = `Implement ${PLAN} without naming a phase.\nNever push.\nStop and report within ~100 calls.\n`;
+	const briefFile = join(TMP, "p19-valid-brief.txt");
+	writeFileSync(briefFile, validBrief);
+
+	// 1) Valid brief with both markers + primary phase refusal -> no plan-path never-push / call-budget advice
+	for (const argv of [
+		["--agent", "omp-coder", "--plan", PLAN, "--cwd", TOY, "--brief-file", briefFile],
+		["--agent", "omp-coder", "--plan", PLAN, "--cwd", TOY, "--brief", validBrief],
+	]) {
+		const out: string[] = [];
+		const err: string[] = [];
+		const code = await runSpawn(argv, { loadConfig: () => cfg, getRunner: () => runner, out: l => out.push(l), err: l => err.push(l) });
+		expect(code).toBe(2);
+		const msg = [...out, ...err].join("\n");
+		expect(msg).toContain("unticked phase");
+		expect(msg).not.toContain(`${PLAN}: missing`);
+		expect(msg).not.toContain("never push");
+		expect(msg).not.toContain("call budget");
+	}
+
+	// 2) Brief missing both markers + primary refusal -> advice identifies "brief:", not the plan path
+	const badBrief = `Implement ${PLAN} without markers or phase.\n`;
+	const errBad: string[] = [];
+	const codeBad = await runSpawn(["--agent", "omp-coder", "--plan", PLAN, "--cwd", TOY, "--brief", badBrief], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: () => {},
+		err: l => errBad.push(l),
+	});
+	expect(codeBad).toBe(2);
+	const msgBad = errBad.join("\n");
+	expect(msgBad).toContain("brief: missing: 'never push' line");
+	expect(msgBad).toContain("brief: missing: call budget line");
+	expect(msgBad).not.toContain(`${PLAN}: missing`);
+
+	// 3) Allowed spawn with lint nits (markers omitted, valid P1 phase named) still passes (advice-only)
+	const nitBrief = `Implement P1 on ${PLAN}.\n`;
+	const codeOk = await runSpawn(["--agent", "omp-coder", "--plan", PLAN, "--cwd", TOY, "--brief", nitBrief, "--json"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: () => {},
+		err: () => {},
+	});
+	expect(codeOk).toBe(0);
+});

@@ -449,3 +449,37 @@ spawn:
 	expect(ompRev.code).toBe(0);
 	expect(ompRev.d.allow).toBe(true);
 });
+
+test("P19: task spawn refusal advice lints each task's own brief (not the plan or another task) and stays advice-only", () => {
+	fresh();
+	// 1) Refused task call (missing unticked phase): task a has markers, task b omits them; plan lacks markers.
+	const refused = guardCli("pre-tool", {
+		tool: "task",
+		input: {
+			context: `Shared context naming ${PLAN}.`,
+			tasks: [
+				{ agent: "toy-worker", name: "alpha", task: "Work without phase.\nNever push.\nStop and report within ~100 calls.\nAcceptance: test passes." },
+				{ agent: "toy-worker", name: "beta", task: "Work without phase or markers." },
+			],
+		},
+		runningJobs: [],
+	});
+	expect(refused.code).toBe(2);
+	expect(refused.d.allow).toBe(false);
+	expect(refused.d.reason).not.toContain(`${PLAN}: missing`);
+	expect(refused.d.reason).not.toContain("task alpha: missing:");
+	expect(refused.d.reason).toContain("task beta: missing: 'never push' line");
+	expect(refused.d.reason).toContain("task beta: missing: call budget line");
+
+	// 2) Allowed task call with lint nits (no markers, valid P1 phase) still passes.
+	const allowed = guardCli("pre-tool", {
+		tool: "task",
+		input: {
+			context: `Shared context naming ${PLAN}.`,
+			tasks: [{ agent: "toy-worker", name: "gamma", task: "Implement P1." }],
+		},
+		runningJobs: [],
+	});
+	expect(allowed.code).toBe(0);
+	expect(allowed.d.allow).toBe(true);
+});

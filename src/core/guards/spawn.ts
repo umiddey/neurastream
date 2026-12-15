@@ -4,7 +4,7 @@ import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { Decision, RunSource, SpawnEvent } from "../adapter.ts";
 import { currentPlanner, currentTier } from "../autonomy.ts";
-import { lint } from "../brief-lint.ts";
+import { lintText } from "../brief-lint.ts";
 import { heldByOther, type ClaimStore } from "../claims.ts";
 import { nowSec, strftime } from "../clock.ts";
 import type { Config } from "../config.ts";
@@ -265,13 +265,17 @@ function ledgerCapProblem(agent: string, runningJobs: readonly string[] | undefi
  * already-refused spawn — alone they never refuse: real plans carry lint nits, and a full provider
  * is the prefer order's to weigh, not a gate of its own.
  */
-function spawnVerdict(agent: string, problems: string[], lintFiles: string[], runningJobs: readonly string[] | undefined, cfg: Config): string | null {
+function spawnVerdict(
+	agent: string,
+	problems: string[],
+	briefs: readonly { label: string; text: string }[],
+	runningJobs: readonly string[] | undefined,
+	cfg: Config,
+): string | null {
 	if (!problems.length) return null;
 	const advice: string[] = [];
-	for (const f of new Set(lintFiles)) {
-		try {
-			for (const e of lint(f, cfg).errs) advice.push(`${f}: ${e}`);
-		} catch {} // an unreadable plan's refusal is planGate's to name
+	for (const b of briefs) {
+		for (const e of lintText(b.text, cfg).errs) advice.push(`${b.label}: ${e}`);
 	}
 	const cap = ledgerCapProblem(agent, runningJobs, cfg);
 	if (cap) advice.push(cap);
@@ -625,10 +629,16 @@ export function spawnProblem(
 	if (gate) problems.push(gate);
 	const inc = incidentSpawnProblem("spawn", JSON.stringify(input), files, cfg);
 	if (inc) problems.push(inc);
+	const taskBriefs = tasks.length
+		? tasks.map((t, i) => ({
+			label: `task ${String(t?.name ?? t?.agent ?? i + 1)}`,
+			text: [context, String(t?.task ?? "")].filter(Boolean).join("\n"),
+		}))
+		: [{ label: "brief", text: context }];
 	const verdict = spawnVerdict(
 		String((tasks[0] && (tasks[0].name ?? tasks[0].agent)) ?? "task"),
 		problems,
-		files.length ? files : briefPlans(joined, cfg).map(p => p.file),
+		taskBriefs,
 		runningJobs,
 		cfg,
 	);
@@ -777,7 +787,7 @@ function checkSpawnRules(e: SpawnEvent, cfg: Config, runner: CommandRunner = def
 	if (out) problems.push(`${e.agent}: ${out}`);
 	const pick = preferProblem(e.agent, e.brief, e.runningJobs, cfg);
 	if (pick) problems.push(`${e.agent}: ${pick}`);
-	const verdict = spawnVerdict(e.agent, problems, named.length ? named : briefPlans(e.brief, cfg).map(p => p.file), e.runningJobs, cfg);
+	const verdict = spawnVerdict(e.agent, problems, [{ label: "brief", text: e.brief }], e.runningJobs, cfg);
 	if (verdict) {
 		for (const p of problems) {
 			if (p === role.problem) log(cfg.paths.plan_guard_log, `BLOCK ${e.agent} ${e.name ?? "(unnamed)"} review spawn: ${p} rule=spawn.verdict`);
