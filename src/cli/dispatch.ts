@@ -219,6 +219,14 @@ export async function run(cmd: string, args: string[]): Promise<number> {
 		} catch {} // a broken config is doctor's own report; the adapter doctor names it
 		const rc = getAdapter(cfg).doctor();
 		if (!cfg) return rc;
+		const unprofiled = [...new Set([...cfg.review.agents, ...cfg.ledger.prefer])].filter(name => !cfg.spawn.profiles[name]);
+		if (unprofiled.length > 0) {
+			const example = unprofiled[0]!;
+			console.log(
+				`notice: spawn.profiles missing for ${unprofiled.join(", ")} (falls back to default runner/harness); add to ${configFile()}:\n` +
+					`spawn:\n  profiles:\n    ${example}:\n      harness: <harness>\n      fallback_harness: <harness>\n      runner: <runner>\n      model: <model>\n      provider: <provider>\n      role: <implementer|planner|reviewer>`,
+			);
+		}
 		let hookFail = false;
 		const seen = new Set<string>([getAdapter(cfg).name]);
 		for (const profile of Object.values(cfg.spawn.profiles)) {

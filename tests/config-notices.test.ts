@@ -85,3 +85,26 @@ test("doctor prints both legacy notices", () => {
 	expect(r.stdout).toContain(`config "glm:" is now "quota:"; rename it in ${file}`);
 	expect(r.stdout).toContain(`config "pm:" was removed; delete it from ${file}`);
 });
+
+test("P10: doctor prints one notice for profile-less spawnable names and stays silent when all are profiled", () => {
+	const missing = configFile("review:\n  agents: [alice]\nledger:\n  prefer: [bob]\n");
+	const rMissing = spawnSync(process.execPath, [join(REPO, "src/cli/main.ts"), "doctor"], {
+		encoding: "utf8",
+		env: { ...process.env, HOME: missing.home, QUEUE_AGENT: "", QUEUE_INDEX: "", QUEUE_BLOCKERS: "", QUEUE_STATE: "", QUEUE_SUBAGENTS: "", QUEUE_CANCELLED: "", QUEUE_UNLOCK: "" },
+	});
+	expect(rMissing.stdout).toContain("spawn.profiles");
+	expect(rMissing.stdout).toContain("alice");
+	expect(rMissing.stdout).toContain("bob");
+	for (const key of ["harness:", "fallback_harness:", "runner:", "model:", "provider:", "role:"]) {
+		expect(rMissing.stdout).toContain(key);
+	}
+
+	const profiled = configFile(
+		"review:\n  agents: [alice]\nledger:\n  prefer: [bob]\nspawn:\n  profiles:\n    alice:\n      harness: omp\n    bob:\n      harness: omp\n",
+	);
+	const rOk = spawnSync(process.execPath, [join(REPO, "src/cli/main.ts"), "doctor"], {
+		encoding: "utf8",
+		env: { ...process.env, HOME: profiled.home, QUEUE_AGENT: "", QUEUE_INDEX: "", QUEUE_BLOCKERS: "", QUEUE_STATE: "", QUEUE_SUBAGENTS: "", QUEUE_CANCELLED: "", QUEUE_UNLOCK: "" },
+	});
+	expect(rOk.stdout).not.toContain("spawn.profiles missing");
+});
