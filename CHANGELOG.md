@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.77
+
+### Fixed
+
+- `agent-score accept <name>` no longer refuses a spawn that failed over (`spawn: X hit rate limit; failing over to Y`). The rate-limited first attempt kept its own `oc-runs.jsonl` row under the same name, so two attempts matched and the accept was refused as ambiguous ("no run named …") unless `--start` picked one. `spawn` now marks that attempt's row `failedOver: true`, and scoring never credits it.
+
 ## 0.3.76
 
 ### Fixed

@@ -586,6 +586,8 @@ test("runSpawn detects rate limits on idle/done and blocked/error outputs, close
 	const anthropicRec = readOut(sb.cfg).findLast((r) => r.provider === "anthropic");
 	expect(anthropicRec?.source).toBe("spawn-rate-limit");
 	expect(anthropicRec?.until).toBe(Date.UTC(2025, 11, 1, 13, 0, 0) / 1000);
+	const ocRows = readFileSync(join(sb.cfg.paths.score_state, "oc-runs.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
+	expect(ocRows.map((r) => [r.agent, r.failedOver === true])).toEqual([["haiku", true], ["gemini", false]]);
 
 	// Scenario 2: `glm` returns `blocked` with unquoted new pattern ("quota_exhausted") -> records 30-min cooldown, closes pane, fails over to `gemini`
 	writeFileSync(sb.planFile, `${PLAN_BODY}- 2026-11-29 00:15 Main: failover 1 done.\n`);

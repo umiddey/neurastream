@@ -41,7 +41,7 @@ export function appendRunRow(cfg: Config, row: { agent: string; model: string; p
  * original line when it does not parse. No-op when the row is missing or already has `end` —
  * two Mains' sweeps can both see a pane go.
  */
-export function endRunRow(cfg: Config, agent: string, start: number, fields: { exit: number; final: boolean; tail?: string }): void {
+export function endRunRow(cfg: Config, agent: string, start: number, fields: { exit: number; final: boolean; tail?: string; failedOver?: boolean }): void {
 	const log = join(cfg.paths.score_state, "oc-runs.jsonl");
 	withFileLock(`${log}.lock`, () => {
 		const lines = readFileSync(log, "utf8").split("\n").filter(l => l.trim());
@@ -60,6 +60,7 @@ export function endRunRow(cfg: Config, agent: string, start: number, fields: { e
 		rec.exit = fields.exit;
 		rec.final = fields.final;
 		if (fields.tail !== undefined) rec.tail = fields.tail;
+		if (fields.failedOver) rec.failedOver = true;
 		const finished = pyDumps(rec);
 		writeAtomicSync(
 			log,

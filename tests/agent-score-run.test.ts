@@ -133,3 +133,21 @@ test("an opencode-only agent is accepted and the event keeps its model", () => {
 	expect(r.code).toBe(0);
 	expect(events(h)[0]!.model).toBe("opencode/big-pickle");
 });
+
+test("a rate-limit failover attempt under the same name never takes the accept: the agent it failed over to does", () => {
+	const h = home();
+	const dir = join(h, ".local/state/agent-score");
+	mkdirSync(dir, { recursive: true });
+	const start = Date.now() / 1000 - 100;
+	const row = (model: string, launchStart: number, extra: Record<string, unknown>) =>
+		JSON.stringify({ agent: "Impl6", model, plan: "", start: launchStart, launchStart, phase: "P1", role: "implementer", ...extra });
+	writeFileSync(
+		join(dir, "oc-runs.jsonl"),
+		`${row("openai-codex/sol", start, { end: start + 10, exit: 1, final: false, failedOver: true })}\n${row("gemini-4", start + 11, {})}\n`,
+	);
+	const { repo, sha } = commit(h);
+	const r = run(h, ["accept", "Impl6", "--plan", plan(h), "--phase", "P1", "--commits", sha, "--repo", repo, "--branch", "main"]);
+	expect(r.stderr).toBe("");
+	expect(r.code).toBe(0);
+	expect(events(h)[0]).toMatchObject({ model: "gemini-4", launchStart: start + 11 });
+});

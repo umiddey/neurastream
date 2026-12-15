@@ -652,7 +652,8 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 		let waitingOnHelper = false;
 		let run: number | undefined;
 		let launchStart: number;
-		let outcome: { exit: number; final: boolean } = { exit: 1, final: false };
+		// failedOver: this attempt hit a rate limit and its name moved to the next agent; it did no work.
+		let outcome: { exit: number; final: boolean; failedOver?: boolean } = { exit: 1, final: false };
 		let sweepOwnsPane = false;
 		const handoffPaneToSweep = (detail: string): void => {
 			if (!handle) return;
@@ -777,6 +778,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 					keepPane = false;
 					deps.err(`spawn: ${resolvedProfile.agent} hit rate limit; failing over to ${nextAgent}`);
 					failoverFrom = resolvedProfile.agent;
+					outcome = { exit: 1, final: false, failedOver: true };
 					currentAgent = nextAgent;
 					continue;
 				}
@@ -836,6 +838,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 					keepPane = false;
 					deps.err(`spawn: ${profile.agent} hit rate limit; failing over to ${nextAgent}`);
 					failoverFrom = profile.agent;
+					outcome = { exit: 1, final: false, failedOver: true };
 					currentAgent = nextAgent;
 					continue;
 				}
