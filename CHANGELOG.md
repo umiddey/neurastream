@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.75
+
+### Fixed
+
+- A reviewer's multi-line `PLAN REVIEW: PASS` entry written through a hashline edit (every body line starts with `+`) now counts as the reviewer's own entry. Before, the guard could not find the entry in the edit's text, so the verdict was not recorded at edit time and the end-of-run check turned the PASS into a FAIL ("PASS reached … with no edit hook"). The same change lets the Findings-line and restore checks see such entries.
+
 ## 0.3.74
 
 ### Fixed
