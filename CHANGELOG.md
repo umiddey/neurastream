@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.3.69
+
+### Added
+
+- Concurrent implementer spawns warn about shared write paths or fresh mapped interface dependencies in the same repository. Warnings show both plans and a suggested order; they do not refuse the launch or replace pending-work proof. Named CLI launches show warnings on stderr, including JSON mode.
+- Queue readiness: dependency snapshots with cycle diagnostics, readiness metrics in the queue summary and owner UI, and implementation spawns refused while a plan's prerequisites are still open.
+- Outcome costs: Results chains and cost attribution keyed by repo and plan stem, retries kept as distinct attempts, absent prices shown as absent instead of zero, close dates separated from retained history, and one incomplete-reason list shared by the CLI and the Results tab.
 
 ### Fixed
 
@@ -30,7 +36,6 @@
 
 ### Fixed
 
-- Concurrent implementer spawns warn about shared write paths or fresh mapped interface dependencies in the same repository. Warnings show both plans and a suggested order; they do not refuse the launch or replace pending-work proof. Named CLI launches show warnings on stderr, including JSON mode.
 - After a rollover, the relaunched Main gets its rules through `--append-system-prompt` at the harness spawn (merged with the owner's own append prompt), so the handoff is no longer left unsent in the chat box.
 - An idle Main with open plans and no live helper, job or pending message is woken from the `queue.auto_close_min` tick, at most `guards.idle_stops` times until real Main activity; never after the stop valve opened (`Decision.valveOpened`).
 
