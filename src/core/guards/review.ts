@@ -13,7 +13,7 @@ import { reviewHash } from "../plan-approval.ts";
 import * as q from "../queue/lib.ts";
 import { actionsRules, globMatch } from "../trace-actions.ts";
 import { unlandedRows } from "../wip-check.ts";
-import { findingsValue, helperPlan, type HelperPlan, log, newProgressEntries, ownNewEntries, progressEntries, readStaffingEntries, type Spawner } from "./state.ts";
+import { helperPlan, type HelperPlan, log, newProgressEntries, ownNewEntries, progressEntries, readStaffingEntries, type Spawner } from "./state.ts";
 
 // --- plan review gate state (plan 20261028_1600): the open-MR cache beside the edit window ---
 
@@ -151,7 +151,7 @@ function recordReviewsUnlocked(e: PlanEditEvent, cfg: Config, spawns: Record<str
 					? { verdict: "FAIL", hash: spawn.hash, finding: "plan changed during review", at, by: name }
 					: backstop && pass
 						? { verdict: "FAIL", hash: spawn.hash, finding: `PASS reached ${e.path} with no edit hook; re-review`, at, by: name }
-						: { verdict: pass ? "PASS" : "FAIL", hash: spawn.hash, finding: findingsValue(block) ?? "", at, by: name };
+						: { verdict: pass ? "PASS" : "FAIL", hash: spawn.hash, finding: q.findingsValue(block) ?? "", at, by: name };
 			// A CODE REVIEW record covers only the phases the verdict names before its Findings line: a phase in the Findings text ("see P2") is a reference, not coverage; an entry without a Findings line covers nothing.
 			if (kind === "CODE") {
 				const head = block.slice(0, Math.max(block.indexOf("Findings:"), 0));

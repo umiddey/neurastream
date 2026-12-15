@@ -26,7 +26,7 @@ import { fileClaimStore, type ClaimStore } from "../../core/claims.ts";
 import { nowSec } from "../../core/clock.ts";
 import { configFile, loadConfig, reloadingConfig, type Config } from "../../core/config.ts";
 import { tryLock, type HeldLock } from "../../core/file-lock.ts";
-import { checkInject, checkStop, checkTool, findingsValue, liveSubagents, mainId, mainStateDir, newProgressEntries, planReadNote, recordMainResult, rekeySpawnFile, resetMainCalls, reviewSpawnEnd, STOP_PLAN_OFFER_REFUSAL } from "../../core/guards.ts";
+import { checkInject, checkStop, checkTool, liveSubagents, mainId, mainStateDir, newProgressEntries, planReadNote, recordMainResult, rekeySpawnFile, resetMainCalls, reviewSpawnEnd, STOP_PLAN_OFFER_REFUSAL } from "../../core/guards.ts";
 import { runDetectors, type DetectorInput } from "../../core/incident-detectors.ts";
 import { appendOwnerAnswer } from "../../core/incidents.ts";
 import { mainDetectors } from "../../core/main-start.ts";
@@ -127,7 +127,7 @@ function subActionDetectors(cfg: Config, ctx: unknown, planFile: string, before:
 		const events = parseTraceFile(sessionFile, runIdOf(sessionFile));
 		const rules = actionsRules(cfg);
 		const input: DetectorInput = { actions: suspiciousActions(events, rules) };
-		if (/^none\.?$/i.test(findingsValue(entries[0]!) ?? "")) {
+		if (/^none\.?$/i.test(q.findingsValue(entries[0]!) ?? "")) {
 			// The plan's repo spelled like its owned_repos entry: a checkout named "pm-mr196" is "pm",
 			// so the run's reads of its own repo never count as another product's.
 			const repoDir = q.planRepo(planFile);

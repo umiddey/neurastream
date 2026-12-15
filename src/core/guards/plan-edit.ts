@@ -38,7 +38,6 @@ import { plannerBody, spawnNames } from "./planner.ts";
 import { codeReviewProblem, recordReviews, REVIEW_LINE, REVIEW_LOOKALIKE } from "./review.ts";
 import {
 	ALLOW,
-	findingsValue,
 	helperPlan,
 	heldProblem,
 	log,
@@ -169,7 +168,7 @@ export function checkPlanEdit(e: PlanEditEvent, cfg: Config, graph: ReuseGraph =
 			restore: { path: e.path, text: restoreKeepingForeign(e.before, e.after, e.own) },
 		};
 	}
-	const missing = ownNewEntries(e.before, e.after, e.own).filter(b => !findingsValue(b));
+	const missing = ownNewEntries(e.before, e.after, e.own).filter(b => !q.findingsValue(b));
 	if (missing.length) {
 		log(cfg.paths.plan_guard_log, `RESTORE ${e.path} (no Findings line)`);
 		return {

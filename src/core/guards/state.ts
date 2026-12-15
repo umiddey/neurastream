@@ -702,5 +702,3 @@ export function restoreKeepingForeign(before: string, after: string, own?: strin
 	}
 	return out;
 }
-
-export { findingsValue } from "../queue/lib.ts";
