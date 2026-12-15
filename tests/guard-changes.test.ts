@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ToolEvent } from "../src/core/adapter";
 import { loadConfig } from "../src/core/config";
+import { plannerFile } from "../src/core/autonomy";
 import { applyChangeDecision, callKey, CAP_UNTRACKED, type CallCtx, changeRefusal, diffSnapshot, dropSaved, gcSnapshots, protectedHit, rawProtectedHit, rebasePending, saveSnapshot, takeSaved, takeSnapshot, type Change, type Scope, type Unjudged } from "../src/core/guards/changes";
 import type { HelperPlan } from "../src/core/guards/state";
 import { nowSec } from "../src/core/clock";
@@ -949,4 +950,63 @@ traces:
 		execFileSync("git", ["-C", repo, ...commit, "commit", "-qm", "notes"]);
 		return made;
 	}
+
+	test("P18: concurrent delegated planner body edit + Main Progress during a pending Main eval both survive without refusal", () => {
+		const { state, repo, cfg } = blockerSetup();
+		const plan = join(cfg.paths.agent_dir, "plans/20261212_0634_p4b_ground.md");
+		const base = readFileSync(plan, "utf8");
+		const withPlanner = `${base.replace("Worktree:", "Planner: PlannerGlm\nWorktree:").replace("- [ ] P1 do the thing — verify: `test -f notes.txt`", "- [ ] P1 do the thing — verify: `test -f notes.txt`\n- [ ] P2 planner added — verify: `test -f notes.txt`")}`;
+		writeFileSync(plan, base);
+		writeFileSync(plannerFile(cfg.paths), "delegated\n");
+		writeFileSync(join(cfg.paths.queue_state, "staffing.json"), JSON.stringify({ [plan]: { names: ["PlannerGlm"], at: 1, roles: { PlannerGlm: "planner" } } }));
+
+		// Order A: Main eval saved -> Main allowed Progress -> Planner body edit -> Main eval finishes
+		const evalInput = { code: "spawn()" };
+		saveCall(state, main, "p18-eval-a", "eval", evalInput, repo, cfg, 0);
+
+		const progLine = "- 2026-11-29 00:00 Main: parked\n  Findings: none\n";
+		const progInput = { path: plan, oldText: "## Progress\n", newText: `## Progress\n${progLine}` };
+		saveCall(state, main, "p18-prog-a", "edit", progInput, repo, cfg, 0);
+		writeFileSync(plan, base + progLine);
+		const jProgA = postTool(state, main, "p18-prog-a", "edit", progInput, repo, cfg, false);
+		expect(jProgA?.reasons).toEqual([]);
+
+		const plannerInput = { path: plan, content: withPlanner + progLine };
+		saveCall(state, { agent: "sub", agentId: "PlannerGlm" }, "p18-plan-a", "write", plannerInput, repo, cfg, 0);
+		writeFileSync(plan, withPlanner + progLine);
+		const jPlanA = postTool(state, { agent: "sub", agentId: "PlannerGlm" }, "p18-plan-a", "write", plannerInput, repo, cfg, false);
+		expect(jPlanA?.reasons).toEqual([]);
+
+		const jEvalA = postTool(state, main, "p18-eval-a", "eval", evalInput, repo, cfg, false);
+		expect(jEvalA?.reasons).toEqual([]);
+		expect(readFileSync(plan, "utf8")).toBe(withPlanner + progLine);
+
+		// Order B: Main eval saved -> Planner body edit -> Main allowed Progress -> Main eval finishes
+		writeFileSync(plan, base);
+		saveCall(state, main, "p18-eval-b", "eval", evalInput, repo, cfg, 0);
+
+		saveCall(state, { agent: "sub", agentId: "PlannerGlm" }, "p18-plan-b", "write", { path: plan, content: withPlanner }, repo, cfg, 0);
+		writeFileSync(plan, withPlanner);
+		expect(postTool(state, { agent: "sub", agentId: "PlannerGlm" }, "p18-plan-b", "write", { path: plan, content: withPlanner }, repo, cfg, false)?.reasons).toEqual([]);
+
+		saveCall(state, main, "p18-prog-b", "edit", progInput, repo, cfg, 0);
+		writeFileSync(plan, withPlanner + progLine);
+		expect(postTool(state, main, "p18-prog-b", "edit", progInput, repo, cfg, false)?.reasons).toEqual([]);
+
+		const jEvalB = postTool(state, main, "p18-eval-b", "eval", evalInput, repo, cfg, false);
+		expect(jEvalB?.reasons).toEqual([]);
+		expect(readFileSync(plan, "utf8")).toBe(withPlanner + progLine);
+
+		// Order C: Paired actual Main body rewrite still refuses, while retaining planner body and Main Progress
+		saveCall(state, main, "p18-eval-c", "eval", evalInput, repo, cfg, 0);
+		const withPlanner2 = withPlanner.replace("- [ ] P2 planner added\n", "- [ ] P2 planner added\n- [ ] P3 planner added\n");
+		saveCall(state, { agent: "sub", agentId: "PlannerGlm" }, "p18-plan-c", "write", { path: plan, content: withPlanner2 + progLine }, repo, cfg, 0);
+		writeFileSync(plan, withPlanner2 + progLine);
+		expect(postTool(state, { agent: "sub", agentId: "PlannerGlm" }, "p18-plan-c", "write", { path: plan, content: withPlanner2 + progLine }, repo, cfg, false)?.reasons).toEqual([]);
+
+		writeFileSync(plan, `${withPlanner2 + progLine}`.replace("- [ ] P1 do the thing", "- [ ] P1 main hijacked"));
+		const jEvalC = postTool(state, main, "p18-eval-c", "eval", evalInput, repo, cfg, false);
+		expect(jEvalC?.reasons.join("\n")).toContain("planner is delegated");
+		expect(readFileSync(plan, "utf8")).toBe(withPlanner2 + progLine);
+	});
 });

@@ -616,8 +616,17 @@ export function applyChangeDecision(snap: Taken, scope: Scope, refused: Change[]
 	return steps.map(({ path, step }) => ({ path, action: step ? step() : "not restored" }));
 }
 
-/** After a call: each untaken entry of the same agent that holds a changed file starts from that file's after state (its blob written first). Dir changes are not rebased. */
-export function rebasePending(stateDir: string, agent: string, allowed: Change[]): void {
+function sameFact(a: Fact | undefined, b: Fact): boolean {
+	if (!a || a.t !== b.t) return false;
+	if (a.t === "absent") return true;
+	if (a.t === "head" && b.t === "head") return a.head === b.head;
+	if (a.t === "blob" && b.t === "blob") return a.id === b.id;
+	if (a.t === "stat" && b.t === "stat") return a.key === b.key;
+	return false;
+}
+
+/** After a call: each untaken entry of the same agent (and any other agent's pending entry whose plan baseline still matches `c.before` for a verified plan edit) starts from that file's after state (its blob written first). Dir changes are not rebased. */
+export function rebasePending(stateDir: string, agent: string, allowed: Change[], foreignPlanPaths?: ReadonlySet<string>): void {
 	const moves = allowed.filter((c) => !c.path.endsWith("/"));
 	if (moves.length === 0) return;
 	locked(stateDir, () => {
@@ -631,9 +640,16 @@ export function rebasePending(stateDir: string, agent: string, allowed: Change[]
 			const list = readCall(file);
 			let touched = false;
 			for (const e of list) {
-				if (e.taken || e.agent !== agent) continue;
+				if (e.taken) continue;
+				const same = e.agent === agent;
 				for (const c of moves) {
-					if (!(c.path in e.files)) continue;
+					if (!same && !MAIN_PLAN_FILE.test(c.path) && !foreignPlanPaths?.has(c.path)) continue;
+					const cur = e.files[c.path];
+					if (same) {
+						if (!(c.path in e.files)) continue;
+					} else {
+						if (cur ? !sameFact(cur, c.before) : c.before.t !== "absent") continue;
+					}
 					e.files[c.path] = c.after;
 					touched = true;
 				}
@@ -712,7 +728,7 @@ export function postTool(stateDir: string, who: Who, callId: string | undefined,
 	for (const a of applied) if (a.action === "not restored") out.reasons.push(`${a.path} could not be put back; the change stays`);
 	dropSaved(stateDir, who.agentId, key, snap.id);
 	const allowed = changes.filter((c) => !refused.includes(c));
-	rebasePending(stateDir, who.agentId, allowed);
+	rebasePending(stateDir, who.agentId, allowed, new Set(out.planEdits.map((p) => p.path)));
 	return { ...out, allowed };
 }
 

@@ -13,6 +13,7 @@ import { parseMainArgs, runMain } from "../src/cli/commands.ts";
 import { helpText } from "../src/cli/dispatch.ts";
 import { runSpawn } from "../src/cli/spawn.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
+import { writeWindow } from "../src/core/guards.ts";
 import { readSweepPanes } from "../src/core/spawn-panes.ts";
 import { nowSec, strftime } from "../src/core/clock.ts";
 import type { AgentRunner, RunnerAgentInfo, SpawnHandle, SpawnLaunchSpec } from "../src/core/runner.ts";
@@ -934,4 +935,115 @@ test("runMain selects adapter from --harness or cfg.harness, forwards args, and 
 	expect(errors[0]).toContain('unknown harness "nope"');
 
 	expect(helpText()).toContain("neurastream main [--harness <omp|agy|claude|codex>] [args]");
+});
+
+test("P18: omp tool_result keeps original spawn result alongside post-tool refusal and passes clean concurrent planner edit", async () => {
+	const cfg = setupSandbox(`spawn:
+  profiles:
+    omp-coder:
+      harness: omp
+      runner: herdr
+      model: zai/glm-5
+`);
+	const { runner, calls } = fakeRunner({ readOutput: "P1 complete" });
+	const briefFile = join(TMP, "p18-brief.txt");
+	writeFileSync(briefFile, "Implement P1 for the toy plan.");
+
+	const handlers = new Map<string, (...args: unknown[]) => unknown>();
+	const host: ExtensionHost = {
+		on(event, cb) {
+			handlers.set(event, cb);
+		},
+		registerCommand() {},
+		sendUserMessage() {},
+		sendMessage() {},
+		appendEntry() {},
+	};
+	createOmpAdapter(host, cfg, () => cfg);
+	const toolCall = handlers.get("tool_call")!;
+	const toolResult = handlers.get("tool_result")!;
+	const mainCtx = { cwd: TOY, hasUI: false };
+
+	// 1) Successful spawn + real post-tool violation preserves original spawn result alongside refusal, runner starts once
+	writeWindow({ windowStart: Date.now(), used: ["w:1", "w:2", "w:3", "w:4", "w:5"], mainCalls: 0 }, cfg.paths);
+	const evalInput = { code: "spawn()" };
+	await toolCall({ toolName: "eval", toolCallId: "ev-refuse", input: evalInput }, mainCtx);
+	const code = await runSpawn(["--agent", "omp-coder", "--plan", PLAN, "--cwd", TOY, "--brief-file", briefFile, "--json"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: () => {},
+		err: () => {},
+	});
+	expect(code).toBe(0);
+	writeFileSync(join(TOY, "dirty.ts"), "export const x = 1;\n");
+	const refused = (await toolResult(
+		{
+			toolName: "eval",
+			toolCallId: "ev-refuse",
+			input: evalInput,
+			content: [{ type: "text", text: "Spawned omp-coder (w1:p42)" }],
+			isError: false,
+		},
+		mainCtx,
+	)) as { isError?: boolean; content?: { text?: string }[] } | undefined;
+	expect(refused?.isError).toBe(true);
+	const joined = (refused?.content ?? []).map((c) => c.text ?? "").join("\n");
+	expect(joined).toContain("Spawned omp-coder (w1:p42)");
+	expect(joined).toContain("post-tool refusal");
+	expect(joined).toContain("[rule main.edit-window]");
+	expect(calls.filter((c) => c.op === "start")).toHaveLength(1);
+
+	// 2) Clean concurrent delegated planner edit during Main eval: no error, planner edit survives
+	const cfg2 = setupSandbox(`review:
+  agents: []
+autonomy:
+  planner: delegated
+`);
+	const handlers2 = new Map<string, (...args: unknown[]) => unknown>();
+	const host2: ExtensionHost = {
+		on(event, cb) {
+			handlers2.set(event, cb);
+		},
+		registerCommand() {},
+		sendUserMessage() {},
+		sendMessage() {},
+		appendEntry() {},
+	};
+	createOmpAdapter(host2, cfg2, () => cfg2);
+	const toolCall2 = handlers2.get("tool_call")!;
+	const toolResult2 = handlers2.get("tool_result")!;
+	const planText = readFileSync(PLAN, "utf8");
+	const withPlanner = planText
+		.replace("Worktree: -", "Planner: PlannerGlm\nWorktree: -")
+		.replace("- [ ] P1 implement helper flow — verify: `bun test`", "- [ ] P1 implement helper flow — verify: `bun test`\n- [ ] P2 planner — verify: `bun test`");
+	writeFileSync(join(cfg2.paths.queue_state, "staffing.json"), JSON.stringify({ [PLAN]: { names: ["PlannerGlm"], at: 1, roles: { PlannerGlm: "planner" } } }));
+	await toolCall2({ toolName: "eval", toolCallId: "ev-clean", input: evalInput }, mainCtx);
+	const prevRole = process.env.NEURASTREAM_ROLE;
+	const prevId = process.env.NEURASTREAM_AGENT_ID;
+	process.env.NEURASTREAM_ROLE = "sub";
+	process.env.NEURASTREAM_AGENT_ID = "PlannerGlm";
+	try {
+		const plCall = (await toolCall2({ toolName: "write", toolCallId: "pl-1", input: { path: PLAN, content: withPlanner } }, { cwd: TOY, hasUI: false })) as { block?: boolean; reason?: string } | undefined;
+		expect(plCall?.block).toBeUndefined();
+		writeFileSync(PLAN, withPlanner);
+		const plRes = (await toolResult2({ toolName: "write", toolCallId: "pl-1", input: { path: PLAN, content: withPlanner }, content: [], isError: false }, { cwd: TOY, hasUI: false })) as { isError?: boolean; content?: { text?: string }[] } | undefined;
+		expect(plRes).toBeUndefined();
+	} finally {
+		if (prevRole === undefined) delete process.env.NEURASTREAM_ROLE;
+		else process.env.NEURASTREAM_ROLE = prevRole;
+		if (prevId === undefined) delete process.env.NEURASTREAM_AGENT_ID;
+		else process.env.NEURASTREAM_AGENT_ID = prevId;
+	}
+	const clean = (await toolResult2(
+		{
+			toolName: "eval",
+			toolCallId: "ev-clean",
+			input: evalInput,
+			content: [{ type: "text", text: "Spawned omp-coder (w1:p43)" }],
+			isError: false,
+		},
+		mainCtx,
+	)) as { isError?: boolean } | undefined;
+	expect(clean?.isError).toBeUndefined();
+	expect(readFileSync(PLAN, "utf8")).toBe(withPlanner);
 });

@@ -676,7 +676,14 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 		const judged = postTool(cfg.paths.queue_state, { agent: c.kind === "sub" ? "sub" : "main", agentId: c.id ?? "main" }, id || undefined, asString(e.toolName), asRecord(e.input), c.cwd ?? process.cwd(), cfg, e.isError === true);
 		if (judged) {
 			if (judged.reasons.length > 0) {
-				return { isError: true, content: [{ type: "text", text: judged.reasons.join("\n\n") }] };
+				const refusal = `post-tool refusal (original tool result preserved):\n${judged.reasons.join("\n\n")}`;
+				return {
+					isError: true,
+					content:
+						e.isError !== true && content.length > 0
+							? [...content, { type: "text", text: refusal }]
+							: [{ type: "text", text: judged.reasons.join("\n\n") }],
+				};
 			}
 			for (const r of judged.rewrites) {
 				try {
