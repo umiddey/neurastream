@@ -23,6 +23,7 @@ import {
 	num,
 	parseIsoSec,
 	parseJsonlRecords,
+	postToolHookStatus,
 	runAdapterDoctorCli,
 	runAdapterInstallCli,
 	runHookDoctorChecks,
@@ -589,6 +590,7 @@ export const codexAdapter: HarnessAdapter = {
 	launchMain: (args, cfg) => spawnHarnessMain("codex", args, cfg),
 	install: runCodexInstall,
 	doctor: runCodexDoctor,
+	reviewHookStatus: (cfg) => postToolHookStatus({ name: "codex", hooksFile: codexHooksFile(cfg.paths.home), postToolCmd: CODEX_POST_TOOL_CMD }),
 	subagentLaunchSpec: codexSubagentLaunchSpec,
 	handleHook: handleCodexHook,
 };

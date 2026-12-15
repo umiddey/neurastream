@@ -217,7 +217,24 @@ export async function run(cmd: string, args: string[]): Promise<number> {
 			if (was) console.warn(`warning: ${cfg.paths.queue_index} — was ${was}, set 0444 (the plan index is read-only on disk)`);
 			console.log(watchDoctorLine(watchHealth(cfg, Date.now())));
 		} catch {} // a broken config is doctor's own report; the adapter doctor names it
-		return getAdapter(cfg).doctor();
+		const rc = getAdapter(cfg).doctor();
+		if (!cfg) return rc;
+		let hookFail = false;
+		const seen = new Set<string>([getAdapter(cfg).name]);
+		for (const profile of Object.values(cfg.spawn.profiles)) {
+			for (const harness of [profile.harness, profile.fallback_harness]) {
+				if (!harness || seen.has(harness)) continue;
+				seen.add(harness);
+				try {
+					const status = getAdapter({ harness }).reviewHookStatus?.(cfg);
+					if (status && !status.ok) {
+						console.error(`FAIL: ${status.reason}`);
+						hookFail = true;
+					}
+				} catch {}
+			}
+		}
+		return hookFail ? 1 : rc;
 	}
 	if (cmd === "notify") return runNotify(args);
 	if (cmd === "redact") return runRedact(args);

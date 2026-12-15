@@ -3,7 +3,7 @@
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { allAdapters, getAdapter, helperBusy, type HarnessAdapter } from "../adapters/index.ts";
+import { allAdapters, getAdapter, helperBusy, reviewHookProblemForAgent, type HarnessAdapter } from "../adapters/index.ts";
 import { MultiRunSource } from "../core/adapter.ts";
 import { nowSec } from "../core/clock.ts";
 import { ConfigError, loadConfig, type Config } from "../core/config.ts";
@@ -581,8 +581,20 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 			runningJobs = undefined;
 		}
 	}
+	const reviewHookProblem = reviewHookProblemForAgent(parsed.agent, cfg, {
+		getAdapter: deps.getAdapter,
+		allAdapters: deps.allAdapters,
+		knownRunners: deps.knownRunners,
+	});
 	const decision = checkSpawn(
-		{ agent: parsed.agent, invocationKind: "task", brief, name: initialAgentId, runningJobs },
+		{
+			agent: parsed.agent,
+			invocationKind: "task",
+			brief,
+			name: initialAgentId,
+			runningJobs,
+			...(reviewHookProblem === undefined ? {} : { reviewHookProblem }),
+		},
 		cfg,
 		defaultRunner,
 		runSource,

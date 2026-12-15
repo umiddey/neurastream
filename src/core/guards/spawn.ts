@@ -764,6 +764,9 @@ function checkSpawnRules(e: SpawnEvent, cfg: Config, runner: CommandRunner = def
 	if (pendingWork) problems.push(pendingWork);
 	const role = reviewRole(e.name, named, e.brief, e.agent, cfg, "main");
 	if (role.problem) problems.push(role.problem);
+	if (e.reviewHookProblem && (role.plan !== null || named.some(f => isReviewSpawn(f, e.brief, e.agent, cfg, "main")))) {
+		problems.push(e.reviewHookProblem);
+	}
 	const review = reviewPassProblem(named, e.brief, e.agent, cfg, "main");
 	if (review) problems.push(review);
 	const inc = incidentSpawnProblem(`spawn ${e.agent}`, e.brief, named, cfg);

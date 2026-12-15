@@ -443,6 +443,40 @@ export function installGroupedHooksJson(opts: {
  * Returns:
  *     { ok: string[]; problems: string[] }: Diagnostic status lines
  */
+/**
+ * Checks whether a harness's PostToolUse hook is installed and active in `hooksFile` (P5).
+ *
+ * Args:
+ *     opts (object): Harness name, hooks file path, expected PostToolUse command, and optional custom matcher
+ *
+ * Returns:
+ *     { ok: boolean; reason?: string }: Hook readiness status
+ */
+export function postToolHookStatus(opts: {
+	name: string;
+	hooksFile: string;
+	postToolCmd: string;
+	hasHook?: (doc: Record<string, unknown>, field: HookField, command: string) => boolean;
+}): { ok: boolean; reason?: string } {
+	if (!existsSync(opts.hooksFile)) {
+		return { ok: false, reason: `${opts.name}: missing PostToolUse hook (${opts.hooksFile} absent) — run: neurastream adapter install ${opts.name}` };
+	}
+	const checkField =
+		opts.hasHook ??
+		((doc: Record<string, unknown>, field: HookField, command: string): boolean => {
+			const hooks = asObj(doc.hooks);
+			const arr = hooks && Array.isArray(hooks[field]) ? hooks[field] : [];
+			return hasHookCommand(arr, command);
+		});
+	try {
+		const doc = asObj(JSON.parse(readFileSync(opts.hooksFile, "utf8")));
+		if (doc && checkField(doc, "PostToolUse", opts.postToolCmd)) return { ok: true };
+		return { ok: false, reason: `${opts.name}: PostToolUse hook missing in ${opts.hooksFile} — run: neurastream adapter install ${opts.name}` };
+	} catch (err) {
+		return { ok: false, reason: `${opts.name}: unreadable ${opts.hooksFile} (${err instanceof Error ? err.message : String(err)})` };
+	}
+}
+
 export function runHookDoctorChecks(opts: {
 	name: string;
 	bin: string;

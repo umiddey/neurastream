@@ -31,6 +31,7 @@ export const ompAdapter: HarnessAdapter = {
 	doctor: runDoctor,
 	providers: ompProviders,
 	complete: ompComplete,
+	reviewHookStatus: () => ({ ok: true }),
 	subagentLaunchSpec(profile) {
 		const args = profile.model ? ["--model", profile.model, ...profile.args] : [...profile.args];
 		return {

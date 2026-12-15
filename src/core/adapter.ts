@@ -180,6 +180,8 @@ export interface SpawnEvent {
 	runningJobs?: string[];
 	/** The spawn's name (its task name); keys the review lock of a named review spawn (P4f). */
 	name?: string;
+	/** Reason the resolved launch harness(es) cannot deliver a counted review verdict, if any (P5). */
+	reviewHookProblem?: string;
 }
 
 export interface InjectEvent {
