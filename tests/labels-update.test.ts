@@ -4,7 +4,7 @@
 
 import { afterEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Run } from "../src/core/adapter.ts";
@@ -68,6 +68,15 @@ function bytesOf(scoreState: string): Buffer {
 	return readFileSync(labelLedgerPath(scoreState));
 }
 
+function sessionBody(stamp: string): string {
+	return JSON.stringify({ type: "message", timestamp: stamp, message: { role: "user", content: "build feature" } }) + "\n"
+		+ JSON.stringify({ type: "message", timestamp: stamp, message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }] } }) + "\n";
+}
+
+function spawnMarker(data: Record<string, unknown>): string {
+	return JSON.stringify({ type: "custom", customType: "neurastream.agent", data }) + "\n";
+}
+
 test("late, chunk-split and escaped named markers preserve unfiltered runs, episodes and labels", () => {
 	const { cfg } = homeCfg();
 	const root = join(sandbox(), "sessions");
@@ -98,6 +107,69 @@ test("late, chunk-split and escaped named markers preserve unfiltered runs, epis
 	const episodes = buildEpisodes(filtered, events, [], 0);
 	expect(episodes).toEqual(oldEpisodes);
 	expect(labelEpisodes(episodes, events, filtered, 1800000001)).toEqual(oldLabels);
+});
+test("windowed full builds with evidence stubs keep unfiltered runs, episodes and labels", () => {
+	const { cfg } = homeCfg();
+	const root = join(sandbox(), "sessions");
+	const project = join(root, "-project");
+	mkdirSync(project, { recursive: true });
+	const oldMtime = 1577836800;
+	// fresh named helper: full build inside the window
+	writeFileSync(join(project, "2026-12-15-helper-a.jsonl"), spawnMarker({ id: "helper-a", launchStart: 500 }) + sessionBody("2026-12-15T10:00:00Z"));
+	// pre-window relaunch of the same name: late marker, backdated mtime, old transcript stamps
+	writeFileSync(join(project, "2026-12-15-helper-b.jsonl"),
+		JSON.stringify({ type: "session", padding: "x".repeat(5000) }) + "\n" + spawnMarker({ id: "helper-a", launchStart: 100 }) + sessionBody("2020-01-01T00:00:00Z"));
+	utimesSync(join(project, "2026-12-15-helper-b.jsonl"), oldMtime, oldMtime);
+	// pre-window undated sub stubbed; a markerless dated Main is never entered
+	writeFileSync(join(project, "legacy-helper.jsonl"), spawnMarker({ id: "legacy-helper" }) + sessionBody("2020-01-02T00:00:00Z"));
+	utimesSync(join(project, "legacy-helper.jsonl"), oldMtime, oldMtime);
+	writeFileSync(join(project, "2020-01-01-main.jsonl"), sessionBody("2020-01-01T00:00:00Z"));
+	utimesSync(join(project, "2020-01-01-main.jsonl"), oldMtime, oldMtime);
+	const since = 1600000000;
+	const src = ompRunSource(root, cfg);
+	const events: EpisodeScoreEvent[] = [
+		{ type: "accept", agent: "helper-a", launchStart: 500, plan: "plan", phase: "P1", ts: 1800000000, commits: ["abc"] },
+		// no launchStart: matches both helper-a attempts, so it stays rejected as ambiguous
+		{ type: "penalty", agent: "helper-a", plan: "plan", phase: "P1", ts: 1800000001 },
+		{ type: "accept", agent: "legacy-helper", plan: "plan", phase: "P1", ts: 1800000002 },
+	];
+	const evidence = src.listRunEvidence?.(since, { subOnly: true }) ?? [];
+	expect(evidence.map(r => [r.id, r.kind, r.launchStart, r.startedAt, r.lastWriteAt]).toSorted()).toEqual([
+		["helper-a", "sub", 100, 1577836800, oldMtime],
+		["legacy-helper", "sub", undefined, 1577923200, oldMtime],
+	]);
+	const unfiltered = src.listRuns(0, { subOnly: true }).filter(r => r.kind === "sub");
+	const oldEpisodes = buildEpisodes(unfiltered, events, [], since);
+	const oldLabels = labelEpisodes(oldEpisodes, events, unfiltered, 1800000003);
+	// the labeller attributes the launchless penalty to the episode's own identity
+	expect(oldLabels.map(row => row.label)).toEqual(["bad"]);
+	const episodes = buildEpisodes(src, events, [], since);
+	expect(episodes).toEqual(oldEpisodes);
+	expect(episodes.map(e => e.id)).toEqual(["helper-a:plan:P1@500"]);
+	expect(labelEpisodes(episodes, events, [...src.listRuns(since, { subOnly: true }), ...evidence], 1800000003)).toEqual(oldLabels);
+});
+
+test("evidence stubs keep last-marker-wins fields and stay bounded on long lines", () => {
+	const { cfg } = homeCfg();
+	const root = join(sandbox(), "sessions");
+	const flat = join(root, "-flat");
+	mkdirSync(flat, { recursive: true });
+	const oldMtime = 1577836800;
+	// per-field last wins across two entries, exactly like a full build
+	writeFileSync(join(flat, "twin.jsonl"),
+		spawnMarker({ id: "first", phase: "P0" }) + spawnMarker({ id: "last", launchStart: 7, plan: "plan", phase: "P2", role: "implementer" }) + sessionBody("2020-01-01T00:00:00Z"));
+	// first line beyond the bounded carry without a marker: the stub still reads the later marker
+	writeFileSync(join(flat, "late-marker.jsonl"),
+		JSON.stringify({ type: "session", padding: "x".repeat(200000) }) + "\n" + spawnMarker({ id: "late", launchStart: 8 }) + sessionBody("2020-01-01T00:01:00Z"));
+	// the real entry itself beyond the bounded carry: undated files fall back to the exact full build
+	writeFileSync(join(flat, "buried.jsonl"), spawnMarker({ id: "buried", launchStart: 9, note: "x".repeat(200000) }) + sessionBody("2020-01-01T00:02:00Z"));
+	for (const name of ["twin.jsonl", "late-marker.jsonl", "buried.jsonl"]) utimesSync(join(flat, name), oldMtime, oldMtime);
+	const evidence = ompRunSource(root, cfg).listRunEvidence?.(1600000000, { subOnly: true }) ?? [];
+	expect(evidence.every(r => r.messages.length === 0)).toBe(true);
+	const byId = new Map(evidence.map(r => [r.id, r]));
+	expect(byId.get("last")).toMatchObject({ kind: "sub", launchStart: 7, phase: "P2", role: "implementer", startedAt: 1577836800, lastWriteAt: oldMtime });
+	expect(byId.get("late")).toMatchObject({ kind: "sub", launchStart: 8, startedAt: 1577836860 });
+	expect(byId.get("buried")).toMatchObject({ kind: "sub", launchStart: 9, startedAt: 1577836920 });
 });
 
 test("update appends once and not twice", () => {

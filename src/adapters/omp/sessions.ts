@@ -91,6 +91,131 @@ function hasSpawnMarker(file: string): boolean {
 	}
 }
 
+/** Bounded evidence stub for one pre-window file (P2b): the attempt fields the episode builder
+ *  matches on, replicated with build()'s per-field last-marker-wins rules; no messages, tokens
+ *  or costs. Nulls stay null so dedup keys and window checks match a full build exactly. A line
+ *  longer than the bounded carry is skipped (its bytes still pattern-tested); an undated file
+ *  whose skipped bytes could hide the first timestamp or a named entry returns null so the
+ *  caller falls back to the exact full build, dated files never do (no Main builds). */
+function evidenceOf(file: string, mtime: number): Run | null {
+	const fd = openSync(file, "r");
+	try {
+		const dated = /^\d{4}/.test(basename(file).slice(0, -6));
+		const buffer = Buffer.allocUnsafe(65536);
+		let carry = Buffer.alloc(0);
+		let skipping = false;
+		let skippedLine = false;
+		let skippedMarker = false;
+		let first: number | null = null;
+		let named = "";
+		let launchStart: number | undefined;
+		let plan: string | undefined;
+		let phase: string | undefined;
+		let role: string | undefined;
+		const entryLine = (raw: Buffer): void => {
+			if (!SPAWN_MARKER_PATTERN.test(raw.toString("latin1"))) return;
+			let d: Record<string, unknown> | null = null;
+			try {
+				d = asObj(JSON.parse(raw.toString("utf8")) as unknown);
+			} catch {
+				return;
+			}
+			if (!d || d.type !== "custom" || d.customType !== SPAWN_NAME_ENTRY) return;
+			const data = asObj(d.data);
+			if (!data) return;
+			if (typeof data.launchStart === "number" && Number.isFinite(data.launchStart)) launchStart = data.launchStart;
+			if (typeof data.plan === "string" && data.plan) plan = canonicalPlan(data.plan);
+			if (typeof data.phase === "string") phase = data.phase;
+			if (typeof data.role === "string") role = data.role;
+			if (typeof data.id === "string" && data.id) named = data.id;
+		};
+		const firstStamp = (raw: Buffer): void => {
+			if (first !== null) return;
+			let d: Record<string, unknown> | null;
+			try {
+				d = asObj(JSON.parse(raw.toString("utf8")) as unknown);
+			} catch {
+				return;
+			}
+			if (d && typeof d.timestamp === "string") {
+				const ts = parseTs(d.timestamp);
+				if (ts !== null) first = ts;
+			}
+		};
+		for (;;) {
+			const count = readSync(fd, buffer, 0, buffer.length, null);
+			if (count === 0) break;
+			let chunk = buffer.subarray(0, count);
+			while (chunk.length > 0) {
+				const nl = chunk.indexOf(0x0a);
+				if (nl < 0) {
+					// No complete line in this chunk.
+					if (skipping) {
+						if (SPAWN_MARKER_PATTERN.test(chunk.toString("latin1"))) skippedMarker = true;
+					} else if (carry.length + chunk.length > 1048576) {
+						// A line beyond the bounded carry: drop it; its bytes may hide a marker.
+						skippedLine = true;
+						skipping = true;
+						if (SPAWN_MARKER_PATTERN.test(Buffer.concat([carry, chunk]).toString("latin1"))) skippedMarker = true;
+						carry = Buffer.alloc(0);
+					} else {
+						carry = Buffer.concat([carry, chunk]);
+					}
+					break;
+				}
+				if (skipping) {
+					if (SPAWN_MARKER_PATTERN.test(chunk.subarray(0, nl).toString("latin1"))) skippedMarker = true;
+					skipping = false;
+					carry = Buffer.alloc(0);
+				} else {
+					const raw = carry.length ? Buffer.concat([carry, chunk.subarray(0, nl)]) : chunk.subarray(0, nl);
+					carry = Buffer.alloc(0);
+					if (raw.length) {
+						entryLine(raw);
+						firstStamp(raw);
+					}
+				}
+				chunk = chunk.subarray(nl + 1);
+			}
+		}
+		if (carry.length) {
+			entryLine(carry);
+			firstStamp(carry);
+		}
+		if (!dated && skippedLine && (first === null || skippedMarker)) return null;
+		const run: Run = {
+			...(launchStart === undefined ? {} : { launchStart }),
+			...(plan === undefined ? {} : { plan }),
+			...(phase === undefined ? {} : { phase }),
+			...(role === undefined ? {} : { role }),
+			id: named || runIdOf(file),
+			kind: dated && !named ? "main" : "sub",
+			model: "unknown",
+			calls: 0,
+			tokens: 0,
+			cacheRead: 0,
+			cost: 0,
+			inputTokens: 0,
+			prefillTokens: 0,
+			status: "done",
+			statusDetail: "",
+			startedAt: first,
+			lastWriteAt: mtime,
+			endedAt: null,
+			messages: [],
+			scoreModel: "",
+			scoreCost: 0,
+			scoreHours: 0,
+			scoreRunning: false,
+			scoreSurvived: false,
+			scoreEnd: "",
+		};
+		return run;
+	} finally {
+		closeSync(fd);
+	}
+}
+
 /** Ledger run id for a session file: `MAIN <HH-MM-SS>` for dated main files, stem otherwise. */
 export function runIdOf(file: string): string {
 	const stem = basename(file).slice(0, -6);
@@ -406,6 +531,37 @@ export function ompRunSource(root: string, cfg: Config): RunSource {
 				}
 				const run = build(file, cfg, mtime, agentsDirOf(root, cfg));
 				if (run) runs.push(run);
+			}
+			return runs;
+		},
+		/** Evidence-only stubs for files last written before `since` (P2b): dated files enter only
+		 *  through the bounded marker discovery, never a Main build; an undated file whose bounded
+		 *  scan cannot extract its exact evidence falls back to its full build. */
+		listRunEvidence(since: number, opts?: { subOnly?: boolean }): Run[] {
+			const files = [...jsonlAt(root, 1), ...jsonlAt(root, 2)];
+			const runs: Run[] = [];
+			for (const file of files) {
+				let mtime: number;
+				try {
+					mtime = statSync(file).mtimeMs / 1000;
+				} catch {
+					continue;
+				}
+				if (mtime >= since) continue;
+				if (/^\d{4}/.test(basename(file).slice(0, -6))) {
+					if (!opts?.subOnly) continue;
+					try {
+						if (!hasSpawnMarker(file)) continue;
+					} catch {
+						continue;
+					}
+				}
+				try {
+					const run = evidenceOf(file, mtime) ?? build(file, cfg, mtime, agentsDirOf(root, cfg));
+					if (run) runs.push(run);
+				} catch {
+					continue;
+				}
 			}
 			return runs;
 		},

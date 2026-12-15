@@ -29,6 +29,25 @@ test("episode builder requests only subs but keeps all-history ambiguity evidenc
 	expect(buildEpisodes(src, [{ type: "accept", agent: "reuse", ts: 150 }], [], 50)).toEqual([]);
 	expect(calls).toEqual([[0, { subOnly: true }]]);
 });
+test("the builder full-builds only its window and keeps pre-window evidence candidates", () => {
+	const calls: unknown[][] = [];
+	const older = { ...run("reuse"), startedAt: 1, lastWriteAt: 10 };
+	const fresh = run("reuse");
+	const src: RunSource = {
+		listRuns: (since, options) => { calls.push(["listRuns", since, options]); return [fresh]; },
+		listRunEvidence: (since, options) => { calls.push(["listRunEvidence", since, options]); return [older]; },
+		mainSession: () => null,
+	};
+	const events = [{ type: "accept", agent: "reuse", ts: 150 }];
+	// Windowed full builds plus the pre-window stub must equal the unfiltered build: the reused
+	// name stays two match candidates, so the event stays rejected as ambiguous and the surviving
+	// episode keeps its @legacy id.
+	const windowed = buildEpisodes(src, events, [], 50, true);
+	const unfiltered = buildEpisodes([older, fresh], events, [], 50, true);
+	expect(windowed).toEqual(unfiltered);
+	expect(windowed.map(e => e.id)).toEqual([`reuse::@legacy-${fresh.startedAt}`]);
+	expect(calls).toEqual([["listRunEvidence", 50, { subOnly: true }], ["listRuns", 50, { subOnly: true }]]);
+});
 
 test("joins accept events with run data and the matching spawn brief", () => {
 	const result = buildEpisodes(source(run("AgentA")), [{ type: "accept", agent: "AgentA", plan: "plan.md", phase: "P1", repo: "/repo", commits: ["abc"], ts: 150, rework: false }], [{ agent: "AgentA", brief: "build feature", ts: 90 }], 0);

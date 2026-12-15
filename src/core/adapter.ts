@@ -59,6 +59,12 @@ export interface MainSession {
 export interface RunSource {
 	/** `opts.subOnly` skips harness-main transcripts: only sub-run models are needed (planner scoring). */
 	listRuns(since: number, opts?: { subOnly?: boolean }): Run[];
+	/** Evidence-only runs last written before `since` (sub-kind candidates only): the attempt
+	 *  fields a builder matches on (id/kind/launchStart/plan/phase/startedAt/lastWriteAt) with no
+	 *  message, token or cost builds, so pre-window history keeps reused-name episode ids and
+	 *  ambiguity rejection while full builds stay window-scoped (P2b). Optional: a source without
+	 *  it is listed unwindowed by the episode builder. */
+	listRunEvidence?(since: number, opts?: { subOnly?: boolean }): Run[];
 	mainSession(file?: string): MainSession | null;
 }
 

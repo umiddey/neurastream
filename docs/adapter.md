@@ -41,6 +41,11 @@ export interface MainSession {
 export interface RunSource {
   /** Runs whose last write is >= since (unix seconds). Includes main and sub. */
   listRuns(since: number): Run[];
+  /** Optional: evidence-only runs last written before `since`, sub-kind candidates with the
+   *  attempt fields only (no messages/tokens/costs). The episode builder windows its full builds
+   *  and uses these stubs to keep pre-window reused-name ids and ambiguity outcomes; a source
+   *  without it is listed unwindowed. */
+  listRunEvidence?(since: number): Run[];
   /** Newest main-thread session, or null. Used by main-health. */
   mainSession(): MainSession | null;
 }
