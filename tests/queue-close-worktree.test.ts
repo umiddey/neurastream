@@ -279,3 +279,26 @@ test("the done-check scratch worktree leaves without force; a scratch the check 
 	expect(scratches.length).toBeGreaterThan(0);
 	expect(git(R, "worktree", "list", "--porcelain")).not.toContain("done-base-");
 });
+
+test("the done-check scratch borrows the repo's node_modules for the run and leaves it intact", () => {
+	const dir = fresh("scratch-deps");
+	const home = makeHome(dir);
+	const R = chain(dir, true);
+	// Untracked installed dependencies, as a real checkout has them after `bun install`.
+	mkdirSync(join(R, "node_modules/.bin"), { recursive: true });
+	writeFileSync(join(R, "node_modules/.bin/tool"), "#!/bin/sh\nexit 0\n");
+	chmodSync(join(R, "node_modules/.bin/tool"), 0o755);
+	const plan = planText("complete", "F", join(dir, "gone")).replace(
+		"## Done check\n`true`",
+		"## Done check\n`node_modules/.bin/tool`",
+	);
+	writeFileSync(join(R, "docs/plans", PLAN), plan);
+	indexHome(home, join(R, "docs/plans", PLAN));
+	const r = runClose(home, join(R, "docs/plans", PLAN));
+	expect(r.stdout).toContain("temporary worktree");
+	expect(r.stdout).toContain("queue-close: CLOSED");
+	expect(r.code).toBe(0);
+	expect(existsSync(join(R, "node_modules/.bin/tool"))).toBe(true);
+	const state = join(home, ".local/state/queue");
+	expect(existsSync(state) ? readdirSync(state).filter(n => n.startsWith("done-base-")) : []).toEqual([]);
+});

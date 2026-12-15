@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `queue-close` done checks that run in a temporary clone of the base (plan worktree gone or no longer on the plan's branch) now borrow the repo's `node_modules` for the run, so checks such as `bun run typecheck` find their tools instead of failing with exit 127. Only the link is removed afterwards; the repo's dependencies stay intact. The regression test makes this case fail without the change.
+
 ## 0.3.69
 
 ### Added
