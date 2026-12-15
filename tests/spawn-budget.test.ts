@@ -418,10 +418,14 @@ spawn:
 	const reviewBrief = `Plan review: ${PLAN}\nScope: whole plan\nP1\nNever push.\nStop and report within ~100 calls.`;
 	const implBrief = `Work ${PLAN} on P1.\nNever push.\nStop and report within ~100 calls.`;
 
-	// With agy hooks absent, doctor reports the problem.
+	// Install the omp adapter so doctor only exercises the agy review-hook gap (warning, exit 0).
+	const inst = spawnSync("bun", [join(REPO, "src/cli/main.ts"), "adapter", "install", "omp"], { encoding: "utf8", env: envFor() });
+	expect(inst.status).toBe(0);
+
+	// With agy hooks absent, doctor warns (exit 0) and names PostToolUse.
 	const doc = spawnSync("bun", [join(REPO, "src/cli/main.ts"), "doctor"], { encoding: "utf8", env: envFor() });
-	expect(doc.status).not.toBe(0);
-	expect(`${doc.stdout}\n${doc.stderr}`).toMatch(/PostToolUse|hooks\.json/);
+	expect(doc.status).toBe(0);
+	expect(`${doc.stdout}\n${doc.stderr}`).toMatch(/warning:.*PostToolUse/);
 
 	// Review spawn on agy is refused and names the missing hook.
 	const agyRev = guardCli("spawn", { agent: "toy-rev", name: "rev-agy", brief: reviewBrief, runningJobs: [] });

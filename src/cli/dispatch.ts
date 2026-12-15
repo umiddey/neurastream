@@ -227,7 +227,8 @@ export async function run(cmd: string, args: string[]): Promise<number> {
 					`spawn:\n  profiles:\n    ${example}:\n      harness: <harness>\n      fallback_harness: <harness>\n      runner: <runner>\n      model: <model>\n      provider: <provider>\n      role: <implementer|planner|reviewer>`,
 			);
 		}
-		let hookFail = false;
+		// A harness without the PostToolUse hook still serves implementers and planners; only its
+		// review spawns are refused (guards/spawn.ts), so the gap is a warning, never a doctor failure.
 		const seen = new Set<string>([getAdapter(cfg).name]);
 		for (const profile of Object.values(cfg.spawn.profiles)) {
 			for (const harness of [profile.harness, profile.fallback_harness]) {
@@ -235,14 +236,11 @@ export async function run(cmd: string, args: string[]): Promise<number> {
 				seen.add(harness);
 				try {
 					const status = getAdapter({ harness }).reviewHookStatus?.(cfg);
-					if (status && !status.ok) {
-						console.error(`FAIL: ${status.reason}`);
-						hookFail = true;
-					}
+					if (status && !status.ok) console.warn(`warning: ${status.reason} (review spawns on ${harness} are refused until then)`);
 				} catch {}
 			}
 		}
-		return hookFail ? 1 : rc;
+		return rc;
 	}
 	if (cmd === "notify") return runNotify(args);
 	if (cmd === "redact") return runRedact(args);
