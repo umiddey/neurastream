@@ -105,6 +105,43 @@ describe("protectedHit and rawProtectedHit", () => {
 			expect(d.reason).toMatch(/protected guard file/);
 		}
 	});
+
+	test("checkTool allows prose writes and eval cells that only mention a protected path, while still refusing real writes to it", () => {
+		const { home, cfg } = homeSetup();
+		const store = join(cfg.paths.queue_state, "change-snapshots", "blobs", "abc");
+		const cfgFile = join(home, ".config", "neurastream", "config.yml");
+		const planDraft = join(home, "projects", "app", "docs", "plans", "draft.md");
+
+		// Prose write whose content mentions protected paths is allowed.
+		const draftWrite = checkTool(
+			{ tool: "write", input: { path: planDraft, content: `Mentions ${store} and ${cfgFile}` }, cwd: home, agent: "main", agentId: "M", calls: 0, paths: [planDraft], command: "" },
+			cfg,
+		);
+		expect(draftWrite.allow).toBe(true);
+
+		// Eval cell whose code contains a protected path in a string is allowed.
+		const evalProse = checkTool(
+			{ tool: "eval", input: { code: `const s = ${JSON.stringify(store)}; const c = ${JSON.stringify(cfgFile)}; console.log(s, c);` }, cwd: home, agent: "main", agentId: "M", calls: 0, paths: [], command: "" },
+			cfg,
+		);
+		expect(evalProse.allow).toBe(true);
+
+		// Write whose target IS the protected path is still refused.
+		const realWrite = checkTool(
+			{ tool: "write", input: { path: cfgFile, content: "x" }, cwd: home, agent: "main", agentId: "M", calls: 0, paths: [cfgFile], command: "" },
+			cfg,
+		);
+		expect(realWrite.allow).toBe(false);
+		expect(realWrite.reason).toMatch(/protected guard file/);
+
+		// Eval cell that actually writes to the protected path is still refused.
+		const evalWrite = checkTool(
+			{ tool: "eval", input: { code: `writeFileSync(${JSON.stringify(cfgFile)}, "x")` }, cwd: home, agent: "main", agentId: "M", calls: 0, paths: [], command: "" },
+			cfg,
+		);
+		expect(evalWrite.allow).toBe(false);
+		expect(evalWrite.reason).toMatch(/protected guard file/);
+	});
 });
 
 function git(cwd: string, args: string[], env: Record<string, string> = {}): string {
