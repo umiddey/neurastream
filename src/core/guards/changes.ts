@@ -676,10 +676,12 @@ export interface Judgement {
 	allowed: Change[];
 }
 
-/** The file a write or edit call names (`path` or `file_path`), resolved against cwd: named, so its before bytes are in the snapshot. */
+/** The files a write or edit call names, resolved against cwd: named, so their before bytes are in the snapshot.
+ * `path`/`file_path`, plus the targets an `edit` patch names inside its `input` text: `[PATH#TAG]` hashline headers and `@@:open PATH` lines. */
 function namedTarget(input: Record<string, unknown>, cwd: string): string[] {
-	const raw = input.path ?? input.file_path;
-	return typeof raw === "string" && raw !== "" && !raw.includes("://") ? [resolve(cwd, raw)] : [];
+	const raws: unknown[] = [input.path ?? input.file_path];
+	if (typeof input.input === "string") for (const m of input.input.matchAll(/^(?:\[(.+)#[0-9A-Fa-f]{4}\]|@@:open\s+(.+?))\s*$/gm)) raws.push(m[1] ?? m[2]);
+	return raws.filter((raw): raw is string => typeof raw === "string" && raw !== "" && !raw.includes("://")).map((raw) => resolve(cwd, raw));
 }
 
 /**
