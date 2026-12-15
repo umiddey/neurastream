@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.71
+
+### Fixed
+
+- Planner spawns whose brief creates the plan file are no longer refused for a missing plan.
+- Quoted `grep`/`rg` patterns in verify commands (e.g. `'^\+.*'`) are no longer read as touched paths.
+- Every `spawnSync` child (queue-close, reuse, pages, heavy-run, team client, watch, workspace setup) runs with the current environment instead of the process's startup environment.
+- `queue-close` archives with a commit when the repo path is reached through a symlink (macOS `/var` → `/private/var`); it no longer falls back to a plain rename.
+- Plan reviewers may run `rg`; its executing options (`--pre`, `--hostname-bin`) stay denied.
+
 ## 0.3.70
 
 ### Fixed
