@@ -3,7 +3,6 @@ import { dirname, join } from "node:path";
 import { spawn } from "node:child_process";
 import type { Config } from "./config.ts";
 import { nowSec } from "./clock.ts";
-import { canonicalPlan } from "./episodes.ts";
 import { exitText, helpDoc } from "./help.ts";
 import { withFileLock, writeAtomicSync } from "./file-lock.ts";
 import { PyFloat, pyDumps } from "./pyjson.ts";
@@ -24,7 +23,7 @@ export function appendRunRow(cfg: Config, row: { agent: string; model: string; p
 		const rec: Record<string, unknown> = {
 			agent: row.agent,
 			model: row.model,
-			plan: row.plan ? canonicalPlan(row.plan) : "",
+			plan: row.plan,
 			cwd: row.cwd,
 			start: new PyFloat(start),
 			launchStart: new PyFloat(start),

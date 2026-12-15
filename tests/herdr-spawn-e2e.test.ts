@@ -309,6 +309,8 @@ test("E2E flow 1: omp Main spawns agy helper via herdr, blocks invalid spawns, a
 			"--env",
 			"NEURASTREAM_AGENT_ID=coder-gemini",
 			"--env",
+			expect.stringMatching(/^NEURASTREAM_LAUNCH_START=\d+(\.\d+)?$/),
+			"--env",
 			`NEURASTREAM_PLAN=${sb.planFile}`,
 			"--env",
 			"NEURASTREAM_ROLE=sub",
@@ -452,10 +454,10 @@ process.exit(1);
 		startOut: { message?: { customType: string; content: string } }[];
 		blockedPush: { block?: boolean; reason?: string }[];
 		blockedPath: { block?: boolean; reason?: string }[];
-		appended: [string, { id: string }][];
+		appended: [string, { id: string; launchStart?: number; plan?: string }][];
 	};
 	expect(inner.role).toBe("sub");
-	expect(inner.appended).toEqual([["neurastream.agent", { id: "nsflowtwo" }]]);
+	expect(inner.appended).toEqual([["neurastream.agent", { id: "nsflowtwo", launchStart: expect.any(Number), plan: sb.planFile }]]);
 	expect(inner.startOut[0]?.message?.customType).toBe("main-guard.rules");
 	expect(inner.startOut[0]?.message?.content).toContain("# E2E Repo Rules");
 	expect(inner.blockedPush[0]?.block).toBe(true);

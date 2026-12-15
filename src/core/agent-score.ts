@@ -797,9 +797,11 @@ export function agentScore(args: string[], cfg: Config, source: RunSource, trace
 			const labels = heavyEndLabels(cfg.paths.heavy_log, agent).filter(l => body.includes(l));
 			if (labels.length === 0) return exitText(`refused: section cites no heavy-run label run by ${agent}`);
 			const attempt = namedRunEvidence(cfg, source, agent, rest);
-			if (attempt === null) return unnamedRefusal(agent);
-			const scored = readEvents(cfg).some(e => (e.type === "accept" || e.type === "validate") && e.agent === agent && canonicalPlan(String(e.plan ?? "")) === canonicalPlan(plan) && e.phase === phase && e.launchStart === attempt.launchStart);
+			// Already-scored is decided from events before the unnamed refusal (P5): a legacy/untagged
+			// event blocks regardless of the lookup; a tagged event blocks only its own launch.
+			const scored = readEvents(cfg).some(e => (e.type === "accept" || e.type === "validate") && e.agent === agent && canonicalPlan(String(e.plan ?? "")) === canonicalPlan(plan) && e.phase === phase && (e.launchStart === undefined || e.launchStart === attempt?.launchStart));
 			if (scored) return exitText("refused: already scored");
+			if (attempt === null) return unnamedRefusal(agent);
 			record({
 				type: "validate", agent, plan: canonicalPlan(plan), phase, weight: w, weight_src: src, evidence: ev, section,
 				labels, rework: rest.includes("--rework"), note: opt(rest, "--note") ?? "",

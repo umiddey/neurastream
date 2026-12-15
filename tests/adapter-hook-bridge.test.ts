@@ -161,13 +161,9 @@ review:
 	spawnSync("git", ["init", "-q"], { cwd: repoDir });
 
 	const cleanEnv = Object.fromEntries(
-		Object.entries(process.env).filter(
-			([k]) =>
-				!k.startsWith("QUEUE_") &&
-				k !== "NEURASTREAM_ROLE" &&
-				k !== "NEURASTREAM_MAIN_LAUNCHER" &&
-				k !== "NEURASTREAM_AGENT_ID",
-		),
+		// A worker's shell carries NEURASTREAM_* identity (ROLE/AGENT_ID/PLAN...); ambient
+		// NEURASTREAM_PLAN made the no-plan sub case see a plan. The sandboxes pin their own.
+		Object.entries(process.env).filter(([k]) => !k.startsWith("NEURASTREAM_") && !k.startsWith("QUEUE_")),
 	);
 	const baseEnv: NodeJS.ProcessEnv = { ...cleanEnv, HOME: home };
 	const mainEnv: NodeJS.ProcessEnv = { ...baseEnv, NEURASTREAM_MAIN_LAUNCHER: "1" };
@@ -192,13 +188,9 @@ test("inactive sessions hit fast-path no-op without loading config or blocking o
 	writeFileSync(join(home, ".config/neurastream/config.yml"), "::not: [valid yaml");
 
 	const cleanEnv = Object.fromEntries(
-		Object.entries(process.env).filter(
-			([k]) =>
-				!k.startsWith("QUEUE_") &&
-				k !== "NEURASTREAM_ROLE" &&
-				k !== "NEURASTREAM_MAIN_LAUNCHER" &&
-				k !== "NEURASTREAM_AGENT_ID",
-		),
+		// A worker's shell carries NEURASTREAM_* identity (ROLE/AGENT_ID/PLAN...); ambient
+		// NEURASTREAM_PLAN made the no-plan sub case see a plan. The sandboxes pin their own.
+		Object.entries(process.env).filter(([k]) => !k.startsWith("NEURASTREAM_") && !k.startsWith("QUEUE_")),
 	);
 	const inactiveEnv: NodeJS.ProcessEnv = { ...cleanEnv, HOME: home };
 
