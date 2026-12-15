@@ -45,7 +45,7 @@ import { remoteStoreFor } from "../../core/team-client.ts";
 import { actionsRules, ownedRepoOf, suspiciousActions, unreportedFindings } from "../../core/trace-actions.ts";
 import { deferSteer } from "../../core/write-check.ts";
 import { liveHerdrSubagents } from "../shared.ts";
-import { autoClose, blockedRecordedHelpers, spawnSweep, wakeStuckHelpers } from "./auto-close.ts";
+import { autoClose, AUTO_CLOSE_BACKOFF_MS, blockedRecordedHelpers, spawnSweep, wakeStuckHelpers } from "./auto-close.ts";
 import { registerChatCommands } from "./chat-commands.ts";
 import { CLAIM_BEAT_MS, deliverOwnerInbox, OWNER_INBOX_POLL_MS, ownerInboxCursorPath, ownerInboxMessage, pendingInboxRecords, pressureTick, seedInboxFloor } from "./inbox.ts";
 import { MAIN_ENV } from "./launch.ts";
@@ -60,7 +60,7 @@ import { defaultCompletedResults, defaultRunSource, runIdOf, SPAWN_NAME_ENTRY } 
 import { parseTraceFile } from "./traces.ts";
 import { asCtx, asRecord, asRolloverCtx, asString, call, isMain, lastAssistantIn, toExtensionResult, type EventReply, type ExtensionHost, type HostCtx, type RolloverCtx } from "./types.ts";
 
-export { autoClose, CLAIM_BEAT_MS, deliverOwnerInbox, limitProbeSpawn, OWNER_INBOX_POLL_MS, ownerInboxCursorPath, ownerInboxMessage, pendingInboxRecords, pressureTick, recordProviderOutFromRateLimit, spawnSweep, toExtensionResult, type ExtensionHost };
+export { autoClose, AUTO_CLOSE_BACKOFF_MS, CLAIM_BEAT_MS, deliverOwnerInbox, limitProbeSpawn, OWNER_INBOX_POLL_MS, ownerInboxCursorPath, ownerInboxMessage, pendingInboxRecords, pressureTick, recordProviderOutFromRateLimit, spawnSweep, toExtensionResult, type ExtensionHost };
 
 /**
  * Re-reads the config, then holds the planner mode facts to the owner's baseline (P2 d): a
