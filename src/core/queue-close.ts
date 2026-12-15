@@ -262,12 +262,14 @@ export function queueClose(args: string[], cfg: Config, source?: RunSource): num
 	const month = today.slice(0, 7).replace("-", "");
 	const top = git(path.dirname(file), "rev-parse", "--show-toplevel");
 	// macOS hands callers symlinked spellings (/tmp, /var) while git reports the resolved
-	// toplevel (/private/tmp, /private/var): root dest and pathspecs at the real top, or the
-	// pathspec escapes the repo, ls-files calls the plan untracked, and the commit is skipped.
-	const root = top.ok ? realpathSync(top.out) : "";
-	const dest = path.join(realpathSync(path.dirname(file)), "archive", month, path.basename(file));
+	// toplevel (/private/tmp, /private/var): relativize against the top in the caller's spelling,
+	// or the pathspec escapes the repo, ls-files calls the plan untracked, and the commit is
+	// skipped. Paths shown and recorded keep the caller's spelling.
+	const dir = path.dirname(file);
+	const root = top.ok ? path.resolve(dir, path.relative(realpathSync(dir), realpathSync(top.out))) : "";
+	const dest = path.join(dir, "archive", month, path.basename(file));
 	if (existsSync(dest)) die(`archive target already exists: ${dest}`);
-	const rel = root ? path.relative(root, realpathSync(file)) : "";
+	const rel = root ? path.relative(root, file) : "";
 	if (top.ok) {
 		const cur = git(top.out, "symbolic-ref", "-q", "--short", "HEAD").out;
 		const behind = git(top.out, "merge-base", "--is-ancestor", "HEAD", base).ok && git(top.out, "rev-parse", "HEAD").out !== git(top.out, "rev-parse", base).out;
@@ -278,7 +280,7 @@ export function queueClose(args: string[], cfg: Config, source?: RunSource): num
 	}
 	const tracked = top.ok && git(top.out, "ls-files", "--error-unmatch", rel).ok;
 	mkdirSync(path.dirname(dest), { recursive: true });
-	const listFile = cancelledFile(root || plan.repo);
+	const listFile = cancelledFile(plan.repo);
 	const listBefore = existsSync(listFile) ? readFileSync(listFile, "utf8") : null;
 	if (cancelling) {
 		mkdirSync(path.dirname(listFile), { recursive: true });
@@ -286,10 +288,10 @@ export function queueClose(args: string[], cfg: Config, source?: RunSource): num
 		writeFileSync(listFile, `${listBefore ?? header}${listBefore && !listBefore.endsWith("\n") ? "\n" : ""}${cancelledLine(file, plan.text, today)}\n`);
 		console.log(`queue-close: recorded in ${listFile}`);
 	}
-	const listRel = top.ok ? path.relative(top.out, listFile) : "";
+	const listRel = top.ok ? path.relative(root, listFile) : "";
 	const listInside = cancelling && top.ok && !listRel.startsWith("..");
 	if (tracked) {
-		const destRel = path.relative(top.out, dest);
+		const destRel = path.relative(root, dest);
 		const mv = git(top.out, "mv", rel, destRel);
 		if (!mv.ok) die(`git mv failed: ${mv.out}`);
 		if (listInside) git(top.out, "add", "--", listRel);
