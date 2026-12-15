@@ -673,11 +673,15 @@ export function newProgressEntries(before: string, after: string): string[] {
 	return progressEntries(after).filter(b => !old.has(b));
 }
 
-/** All string leaves of the caller's tool input, joined (P1, plan 20261214_1745): a write's content, an edit's body, nested edit blocks. */
+/** All string leaves of the caller's tool input, joined (P1, plan 20261214_1745): a write's content, an edit's body, nested edit blocks.
+ * A hashline edit body prefixes every written line with `+`; the leaf is also kept with that prefix dropped, so a multi-line entry it writes reads as the caller's own. */
 export function ownInputText(input: Record<string, unknown> | undefined): string {
 	const out: string[] = [];
 	const walk = (v: unknown): void => {
-		if (typeof v === "string") out.push(v);
+		if (typeof v === "string") {
+			out.push(v);
+			if (/^\+/m.test(v)) out.push(v.replace(/^\+/gm, ""));
+		}
 		else if (Array.isArray(v)) for (const x of v) walk(x);
 		else if (v && typeof v === "object") for (const x of Object.values(v as Record<string, unknown>)) walk(x);
 	};

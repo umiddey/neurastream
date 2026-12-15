@@ -10,7 +10,7 @@ import { loadConfig, reloadingConfig } from "../src/core/config.ts";
 import { checkPlanEdit, checkSpawn, checkTool, reviewHash, reviewSpawnEnd } from "../src/core/guards.ts";
 import { nowSec } from "../src/core/clock.ts";
 import { recordReviewSpawn } from "../src/core/guards/review.ts";
-import { recordSpawns } from "../src/core/guards/state.ts";
+import { ownInputText, recordSpawns } from "../src/core/guards/state.ts";
 import type { CommandRunner } from "../src/core/mr-sweep.ts";
 import { queueCheck } from "../src/core/queue-check.ts";
 import { parsePlan, queueProblems, queueSummary, reviewAgentsProblem, type Plan } from "../src/core/queue/lib.ts";
@@ -159,11 +159,11 @@ function registerReviewer(): void {
 	writeFileSync(join(GSTATE, "staffing.json"), JSON.stringify({ [LOCKED]: { names: ["rev1"], at: 1, roles: { rev1: "review" } } }));
 }
 
-/** A subagent edit adding `entry` as spawn `agentId`'s plan edit (the guard's record path); returns the decision. */
-function reviewerEdit(entry: string, agentId = "rev1") {
+/** A subagent edit adding `entry` as spawn `agentId`'s plan edit (the guard's record path); returns the decision. `own` is the caller's tool-input text, as the live hook passes it. */
+function reviewerEdit(entry: string, agentId = "rev1", own?: string) {
 	registerReviewer();
 	const before = readFileSync(LOCKED, "utf8");
-	return checkPlanEdit({ path: LOCKED, before, after: before + entry, agent: "sub", agentId }, gcfg);
+	return checkPlanEdit({ path: LOCKED, before, after: before + entry, agent: "sub", agentId, own }, gcfg);
 }
 
 const PASS_ENTRY = "\n- PLAN REVIEW: PASS — redundant: none — inefficient: none — insecure: none — MRs: none\n  Findings: none\n";
@@ -328,6 +328,15 @@ test("a dated FAIL line denies with its finding", () => {
 		allow: false,
 		reason: expect.stringMatching(/FAIL: .*mr-sweep\.ts:169/),
 	});
+});
+
+test("a multi-line PASS written through a hashline edit body (+-prefixed lines) records a PASS", () => {
+	rmSync(REVIEWS, { force: true });
+	rmSync(join(GSTATE, "incidents.jsonl"), { force: true });
+	const body = DATED_PASS.trim().split("\n").map((l) => `+${l}`).join("\n");
+	expect(reviewerEdit(DATED_PASS, "rev1", ownInputText({ input: `[plan.md#AB12]\nPUT >40:\n${body}` })).allow).toBe(true);
+	freshProgress();
+	expect(gspawn(`Work ${LOCKED} on P1`)).toMatchObject({ allow: true });
 });
 
 test("a verdict word inside a FAIL line does not flip it to PASS", () => {
