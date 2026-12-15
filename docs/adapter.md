@@ -213,6 +213,7 @@ The user picks it with `harness: <name>` in the config (default `omp`; an unknow
 | prompt-inject | call `checkInject` or the CLI, then append `repoRules` text for a repo this session has just worked in when `rulesChanged` says it is new (src/core/repo-rules.ts) | skip: no repo rules are injected, the queue summary still is |
 | subagent rules | on the subagent's first turn, find the plan its brief names in the index, then inject `repoRules` + `burdenRule` once per session | skip: subagents start without the repo's AGENTS.md |
 | spawn check | call `checkSpawn` or the CLI | |
+| single-pass `labels update` | `HarnessAdapter.labelUpdateInputs?(cfg, minCutoff, events)` shares runs, evidence, and briefs across watermark and window passes | omit: `labels update` falls back to `episodes` and `runSource.listRuns` |
 | plan-edit restriction | call `checkPlanEdit` or the CLI, and apply `restore` if the harness will not | |
 | stop | call `checkStop` or the CLI | |
 | owner turns for the recall backfill | `ownerTurns(cfg, since)` returns every `{ at, role, text }` of the Main sessions it can read: `at` in epoch seconds, `role` `owner` for a user message (raw, including text the core will drop as machine text) and `main` for the answer that followed it (the last assistant message with non-empty text before the next user message); any order, the core sorts and filters | return `[]` |

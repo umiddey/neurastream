@@ -8,14 +8,14 @@
 import { closeSync, openSync, readFileSync, readSync, readdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Config } from "../../core/config.ts";
-import type { DumpRef, RelatedTrace, TraceEvent, TraceRun, TraceSource, TraceUsage } from "../../core/adapter.ts";
+import type { DumpRef, RelatedTrace, Run, TraceEvent, TraceRun, TraceSource, TraceUsage } from "../../core/adapter.ts";
 import type { DumpParts, DumpTokens } from "../../core/trace-bloat.ts";
 import type { SpawnBrief } from "../../core/trace-briefs.ts";
 import { bufferHasJsonToken, fileHasJsonToken, jsonlAt, makeJsonTokenMatcher, parseTs, runIdOf, defaultRunSource } from "./sessions.ts";
 import { asObj } from "../../core/pyjson.ts";
 import { collectTraceRuns, createTraceSource } from "../shared.ts";
 import { readEvents } from "../../core/agent-score.ts";
-import { buildEpisodes, type Episode } from "../../core/episodes.ts";
+import { buildEpisodes, type Episode, type EpisodeScoreEvent } from "../../core/episodes.ts";
 
 function str(v: unknown): string | undefined {
 	return typeof v === "string" && v !== "" ? v : undefined;
@@ -406,4 +406,28 @@ export function ompEpisodes(cfg: Config, cutoff: number): Episode[] {
 		.filter(run => run.mtimeSec >= cutoff)
 		.flatMap(run => spawnBriefsIn(run.file, run.runId));
 	return buildEpisodes(defaultRunSource(cfg), readEvents(cfg), briefs, cutoff);
+}
+
+/** Single-pass `labels update` inputs (P2d): reads full runs, pre-window evidence stubs, and spawn briefs once at `minCutoff` so watermark and window builds share one disk pass. */
+export function ompLabelUpdateInputs(cfg: Config, minCutoff: number, events: EpisodeScoreEvent[]): { runs: Run[]; episodesFor: (cutoff: number) => Episode[] } {
+	const root = cfg.adapter?.sessions || join(cfg.paths.home, ".omp", "agent", "sessions");
+	const source = defaultRunSource(cfg);
+	const runs = source.listRuns(minCutoff, { subOnly: true });
+	const evidence = source.listRunEvidence?.(minCutoff, { subOnly: true }) ?? [];
+	const datedBriefs = ompTraceRuns(root)
+		.filter(run => run.mtimeSec >= minCutoff)
+		.map(run => ({ mtimeSec: run.mtimeSec, briefs: spawnBriefsIn(run.file, run.runId) }));
+	return {
+		runs,
+		episodesFor(cutoff: number): Episode[] {
+			const windowRuns = cutoff <= minCutoff ? runs : runs.filter(r => r.lastWriteAt >= cutoff);
+			const windowEvidence = cutoff <= minCutoff ? evidence : [...runs.filter(r => r.lastWriteAt < cutoff), ...evidence];
+			const briefs = datedBriefs.filter(b => b.mtimeSec >= cutoff).flatMap(b => b.briefs);
+			return buildEpisodes({
+				listRuns: () => windowRuns,
+				listRunEvidence: () => windowEvidence,
+				mainSession: () => null,
+			}, events, briefs, cutoff);
+		},
+	};
 }

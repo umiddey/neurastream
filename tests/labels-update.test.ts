@@ -2,8 +2,9 @@
 // (a watermark line in the same ledger), idempotent on a quiet second run; a flip to bad opens
 // one `work-turned-bad` incident and a second update adds none.
 
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -11,9 +12,11 @@ import type { Run } from "../src/core/adapter.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
 import type { Episode, EpisodeScoreEvent } from "../src/core/episodes.ts";
 import { openIncidents } from "../src/core/incidents.ts";
-import { labelEpisodes, labelLedgerPath, readLabels } from "../src/core/labels.ts";
 import { buildEpisodes } from "../src/core/episodes.ts";
+import { runLabels } from "../src/cli/labels.ts";
+import { appendWatermark, labelEpisodes, labelLedgerPath, readLabels } from "../src/core/labels.ts";
 import { ompRunSource } from "../src/adapters/omp/sessions.ts";
+import * as tracesMod from "../src/adapters/omp/traces.ts";
 import { updateLabels, type LabelUpdateDeps } from "../src/core/label-update.ts";
 
 const dirs: string[] = [];
@@ -246,4 +249,127 @@ test("one flip opens one work-turned-bad incident; a second update adds none", (
 	expect(third.flips).toHaveLength(0);
 	expect(openIncidents(cfg).filter(i => i.kind === "work-turned-bad")).toHaveLength(1);
 	expect(bytesOf(cfg.paths.score_state)).toEqual(afterFlip);
+});
+
+test("updateLabels calls episodesFor once when cutoff === windowStart and keeps outcomes when cutoff !== windowStart", () => {
+	const { cfg } = homeCfg();
+	let calls = 0;
+	const ep = episode();
+	const d: LabelUpdateDeps = {
+		episodesFor: () => { calls++; return [ep]; },
+		events: [acceptEvent()],
+		runs: [run("done", 50)],
+	};
+	updateLabels(cfg, "", d, 100);
+	expect(calls).toBe(1);
+
+	const { cfg: cfgAfter } = homeCfg();
+	appendWatermark(cfgAfter.paths.score_state, 200);
+	let callsAfter = 0;
+	const oldEp = episode({ id: "old:plan:P1", runId: "old" });
+	const newEp = episode({ id: "new:plan:P2", runId: "new" });
+	const rAfter = updateLabels(cfgAfter, "", {
+		episodesFor: cutoff => { callsAfter++; return cutoff === 200 ? [newEp] : [oldEp, newEp]; },
+		events: [{ type: "accept", agent: "old", plan: "plan", phase: "P1", rework: false }, { type: "accept", agent: "new", plan: "plan", phase: "P2", rework: false }],
+		runs: [{ ...run("done", 150), id: "old" }, { ...run("done", 250), id: "new" }],
+	}, 1000);
+	expect(callsAfter).toBe(2);
+	expect(rAfter.labels.map(l => l.episode)).toEqual(["new:plan:P2"]);
+
+	const { cfg: cfgBefore } = homeCfg();
+	appendWatermark(cfgBefore.paths.score_state, 50);
+	const rBefore = updateLabels(cfgBefore, "", {
+		episodesFor: cutoff => (cutoff === 50 ? [oldEp, newEp] : [newEp]),
+		events: [{ type: "accept", agent: "old", plan: "plan", phase: "P1", rework: false }, { type: "accept", agent: "new", plan: "plan", phase: "P2", rework: false }],
+		runs: [{ ...run("done", 60), id: "old" }, { ...run("done", 250), id: "new" }],
+	}, 100 + cfgBefore.labels.episode_days * 86400);
+	expect(rBefore.labels.map(l => l.episode)).toEqual(["old:plan:P1", "new:plan:P2"]);
+});
+
+test("ompLabelUpdateInputs matches independent ompEpisodes byte-for-byte across windows and straddling briefs", () => {
+	const { home, cfg } = homeCfg();
+	const root = join(home, ".omp", "agent", "sessions");
+	const project = join(root, "-project");
+	mkdirSync(project, { recursive: true });
+	const now = 1800000000;
+	const windowStart = now - cfg.labels.episode_days * 86400;
+	const cutoff = windowStart + 500;
+	const oldMtime = windowStart - 1000;
+	const midMtime = windowStart + 200;
+	const freshMtime = cutoff + 200;
+
+	const f1 = join(project, "2020-01-01-late.jsonl");
+	writeFileSync(f1, JSON.stringify({ type: "session", padding: "x".repeat(5000) }) + "\n" + spawnMarker({ id: "helper-a", launchStart: 100 }) + sessionBody("2020-01-01T00:00:00Z"));
+	utimesSync(f1, oldMtime, oldMtime);
+
+	const f2 = join(project, "2020-01-02-split.jsonl");
+	const pad = "y".repeat(65530 - Buffer.byteLength(JSON.stringify({ type: "session", timestamp: "2027-01-01T00:00:00Z" }) + "\n"));
+	writeFileSync(f2, JSON.stringify({ type: "session", timestamp: "2027-01-01T00:00:00Z" }) + "\n" + JSON.stringify({ type: "message", pad }) + "\n" + spawnMarker({ id: "helper-a", launchStart: 500 }) + sessionBody("2027-01-01T00:00:01Z"));
+	utimesSync(f2, freshMtime, freshMtime);
+
+	const f3 = join(project, "2020-01-03-escaped.jsonl");
+	writeFileSync(f3, spawnMarker({ id: "mid-helper", launchStart: 300 }).replace("neurastream.agent", "\\u006eeurastream\\u002Eagent") + sessionBody("2026-12-20T00:00:00Z"));
+	utimesSync(f3, midMtime, midMtime);
+
+	const f4 = join(project, "legacy.jsonl");
+	writeFileSync(f4, spawnMarker({ id: "legacy-helper" }) + sessionBody("2026-12-25T00:00:00Z"));
+	utimesSync(f4, freshMtime, freshMtime);
+
+	const briefFile = join(project, "2026-12-20-briefs.jsonl");
+	writeFileSync(briefFile, [
+		JSON.stringify({ type: "session", timestamp: "2026-12-20T00:00:00Z" }),
+		JSON.stringify({ type: "message", timestamp: "2026-12-20T00:00:01Z", message: { role: "assistant", content: [{ type: "toolCall", id: "b1", name: "task", arguments: { context: "ctx", tasks: [{ name: "mid-helper", task: "do mid" }] } }] } }),
+		JSON.stringify({ type: "message", timestamp: "2026-12-20T00:00:02Z", message: { role: "toolResult", toolCallId: "b1", toolName: "task", isError: false, content: [{ type: "text", text: "Spawned agent `mid-helper`." }] } }),
+	].join("\n") + "\n");
+	utimesSync(briefFile, midMtime, midMtime);
+
+	const events: EpisodeScoreEvent[] = [
+		{ type: "accept", agent: "helper-a", launchStart: 500, plan: "plan", phase: "P1", ts: freshMtime },
+		{ type: "penalty", agent: "helper-a", plan: "plan", phase: "P1", ts: freshMtime + 1 },
+		{ type: "accept", agent: "mid-helper", launchStart: 300, plan: "plan", phase: "P1", ts: midMtime + 1 },
+		{ type: "accept", agent: "legacy-helper", plan: "plan", phase: "P1", ts: freshMtime + 2 },
+	];
+	mkdirSync(cfg.paths.score_state, { recursive: true });
+	writeFileSync(join(cfg.paths.score_state, "events.jsonl"), events.map(e => JSON.stringify(e)).join("\n") + "\n");
+
+	const fn = (tracesMod as Record<string, unknown>).ompLabelUpdateInputs as ((c: Config, m: number, ev: EpisodeScoreEvent[]) => { runs: Run[]; episodesFor: (k: number) => Episode[] }) | undefined;
+	expect(typeof fn).toBe("function");
+	const shared = fn!(cfg, Math.min(cutoff, windowStart), events);
+	expect(shared.episodesFor(cutoff)).toEqual(tracesMod.ompEpisodes(cfg, cutoff));
+	expect(shared.episodesFor(windowStart)).toEqual(tracesMod.ompEpisodes(cfg, windowStart));
+});
+
+test("labels update CLI reads runs, evidence, and briefs in a single pass", () => {
+	const { home, cfg } = homeCfg();
+	const root = join(home, ".omp", "agent", "sessions");
+	const project = join(root, "-project");
+	mkdirSync(project, { recursive: true });
+	const old = Math.floor(Date.now() / 1000) - 86400;
+	const recent = Math.floor(Date.now() / 1000) - 60;
+	const fSub = join(project, "sub.jsonl");
+	writeFileSync(fSub, spawnMarker({ id: "sub-1", launchStart: 1 }) + sessionBody(new Date(recent * 1000).toISOString()));
+	utimesSync(fSub, recent, recent);
+	const fOld = join(project, "old.jsonl");
+	writeFileSync(fOld, spawnMarker({ id: "old-1", launchStart: 2 }) + sessionBody("2020-01-01T00:00:00Z"));
+	utimesSync(fOld, 1577836800, 1577836800);
+	const fBrief = join(project, "2026-12-15-main.jsonl");
+	writeFileSync(fBrief, JSON.stringify({ type: "session", timestamp: new Date(recent * 1000).toISOString() }) + "\n");
+	utimesSync(fBrief, recent, recent);
+	appendWatermark(cfg.paths.score_state, old);
+
+	let readCalls = 0;
+	const origRead = fs.readFileSync;
+	const briefSpy = spyOn(tracesMod, "spawnBriefsIn");
+	const readSpy = spyOn(fs, "readFileSync").mockImplementation(((...args: Parameters<typeof fs.readFileSync>) => {
+		if (String(args[0]) === fSub) readCalls++;
+		return origRead(...args);
+	}) as typeof fs.readFileSync);
+	try {
+		expect(runLabels(["update", "--repo", "r"], { home })).toBe(0);
+	} finally {
+		readSpy.mockRestore();
+		briefSpy.mockRestore();
+	}
+	expect(readCalls).toBe(1);
+	expect(briefSpy.mock.calls.length).toBeLessThanOrEqual(1);
 });

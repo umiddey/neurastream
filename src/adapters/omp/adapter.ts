@@ -7,7 +7,7 @@ import { ompProviders } from "./providers.ts";
 import { runAdapterInstall } from "./install.ts";
 import { ompComplete, runMainLauncher } from "./launch.ts";
 import { defaultCompletedResults, defaultOwnerTurns, defaultRunSource } from "./sessions.ts";
-import { dumpModel, dumpParts, dumpPromptTokens, ompDumps, ompEpisodes, ompScoreTraces, ompTraceRuns, ompTraceSource, ompTraceStart, spawnBriefsIn, subagentTraces } from "./traces.ts";
+import { dumpModel, dumpParts, dumpPromptTokens, ompDumps, ompEpisodes, ompLabelUpdateInputs, ompScoreTraces, ompTraceRuns, ompTraceSource, ompTraceStart, spawnBriefsIn, subagentTraces } from "./traces.ts";
 
 export const ompAdapter: HarnessAdapter = {
 	name: "omp",
@@ -19,6 +19,7 @@ export const ompAdapter: HarnessAdapter = {
 	traceRuns: ompTraceRuns,
 	traceSource: ompTraceSource,
 	episodes: ompEpisodes,
+	labelUpdateInputs: ompLabelUpdateInputs,
 	traceStart: ompTraceStart,
 	dumps: ompDumps,
 	dumpModel,

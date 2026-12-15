@@ -4,7 +4,7 @@ import { ConfigError, loadConfig, type Config } from "../core/config.ts";
 import { nowSec } from "../core/clock.ts";
 import { goodSet, updateLabels } from "../core/label-update.ts";
 import { importWhytrailLabels } from "../core/label-import.ts";
-import { assignLabel } from "../core/labels.ts";
+import { assignLabel, readWatermark } from "../core/labels.ts";
 
 const USAGE = "usage: neurastream labels episodes [--since 30d] [--json]\n       neurastream labels import --repo <dir> [--since 30d] [--json]\n       neurastream labels update --repo <dir>\n       neurastream labels export --good [--min-age-days 14] [--json]\n       neurastream labels assign <episode> --party plan|implementer|both --why <text>";
 const SINCE = /^(\d+)([dhm])$/;
@@ -60,11 +60,18 @@ function runUpdate(args: string[], cfg: Config): number {
 	}
 	if (repo === undefined) { console.error(USAGE); return 2; }
 	const a = getAdapter(cfg);
+	const now = nowSec();
+	const windowStart = now - cfg.labels.episode_days * 86400;
+	const cutoff = readWatermark(cfg.paths.score_state) ?? windowStart;
+	const events = readEvents(cfg);
+	const shared = a.labelUpdateInputs?.(cfg, Math.min(cutoff, windowStart), events);
 	const result = updateLabels(cfg, repo, {
-		episodesFor: cutoff => a.episodes(cfg, cutoff),
-		events: readEvents(cfg),
-		runs: a.runSource(cfg).listRuns(nowSec() - cfg.labels.episode_days * 86400, { subOnly: true }),
-	}, nowSec());
+		episodesFor: shared ? shared.episodesFor : c => a.episodes(cfg, c),
+		events,
+		runs: shared
+			? (cutoff < windowStart ? shared.runs.filter(r => r.lastWriteAt >= windowStart) : shared.runs)
+			: a.runSource(cfg).listRuns(windowStart, { subOnly: true }),
+	}, now);
 	console.log(`labels update ${repo}: ${result.labels.length} label(s), ${result.imported.length} imported, ${result.flips.length} flip(s)`);
 	if (result.importError) console.error(`labels update: whytrail import skipped: ${result.importError}`);
 	for (const f of result.flips) console.log(`flipped ${f.episode} (party ${f.party}, fix ${f.fixSha})`);
