@@ -600,6 +600,35 @@ test("neurastream spawn: --no-wait leaves pane open; blocked state exits 1", asy
 	expect(JSON.parse(blockedOut[0]!)).toMatchObject({ ok: false, blocked: true, status: "blocked", keptPane: true });
 });
 
+test("neurastream spawn: a herdr agent_prompt_stalled send waits for the late pick-up instead of failing", async () => {
+	const stalled = "herdr agent prompt failed [agent_prompt_stalled]: agent prompt produced no observed working or blocked state within 5000 ms; current status is idle";
+	const cfg = setupSandbox();
+	const late = fakeRunner({ sendError: stalled, waitStates: ["working", "done"], readOutput: "P1 complete" });
+	const out: string[] = [];
+	const code = await runSpawn(["--agent", "omp-coder", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1", "--json"], {
+		loadConfig: () => cfg,
+		getRunner: () => late.runner,
+		out: (l) => out.push(l),
+		err: () => {},
+	});
+	expect(code).toBe(0);
+	expect(late.calls.map((c) => c.op).slice(0, 4)).toEqual(["start", "send", "wait", "wait"]);
+	expect(JSON.parse(out.at(-1)!)).toMatchObject({ ok: true, status: "done", output: "P1 complete" });
+
+	// never picked up: the stall still fails the spawn
+	const cfgLost = setupSandbox();
+	const lost = fakeRunner({ sendError: stalled, waitStates: ["idle"] });
+	const lostErr: string[] = [];
+	const lostCode = await runSpawn(["--agent", "omp-coder", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1"], {
+		loadConfig: () => cfgLost,
+		getRunner: () => lost.runner,
+		out: () => {},
+		err: (l) => lostErr.push(l),
+	});
+	expect(lostCode).toBe(1);
+	expect(lostErr.join("\n")).toContain("agent_prompt_stalled");
+});
+
 test("neurastream spawn: --no-wait records the pane after pick-up and `spawn sweep` closes it when done", async () => {
 	const cfg = setupSandbox();
 	const { runner, calls } = fakeRunner({

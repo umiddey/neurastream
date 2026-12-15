@@ -14,7 +14,7 @@ import { agentProvider, agentRole, isKeySpentText, reachableAgentsForRole, recor
 import { readIndex } from "../core/queue/lib.ts";
 import { rateLimited } from "../core/rate-limit.ts";
 import { recordSweepPane, sweepDoneSpawns } from "../core/spawn-panes.ts";
-import { buildSubagentEnv, resolveSpawnProfile, type AgentLifecycleState, type AgentRunner, type SpawnHandle, type SpawnProfile, type SpawnReadOptions } from "../core/runner.ts";
+import { buildSubagentEnv, resolveSpawnProfile, type AgentLifecycleState, type AgentRunner, type SpawnHandle, type SpawnProfile, type SpawnReadOptions, type SpawnSendResult } from "../core/runner.ts";
 import { getRunner, knownRunners } from "../runners/index.ts";
 
 export const SPAWN_USAGE = [
@@ -372,6 +372,23 @@ async function confirmPickUp(runner: AgentRunner, handle: SpawnHandle): Promise<
 }
 
 /**
+ * Sends the brief and waits for the helper's turn to end. herdr's `agent prompt --wait` returns
+ * agent_prompt_stalled when it sees no working state within its fixed 5000 ms, but the brief was
+ * accepted: a harness still loading a large repo picks it up later (four false stalls in one
+ * worktree on 2026-12-15, each closing a healthy pane). On that error the pick-up is confirmed the
+ * `--no-wait` way and the turn's end is waited for; a helper that never picks up keeps the error.
+ */
+async function sendAndWait(runner: AgentRunner, handle: SpawnHandle, brief: string, timeoutMs: number | undefined): Promise<SpawnSendResult> {
+	try {
+		return await runner.send(handle, brief, { wait: true, timeoutMs });
+	} catch (err) {
+		if (!(err instanceof Error && err.message.includes("agent_prompt_stalled"))) throw err;
+		if (!(await confirmPickUp(runner, handle))) throw err;
+		return await runner.wait(handle, timeoutMs === undefined ? {} : { timeoutMs });
+	}
+}
+
+/**
  * Finishes a `--no-wait` spawn: confirms pick-up (one Enter on the unsent-brief path), records the
  * pane for the sweep, and prints the result. `runSpawn` returns this promise
  * straight out of its launch loop — no new `await` may sit in that loop body (lint). All failures
@@ -722,7 +739,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 			}
 
 			waitingOnHelper = true;
-			const sent = await activeRunner.send(handle, brief, { wait: true, timeoutMs: resolvedProfile.timeoutMs });
+			const sent = await sendAndWait(activeRunner, handle, brief, resolvedProfile.timeoutMs);
 			waitingOnHelper = false;
 			const output = await activeRunner.read(handle, { source: "recent-unwrapped" });
 			const eventNow = nowSec();
