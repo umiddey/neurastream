@@ -1,9 +1,11 @@
 // Local-only spawn evidence. Citations are reads, never proof of an intended write.
+import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import type { Config } from "../config.ts";
 import { defaultRunner, type CommandRunner } from "../mr-sweep.ts";
 import * as q from "../queue/lib.ts";
-import { citedQuotes, parseMapLine } from "../reuse-map.ts";
+import { citedQuotes, freshGraph, parseMapLine } from "../reuse-map.ts";
+import { asObj } from "../pyjson.ts";
 import { jobHoldsName, readStaffingEntries } from "./state.ts";
 
 const MAX_CANDIDATES = 16;
@@ -24,6 +26,94 @@ export interface OverlapCandidate {
 	writes: string[];
 	reads: string[];
 	unavailable: boolean;
+}
+
+export interface OverlapAssessment {
+	left: OverlapCandidate;
+	right: OverlapCandidate;
+	confidence: "direct" | "possible";
+	paths: string[];
+	symbols: string[];
+	history: string[];
+}
+
+interface InterfaceLink {
+	from: string;
+	to: string;
+	symbol: string;
+}
+
+/** Optional evidence is bounded before parsing; absent or oversized evidence proves nothing. */
+function boundedText(file: string, limit: number): string | null {
+	try {
+		return statSync(file).size <= limit ? readFileSync(file, "utf8") : null;
+	} catch {
+		return null;
+	}
+}
+
+/** Read only a fresh Graphify map; never query, rebuild, or infer overlap from a common reader. */
+function interfaceLinks(repo: string): InterfaceLink[] {
+	const text = boundedText(path.join(repo, "graphify-out/graph.json"), 2_097_152);
+	if (!text || freshGraph(repo, [], undefined, { build: false }).length) return [];
+	try {
+		const graph = asObj(JSON.parse(text));
+		if (!graph || !Array.isArray(graph.nodes) || !Array.isArray(graph.links) || graph.nodes.length > 20_000 || graph.links.length > 40_000) return [];
+		const nodes = new Map<string, { file: string; label: string }>();
+		for (const raw of graph.nodes) {
+			const node = asObj(raw);
+			if (node && typeof node.id === "string" && typeof node.source_file === "string")
+				nodes.set(node.id, { file: node.source_file, label: typeof node.label === "string" ? node.label.slice(0, 80) : node.id.slice(0, 80) });
+		}
+		const links: InterfaceLink[] = [];
+		for (const raw of graph.links) {
+			const edge = asObj(raw);
+			if (!edge) continue;
+			const from = typeof edge.source === "string" ? nodes.get(edge.source) : undefined;
+			const to = typeof edge.target === "string" ? nodes.get(edge.target) : undefined;
+			if (from && to && from.file !== to.file)
+				links.push({ from: from.file, to: to.file, symbol: `${from.label} → ${to.label}` });
+		}
+		return links;
+	} catch {
+		return [];
+	}
+}
+
+/** Assess at most eight incoming/live plan pairs; missing evidence never turns into a refusal. */
+export function assessOverlap(candidates: OverlapCandidate[]): OverlapAssessment[] {
+	const out: OverlapAssessment[] = [];
+	const seen = new Set<string>();
+	const graphs = new Map<string, InterfaceLink[]>();
+	const histories = new Map<string, string>();
+	const bounded = candidates.slice(0, MAX_CANDIDATES);
+	for (let i = 0; i < bounded.length; i++) {
+		const left = bounded[i]!;
+		for (const right of bounded.slice(i + 1)) {
+			if ((!left.incoming && !right.incoming) || left.repo !== right.repo || out.length >= 8) continue;
+			const key = [left.plan, right.plan].toSorted().join("\0");
+			if (seen.has(key)) continue;
+			let paths = left.writes.filter(f => right.writes.includes(f)).slice(0, 4);
+			const confidence = paths.length ? "direct" : "possible";
+			const symbols: string[] = [];
+			if (!paths.length && left.writes.length && right.writes.length) {
+				if (!graphs.has(left.repo)) graphs.set(left.repo, interfaceLinks(left.repo));
+				const link = graphs.get(left.repo)!.find(l =>
+					(left.writes.includes(l.from) && right.writes.includes(l.to)) ||
+					(right.writes.includes(l.from) && left.writes.includes(l.to)));
+				if (link) {
+					paths = [link.from, link.to];
+					symbols.push(link.symbol);
+				}
+			}
+			if (!paths.length) continue;
+			seen.add(key);
+			if (!histories.has(left.repo)) histories.set(left.repo, boundedText(path.join(left.repo, ".git/MERGE_MSG"), 65_536) ?? "");
+			const conflicts = new Set([...histories.get(left.repo)!.matchAll(/^#\t(.+)$/gm)].map(m => m[1]!));
+			out.push({ left, right, confidence, paths, symbols, history: paths.filter(f => conflicts.has(f)) });
+		}
+	}
+	return out;
 }
 
 /** Normalize a path under its checkout; a linked checkout shares its main repo's identity. */

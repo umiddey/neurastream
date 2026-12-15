@@ -16,6 +16,7 @@ import { listOpenMrs, type CommandResult, type CommandRunner } from "../src/core
 import { unlandedRows } from "../src/core/wip-check.ts";
 import { fixturePlan } from "./fixtures/plan.ts";
 import { overlapCandidates } from "../src/core/guards/overlap.ts";
+import * as overlap from "../src/core/guards/overlap.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "spawn-mr-"));
 const HOME = join(TMP, "home");
@@ -295,6 +296,32 @@ test("overlap evidence distinguishes unavailable diffs and constrains intended w
 	const f = overlapFixture();
 	const [c] = overlapCandidates([{ plans: [f.files[0]], brief: `Writes: src/a.ts, ${f.tree}/src/b.ts, ../escape.ts\nReads: src/common.ts` }], f.config, [], NO_ORIGIN_RUNNER);
 	expect(c).toMatchObject({ writes: ["src/a.ts", "src/b.ts"], reads: ["src/read.ts"], unavailable: true });
+});
+
+test("shared fixture writes are direct; disjoint writes and common read-only dependencies are not overlap", () => {
+	const f = overlapFixture();
+	const candidates = overlapCandidates([
+		{ plans: [f.files[0]], brief: "Writes: tests/shared.ts, src/a.ts" },
+		{ plans: [f.files[1]], brief: "Writes: tests/shared.ts, src/b.ts" },
+	], f.config, [], NO_ORIGIN_RUNNER);
+	expect(overlap.assessOverlap(candidates)).toMatchObject([{ confidence: "direct", paths: ["tests/shared.ts"] }]);
+	candidates[1]!.writes = ["src/b.ts"];
+	expect(overlap.assessOverlap(candidates)).toEqual([]);
+	candidates[1]!.repo = f.other;
+	candidates[1]!.writes = ["tests/shared.ts"];
+	expect(overlap.assessOverlap(candidates)).toEqual([]);
+});
+
+test("local conflict history supports a write warning but cannot create one", () => {
+	const f = overlapFixture();
+	writeFileSync(join(f.repo, ".git/MERGE_MSG"), "Merge previous work\n\n# Conflicts:\n#\ttests/shared.ts\n");
+	const candidates = overlapCandidates([
+		{ plans: [f.files[0]], brief: "Writes: tests/shared.ts" },
+		{ plans: [f.files[1]], brief: "Writes: tests/shared.ts" },
+	], f.config, [], NO_ORIGIN_RUNNER);
+	expect(overlap.assessOverlap(candidates)).toMatchObject([{ confidence: "direct", history: ["tests/shared.ts"] }]);
+	candidates[1]!.writes = ["src/disjoint.ts"];
+	expect(overlap.assessOverlap(candidates)).toEqual([]);
 });
 
 afterAll(() => {

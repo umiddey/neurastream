@@ -11,6 +11,7 @@ import { plannerFile } from "../src/core/autonomy.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
 import { checkSpawn } from "../src/core/guards/spawn.ts";
 import { freshGraph, GRAPHIFY_VERSION, mapLine, type GraphifyResult, type ReuseGraph } from "../src/core/reuse-map.ts";
+import * as overlap from "../src/core/guards/overlap.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "reuse-spawn-"));
 const REPO = join(TMP, "repo");
@@ -78,6 +79,57 @@ const brief = (reuse: string): string => `Planner role for ${PLAN}\n\nDraft the 
 
 const spawn = (text: string, graph: ReuseGraph) =>
 	checkSpawn({ agent: "task", invocationKind: "task", brief: text, name: "ReusePlanner" }, cfg, undefined, undefined, graph);
+
+/** Real Graphify node/link shape; the seam builds only during test setup. */
+function interfaceGraph(direct = true): ReuseGraph {
+	return {
+		...fakeGraphify().graph,
+		build: (repo: string): GraphifyResult => {
+			mkdirSync(join(repo, "graphify-out"), { recursive: true });
+			writeFileSync(join(repo, "graphify-out/graph.json"), JSON.stringify({
+				nodes: [
+					{ id: "a", label: "caller", source_file: "src/a.ts" },
+					{ id: "b", label: "contract", source_file: "src/b.ts" },
+					{ id: "c", label: "common", source_file: "src/common.ts" },
+				],
+				links: [...(direct ? [{ source: "a", target: "b", relation: "calls" }] : []), { source: "a", target: "c", relation: "calls" }, { source: "b", target: "c", relation: "calls" }],
+			}));
+			return { status: 0, stdout: "", stderr: "" };
+		},
+	};
+}
+
+function interfaceCandidates(): overlap.OverlapCandidate[] {
+	return ["src/a.ts", "src/b.ts"].map((file, i) => ({
+		plan: `${PLAN}-${i}`, name: `writer${i}`, repo: REPO, incoming: true,
+		writes: [file], reads: ["src/common.ts"], unavailable: false,
+	}));
+}
+
+test("a fresh local map makes interface dependencies possible, never direct", () => {
+	expect(freshGraph(REPO, [], interfaceGraph())).toEqual([]);
+	const found = overlap.assessOverlap(interfaceCandidates());
+	expect(found).toMatchObject([{ confidence: "possible", paths: ["src/a.ts", "src/b.ts"], symbols: ["caller → contract"] }]);
+});
+
+test("a fresh graph's common read-only dependency is not a shared write", () => {
+	rmSync(join(REPO, "graphify-out"), { recursive: true, force: true });
+	expect(freshGraph(REPO, [], interfaceGraph(false))).toEqual([]);
+	expect(overlap.assessOverlap(interfaceCandidates())).toEqual([]);
+});
+
+test("a stale, absent or oversized graph gives no dependency warning and never rebuilds", () => {
+	rmSync(join(REPO, "graphify-out"), { recursive: true, force: true });
+	expect(freshGraph(REPO, [], interfaceGraph())).toEqual([]);
+	writeFileSync(join(REPO, "src/b.ts"), "export const b = 3;\n");
+	expect(overlap.assessOverlap(interfaceCandidates())).toEqual([]);
+	rmSync(join(REPO, "graphify-out"), { recursive: true, force: true });
+	expect(overlap.assessOverlap(interfaceCandidates())).toEqual([]);
+	mkdirSync(join(REPO, "graphify-out"));
+	writeFileSync(join(REPO, "graphify-out/graph.json"), " ".repeat(2_100_000));
+	expect(overlap.assessOverlap(interfaceCandidates())).toEqual([]);
+	writeFileSync(join(REPO, "src/b.ts"), "export const b = 2;\n");
+});
 
 test("a delegated planner brief with no map or none line is refused naming the reuse map", () => {
 	delegate();
