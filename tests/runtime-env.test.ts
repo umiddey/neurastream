@@ -193,6 +193,8 @@ printf 'unit run failed marker-${tag}\\n'`);
 exit 0`);
 	stub(dir, "xdg-open", `${recordHome("xdg-open")}
 exit 0`);
+	stub(dir, "open", `${recordHome("open")}
+exit 0`);
 	stub(dir, "wc-linter", `${recordHome("wc-linter")}
 printf '%s:1:1: E999${tag}U marker-${tag} finding\\n' "$1"`);
 	stub(dir, "herdr-fake", `${recordHome("herdr-fake")}
@@ -466,7 +468,8 @@ test("workspace setup callbacks (systemRunner, browser open) run with the curren
 		expect(r.stderr).toBe("");
 		expect(readRec("systemctl")).toBe(HOME_B);
 		m.ui.systemTerminal.open("http://127.0.0.1:57731/never-opened");
-		expect(readRec("xdg-open")).toBe(HOME_B);
+		// systemTerminal opens with `open` on darwin, xdg-open elsewhere; the matching stub records HOME.
+		expect(readRec(process.platform === "darwin" ? "open" : "xdg-open")).toBe(HOME_B);
 	});
 });
 

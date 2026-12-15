@@ -183,7 +183,10 @@ test("a clean owned worktree on a merged branch is removed after the close", () 
 	// git's -d cannot see the landing on the stale upstream, so the branch stays
 	expect(r.stdout).toContain("queue-close: branch F kept");
 	expect(git(R, "rev-parse", "--verify", "-q", "refs/heads/F").length).toBe(40);
-});
+// macOS runners need ~9 s for this close (ubuntu < 5 s): bun kills the close child at the 5 s
+// default, spawnSync then reports null, and the code assertion sees 1. Slow sibling closes pin
+// explicit test timeouts the same way (auto-close.test.ts).
+}, 15_000);
 
 test("a dirty owned worktree is kept with the reason and the close still succeeds", () => {
 	const dir = fresh("dirty");
