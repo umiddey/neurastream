@@ -3,7 +3,7 @@
 
 import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getAdapter, type HarnessAdapter } from "../src/adapters/index.ts";
@@ -20,7 +20,7 @@ import { defaultRunSource } from "../src/adapters/omp/sessions.ts";
 import type { AgentRunner, RunnerAgentInfo, SpawnHandle, SpawnLaunchSpec } from "../src/core/runner.ts";
 
 const REPO = join(import.meta.dir, "..");
-const TMP = mkdtempSync(join(tmpdir(), "neurastream-home-spawn-cli-"));
+const TMP = realpathSync(mkdtempSync(join(tmpdir(), "neurastream-home-spawn-cli-")));
 const HOME = join(TMP, "home");
 const TOY = join(TMP, "repo");
 const PLAN = join(TOY, "docs/plans/20261129_toy.md");

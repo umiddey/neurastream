@@ -1,6 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -14,7 +14,7 @@ afterAll(() => {
 });
 
 function home(): string {
-	const h = mkdtempSync(join(tmpdir(), "neurastream-score-run-"));
+	const h = realpathSync(mkdtempSync(join(tmpdir(), "neurastream-score-run-")));
 	ROOTS.push(h);
 	mkdirSync(join(h, "Work"), { recursive: true });
 	return h;

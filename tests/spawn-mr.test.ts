@@ -5,7 +5,7 @@
 // dir, no real forge.
 
 import { afterAll, expect, test } from "bun:test";
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SpawnEvent } from "../src/core/adapter.ts";
@@ -18,7 +18,7 @@ import { fixturePlan } from "./fixtures/plan.ts";
 import { overlapCandidates } from "../src/core/guards/overlap.ts";
 import * as overlap from "../src/core/guards/overlap.ts";
 
-const TMP = mkdtempSync(join(tmpdir(), "spawn-mr-"));
+const TMP = realpathSync(mkdtempSync(join(tmpdir(), "spawn-mr-")));
 const HOME = join(TMP, "home");
 const AGENT = join(HOME, ".omp/agent");
 const TOY = join(HOME, "projects/toy");
