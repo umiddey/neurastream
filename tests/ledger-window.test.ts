@@ -101,7 +101,8 @@ test("Main and sub message prefixes preserve the old Python JSON output", () => 
 	for (const row of rows) expect(row.messages[0]?.text).toBe(pyjson.pyDumps(content).slice(0, 20000));
 });
 
-test("large first user messages retain bounded prefixes in capped children", () => {
+// The capped child runs under systemd-run (Linux only).
+test.skipIf(process.platform !== "linux")("large first user messages retain bounded prefixes in capped children", () => {
 	const root = join(TMP, "allocation");
 	mkdirSync(join(root, "-project"), { recursive: true });
 	const file = join(root, "-project", "helper.jsonl");
