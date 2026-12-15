@@ -5,7 +5,7 @@ import type { MainSession, OwnerTurn, Run, RunMessage, RunSource, RunStatus, Tas
 import { bootSec, nowSec } from "../../core/clock.ts";
 import { canonicalPlan } from "../../core/episodes.ts";
 import { readBudgets } from "../../core/guards.ts";
-import { asObj, pyDumps } from "../../core/pyjson.ts";
+import { asObj, pyDumpsPrefix } from "../../core/pyjson.ts";
 import { readLines } from "../../core/owner-log.ts";
 
 function walk(dir: string, depth: number, out: string[]): void {
@@ -67,6 +67,29 @@ function costOf(m: Record<string, unknown>): number | null {
  *  extension host writes `{ id: <name> }` at session_start; `build` reads it back so
  *  `agent-score`/`agent-ledger` see the run as a named sub instead of `MAIN hh-mm-ss`. */
 export const SPAWN_NAME_ENTRY = "neurastream.agent";
+
+// A candidate marker may be anywhere and any ASCII character may use a JSON unicode escape.
+// Keep at most one maximally escaped token across fixed-size reads; build remains the authority.
+const SPAWN_MARKER_PATTERN = new RegExp([...SPAWN_NAME_ENTRY].map(ch =>
+	`(?:${ch === "." ? "\\." : ch}|\\\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")})`,
+).join(""), "i");
+
+function hasSpawnMarker(file: string): boolean {
+	const fd = openSync(file, "r");
+	try {
+		const buffer = Buffer.allocUnsafe(65536);
+		let carry = "";
+		for (;;) {
+			const count = readSync(fd, buffer, 0, buffer.length, null);
+			if (count === 0) return false;
+			const text = carry + buffer.toString("latin1", 0, count);
+			if (SPAWN_MARKER_PATTERN.test(text)) return true;
+			carry = text.slice(-(SPAWN_NAME_ENTRY.length * 6 - 1));
+		}
+	} finally {
+		closeSync(fd);
+	}
+}
 
 /** Ledger run id for a session file: `MAIN <HH-MM-SS>` for dated main files, stem otherwise. */
 export function runIdOf(file: string): string {
@@ -241,13 +264,13 @@ function build(file: string, cfg: Config, mtime: number, agentsDir: string): Run
 			messages.push({
 				role: typeof m.role === "string" ? m.role : "",
 				cost: lineCost,
-				text: pyDumps(m.content ?? "").slice(0, 20000),
+				text: pyDumpsPrefix(m.content ?? "", 20000),
 				ts,
 			});
 		} else if (m.role === "user" && !messages.length) {
 			// A sub keeps only its first user message: results (src/core/results.ts) price the run
 			// by the plan path that message names.
-			messages.push({ role: "user", cost: lineCost, text: pyDumps(m.content ?? "").slice(0, 20000), ts });
+			messages.push({ role: "user", cost: lineCost, text: pyDumpsPrefix(m.content ?? "", 20000), ts });
 		}
 	}
 
@@ -373,23 +396,13 @@ export function ompRunSource(root: string, cfg: Config): RunSource {
 					continue;
 				}
 				if (mtime < since) continue;
-				// subOnly callers need sub models only: a dated Main transcript is multi-MB, so peek its
-				// first 4 KB and build it only when the spawn-name marker makes it a named helper
-				// (36.9 s → ~2 s across a 46-day scan). Undated files are already subs.
+				// Undated files are subs; dated files need full-file candidate discovery before build.
 				if (opts?.subOnly && /^\d{4}/.test(basename(file).slice(0, -6))) {
-					let head = "";
 					try {
-						const fd = openSync(file, "r");
-						try {
-							const buf = Buffer.alloc(4096);
-							head = buf.toString("utf8", 0, readSync(fd, buf, 0, 4096, 0));
-						} finally {
-							closeSync(fd);
-						}
+						if (!hasSpawnMarker(file)) continue;
 					} catch {
 						continue;
 					}
-					if (!head.includes(SPAWN_NAME_ENTRY)) continue;
 				}
 				const run = build(file, cfg, mtime, agentsDirOf(root, cfg));
 				if (run) runs.push(run);

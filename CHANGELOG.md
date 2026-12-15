@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `labels update` bounds transcript-prefix serialization instead of encoding discarded message tails, and skips building unused Main runs. Named helpers are still discovered anywhere in dated transcripts, including escaped markers.
+
 ## 0.3.72
 
 ### Fixed

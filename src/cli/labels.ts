@@ -63,7 +63,7 @@ function runUpdate(args: string[], cfg: Config): number {
 	const result = updateLabels(cfg, repo, {
 		episodesFor: cutoff => a.episodes(cfg, cutoff),
 		events: readEvents(cfg),
-		runs: a.runSource(cfg).listRuns(nowSec() - cfg.labels.episode_days * 86400),
+		runs: a.runSource(cfg).listRuns(nowSec() - cfg.labels.episode_days * 86400, { subOnly: true }),
 	}, nowSec());
 	console.log(`labels update ${repo}: ${result.labels.length} label(s), ${result.imported.length} imported, ${result.flips.length} flip(s)`);
 	if (result.importError) console.error(`labels update: whytrail import skipped: ${result.importError}`);

@@ -61,13 +61,10 @@ test("listRuns skips a session older than the window without reading it", () => 
 	expect(elapsedMs).toBeLessThan(1000);
 });
 
-// Fallback deliberately exercises unchanged production code before the prefix helper exists.
-const prefix = (value: unknown, limit: number): string =>
-	(pyjson as typeof pyjson & { pyDumpsPrefix?: (v: unknown, n: number) => string }).pyDumpsPrefix?.(value, limit)
-	?? pyjson.pyDumps(value).slice(0, limit);
+const prefix = pyjson.pyDumpsPrefix;
 
 test("prefix preserves Python JSON code units at every escape and nesting boundary", () => {
-	for (const value of ['é😀\ud800\udfff\n\t"\\\0', { 'é"': [true, null, new pyjson.PyFloat(-0), { nested: "😀" }] }]) {
+	for (const value of ['é😀\ud800\udfff\n\t"\\\0', { 'é"': [true, null, new pyjson.PyFloat(-0), { nested: "😀" }] }, Array(3), [1, undefined, false]]) {
 		const full = pyjson.pyDumps(value);
 		for (let limit = 0; limit <= full.length + 1; limit++) expect(prefix(value, limit)).toBe(full.slice(0, limit));
 	}
@@ -87,8 +84,21 @@ test("discarded N/2N nested tails have fixed traversal work", () => {
 		expect(prefix(value, 20000)).toBe(pyjson.pyDumps({ head: Array(5000).fill("x") }).slice(0, 20000));
 		visits.push(reads);
 	}
+	console.log("prefix traversal N/2N", visits);
 	expect(visits[0]).toBeLessThanOrEqual(4000);
 	expect(visits[1]).toBe(visits[0]);
+});
+
+test("Main and sub message prefixes preserve the old Python JSON output", () => {
+	const root = join(TMP, "messages");
+	mkdirSync(join(root, "-project"), { recursive: true });
+	const content = [{ type: "text", text: 'é😀\n"\\'.repeat(5000) }];
+	const line = JSON.stringify({ message: { role: "user", content } }) + "\n";
+	writeFileSync(join(root, "-project", "2026-12-15-main.jsonl"), line);
+	writeFileSync(join(root, "-project", "helper.jsonl"), line);
+	const rows = ompRunSource(root, cfg).listRuns(0);
+	expect(rows.map(row => row.kind).toSorted()).toEqual(["main", "sub"]);
+	for (const row of rows) expect(row.messages[0]?.text).toBe(pyjson.pyDumps(content).slice(0, 20000));
 });
 
 test("large first user messages retain bounded prefixes in capped children", () => {
@@ -132,6 +142,7 @@ test("sub discovery scans marker-free N/2N files with fixed read buffers", () =>
 		try {
 			expect(ompRunSource(root, cfg).listRuns(0, { subOnly: true })).toEqual([]);
 		} finally { read.mockRestore(); }
+		console.log("discovery scan", JSON.stringify({ size, bytes, largest }));
 		expect(bytes).toBeGreaterThanOrEqual(size);
 		expect(largest).toBeLessThanOrEqual(65536);
 	}
