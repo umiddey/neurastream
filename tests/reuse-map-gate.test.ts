@@ -344,3 +344,30 @@ test("P2b: a plan check whose query budget is spent refuses reuse map slow — r
 	expect(reuseMapWriteProblems(text, PLAN, cfg, fake.graph, { until: 0 })).toEqual([SLOW_RETRY]);
 	expect(fake.queries()).toBe(0);
 });
+
+test("P15: a citation whose source line contains double quotes or checked: passes when exact and refuses when wrong", () => {
+	writeFileSync(join(REPO, "src/a.ts"), 'export const a = 1;\nconst status = "open";\nconst tag = "checked: foo";\n');
+	spawnSync("git", ["-C", REPO, "add", "src/a.ts"], { encoding: "utf8" });
+	spawnSync("git", ["-C", REPO, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "quotes"], {
+		encoding: "utf8",
+	});
+	const ok = judge(
+		planWith(
+			'## Reuse\n- map: graphify "gate" → src/a.ts, src/b.ts — cite: 2\n'
+				+ '- new: the gate — checked: src/a.ts:2 "const status = "open";" — reuse: "existing a"\n'
+				+ '- new: the meta — checked: src/a.ts:3 "const tag = "checked: foo";" — reuse: existing\n'
+				+ '- new: the other half — checked: src/b.ts:1 "export const b = 2;" — reuse: existing b\n\n',
+		),
+	);
+	expect(ok.allow).toBe(true);
+
+	const bad = judge(
+		planWith(
+			'## Reuse\n- map: graphify "gate" → src/a.ts, src/b.ts — cite: 2\n'
+				+ '- new: the gate — checked: src/a.ts:2 "const status = "closed";" — reuse: "existing a"\n'
+				+ '- new: the other half — checked: src/b.ts:1 "export const b = 2;" — reuse: existing b\n\n',
+		),
+	);
+	expect(bad.allow).toBe(false);
+	expect(bad.reason).toContain("src/a.ts:2");
+});
