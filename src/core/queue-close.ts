@@ -290,7 +290,7 @@ export function queueClose(args: string[], cfg: Config, source?: RunSource): num
 		if (!mv.ok) die(`git mv failed: ${mv.out}`);
 		if (listInside) git(top.out, "add", "--", listRel);
 		const msg = cancelling ? `chore(plans): cancel ${path.basename(file)} (owner)` : `chore(plans): archive ${path.basename(file)} (done check passed)`;
-		const c = spawnSync("git", ["-C", top.out, "commit", "-m", msg, "--", rel, destRel, ...(listInside ? [listRel] : [])], { stdio: "inherit" });
+		const c = spawnSync("git", ["-C", top.out, "commit", "-m", msg, "--", rel, destRel, ...(listInside ? [listRel] : [])], { stdio: "inherit", env: process.env });
 		if (c.status !== 0) {
 			git(top.out, "mv", destRel, rel);
 			if (cancelling) {

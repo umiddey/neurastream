@@ -29,7 +29,7 @@ export type Runner = (args: string[]) => RunnerResult;
 
 // Production runner: one systemctl (or any) command, stderr captured for the error path.
 export const systemRunner: Runner = args => {
-	const r = spawnSync(args[0]!, args.slice(1), { encoding: "utf8", timeout: 30000 });
+	const r = spawnSync(args[0]!, args.slice(1), { encoding: "utf8", timeout: 30000, env: process.env });
 	return { status: r.status, stderr: r.stderr ?? "" };
 };
 
@@ -43,11 +43,11 @@ export interface Terminal {
 // Production terminal. sh reads the answer from the inherited terminal, so uiOn stays synchronous.
 export const systemTerminal: Terminal = {
 	ask(question) {
-		const r = spawnSync("sh", ["-c", 'printf "%s" "$1" >&2; read -r answer; printf "%s" "$answer"', "sh", question], { encoding: "utf8", stdio: ["inherit", "pipe", "inherit"] });
+		const r = spawnSync("sh", ["-c", 'printf "%s" "$1" >&2; read -r answer; printf "%s" "$answer"', "sh", question], { encoding: "utf8", stdio: ["inherit", "pipe", "inherit"], env: process.env });
 		return r.stdout ?? "";
 	},
 	open(url) {
-		spawnSync(process.platform === "darwin" ? "open" : "xdg-open", [url], { stdio: "ignore" });
+		spawnSync(process.platform === "darwin" ? "open" : "xdg-open", [url], { stdio: "ignore", env: process.env });
 	},
 };
 

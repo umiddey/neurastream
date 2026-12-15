@@ -228,7 +228,7 @@ export function gcSnapshots(stateDir: string, now = Date.now()): void {
 }
 
 function git(cwd: string, args: string[]): Buffer | null {
-	const r = spawnSync("git", args, { cwd, encoding: "buffer", maxBuffer: 1 << 30 });
+	const r = spawnSync("git", args, { cwd, env: process.env, encoding: "buffer", maxBuffer: 1 << 30 });
 	return r.status === 0 ? r.stdout : null;
 }
 

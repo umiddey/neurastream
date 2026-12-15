@@ -18,7 +18,7 @@ const DATA_MARK = "/* === DATA === */";
 const END_DATA_MARK = "/* === END DATA === */";
 export interface RunnerResult { status: number | null; stderr: string; stdout?: string }
 export type Runner = (args: string[]) => RunnerResult;
-export const systemRunner: Runner = args => { const r = spawnSync("systemctl", args, { encoding:"utf8" }); return { status:r.status, stderr:r.stderr ?? "", stdout:r.stdout ?? "" }; };
+export const systemRunner: Runner = args => { const r = spawnSync("systemctl", args, { encoding:"utf8", env:process.env }); return { status:r.status, stderr:r.stderr ?? "", stdout:r.stdout ?? "" }; };
 export interface Setup { home?: string; runner?: Runner; tailscale?: Tailscale }
 export function pagesOn(opts: Setup & { port?: number; dir?: string }): number {
  const home = opts.home ?? homedir(), runner = opts.runner ?? systemRunner, ts = opts.tailscale ?? realTailscale;

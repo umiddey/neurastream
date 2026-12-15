@@ -16,7 +16,7 @@ import { MAX_TERMS, NONE_TERMS_MIN, citedQuotes, hasBareChecked, isMapOrNoneLine
 
 /** `{ ok, out }` from a git run in `cwd` (stdout+stderr, trimmed). */
 export function gitOut(cwd: string, ...args: string[]): { ok: boolean; out: string } {
-	const r = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8" });
+	const r = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", env: process.env });
 	return { ok: r.status === 0, out: `${r.stdout ?? ""}${r.stderr ?? ""}`.trim() };
 }
 

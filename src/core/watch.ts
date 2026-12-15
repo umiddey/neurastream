@@ -48,7 +48,7 @@ export type UnitLister = () => FailedUnit[];
 /** The last error-looking line of a unit's user journal, or "" when none is readable. */
 function lastErrorLine(unit: string): string {
 	try {
-		const r = spawnSync("journalctl", ["--user", "-u", unit, "-n", "200", "--no-pager", "-o", "cat"], { encoding: "utf8", timeout: 30000 });
+		const r = spawnSync("journalctl", ["--user", "-u", unit, "-n", "200", "--no-pager", "-o", "cat"], { encoding: "utf8", timeout: 30000, env: process.env });
 		if (r.status !== 0 || !r.stdout) return "";
 		const lines = r.stdout.split("\n").filter(l => l.trim());
 		for (let i = lines.length - 1; i >= 0; i--) {
@@ -66,7 +66,7 @@ function lastErrorLine(unit: string): string {
 export const systemUnitLister: UnitLister = () => {
 	let names: string[] = [];
 	try {
-		const r = spawnSync("systemctl", ["--user", "list-units", "--state=failed", "--no-legend", "--no-pager"], { encoding: "utf8", timeout: 30000 });
+		const r = spawnSync("systemctl", ["--user", "list-units", "--state=failed", "--no-legend", "--no-pager"], { encoding: "utf8", timeout: 30000, env: process.env });
 		if (r.status !== 0 || !r.stdout) return [];
 		names = r.stdout.split("\n").map(l => l.trim().split(/\s+/)[0] ?? "").filter(n => n.includes("."));
 	} catch {

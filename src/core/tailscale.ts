@@ -20,7 +20,7 @@ export interface Tailscale {
 }
 
 function firstStdoutLine(args: string[]): string | null {
-	const r = spawnSync("tailscale", args, { encoding: "utf8", timeout: 8000 });
+	const r = spawnSync("tailscale", args, { encoding: "utf8", timeout: 8000, env: process.env });
 	if (r.error || r.status !== 0) return null;
 	const line = (r.stdout ?? "").split("\n").map(l => l.trim()).filter(Boolean)[0];
 	return line || null;
@@ -138,7 +138,7 @@ export function createCachedWhois(
 }
 
 function rawWhois(peer: string): string | null {
-	const r = spawnSync("tailscale", ["whois", "--json", peer], { encoding: "utf8", timeout: 8000 });
+	const r = spawnSync("tailscale", ["whois", "--json", peer], { encoding: "utf8", timeout: 8000, env: process.env });
 	if (r.error || r.status !== 0) return null;
 	return parseWhoisLogin(r.stdout ?? "");
 }
@@ -156,7 +156,7 @@ export const realTailscale: Tailscale = {
 	},
 	dnsName() {
 		try {
-			const r = spawnSync("tailscale", ["status", "--self", "--json"], { encoding: "utf8", timeout: 8000 });
+			const r = spawnSync("tailscale", ["status", "--self", "--json"], { encoding: "utf8", timeout: 8000, env: process.env });
 			if (r.error || r.status !== 0) return null;
 			const parsed = JSON.parse(r.stdout ?? "") as { Self?: { DNSName?: unknown } };
 			const name = parsed.Self?.DNSName;
@@ -170,7 +170,7 @@ export const realTailscale: Tailscale = {
 	},
 	logins() {
 		try {
-			const r = spawnSync("tailscale", ["status", "--json"], { encoding: "utf8", timeout: 8000 });
+			const r = spawnSync("tailscale", ["status", "--json"], { encoding: "utf8", timeout: 8000, env: process.env });
 			if (r.error || r.status !== 0) return null;
 			const parsed = JSON.parse(r.stdout ?? "") as { User?: unknown };
 			const users = parsed.User;
@@ -186,7 +186,7 @@ export const realTailscale: Tailscale = {
 		}
 	},
 	state() {
-		const r = spawnSync("tailscale", ["status", "--json"], { encoding: "utf8", timeout: 8000 });
+		const r = spawnSync("tailscale", ["status", "--json"], { encoding: "utf8", timeout: 8000, env: process.env });
 		if (r.error) return (r.error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "stopped";
 		if (r.status !== 0) return "stopped";
 		return parseBackendState(r.stdout ?? "");

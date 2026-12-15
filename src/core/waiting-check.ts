@@ -40,13 +40,13 @@ interface CacheRec {
 /** bash -lc with the configured timeout: only whether the command still passes matters, not its output. */
 export function spawnHoldRunner(timeoutSec: number): HoldRunner {
 	return (cmd, cwd) => {
-		const res = spawnSync("bash", ["-lc", cmd], { cwd, timeout: timeoutSec * 1000, stdio: "ignore" });
+		const res = spawnSync("bash", ["-lc", cmd], { cwd, timeout: timeoutSec * 1000, stdio: "ignore", env: process.env });
 		return { code: typeof res.status === "number" ? res.status : null };
 	};
 }
 
 function gitHead(dir: string): string {
-	const res = spawnSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" });
+	const res = spawnSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8", env: process.env });
 	return res.status === 0 ? res.stdout.trim() : "";
 }
 

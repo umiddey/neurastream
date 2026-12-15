@@ -1341,7 +1341,7 @@ export function liveHerdrSubagents(env: Record<string, string | undefined>, cfg:
 	if (staffed.size === 0) return [];
 	const heavyOwner = activeHeavyOwner(cfg);
 	const bin = env.HERDR_BIN_PATH || "herdr";
-	const r = spawnSync(bin, ["agent", "list"], { encoding: "utf8", timeout: 2000 });
+	const r = spawnSync(bin, ["agent", "list"], { encoding: "utf8", timeout: 2000, env });
 	if (r.status !== 0 || !r.stdout) return [];
 	try {
 		const agents = parseAgentList(JSON.parse(r.stdout));

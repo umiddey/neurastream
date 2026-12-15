@@ -86,7 +86,7 @@ const PRODUCT_TIMEOUT_MS = 10_000;
 function recordProducts(cfg: Config, repoDir: string, now: number): string[] {
 	const skipped: string[] = [];
 	for (const [name, cmd] of Object.entries(cfg.metrics.product_cmds[repoDir] ?? {})) {
-		const proc = Bun.spawnSync(["sh", "-c", cmd], { cwd: repoDir, stdout: "pipe", stderr: "pipe", timeout: PRODUCT_TIMEOUT_MS });
+		const proc = Bun.spawnSync(["sh", "-c", cmd], { cwd: repoDir, stdout: "pipe", stderr: "pipe", timeout: PRODUCT_TIMEOUT_MS, env: process.env });
 		const out = proc.stdout.toString().trim();
 		const value = Number(out);
 		if (proc.exitCode !== 0 || out === "" || !Number.isFinite(value)) {

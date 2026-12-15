@@ -21,7 +21,7 @@ const TEMPLATES = join(dirname(fileURLToPath(import.meta.url)), "../../templates
 
 /** launchctl: the macOS counterpart of systemRunner. */
 const launchctlRunner: Runner = args => {
-	const r = spawnSync("launchctl", args, { encoding: "utf8" });
+	const r = spawnSync("launchctl", args, { encoding: "utf8", env: process.env });
 	return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
 };
 

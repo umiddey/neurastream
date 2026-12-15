@@ -73,6 +73,7 @@ function lint(path: string, linters: WriteCheckLinter[], wc: WriteCheckConfig, f
 		const [cmd = "", ...args] = argv;
 		const r = spawnSync(cmd, args, {
 			cwd: dirname(path),
+			env: process.env,
 			encoding: "utf8",
 			timeout: wc.timeout_ms,
 			maxBuffer: 16 * 1024 * 1024,
