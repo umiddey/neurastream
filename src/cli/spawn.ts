@@ -622,6 +622,8 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 		return 2;
 	}
 
+	if (decision.inject) deps.err(decision.inject);
+
 	const planPath = inferPlanPath(parsed, brief, cfg);
 	let currentAgent = parsed.agent;
 	let failoverFrom: string | undefined;

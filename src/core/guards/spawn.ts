@@ -17,6 +17,7 @@ import type { Plan } from "../queue/lib.ts";
 import { realGraphify, type ReuseGraph } from "../reuse-map.ts";
 import { claimStoreFor, pathId, routeTeam, teamDir, type TeamEntry } from "../team-client.ts";
 import { plannerPlanProblem, plannerRolePlan, recordPlannerSpawn } from "./planner.ts";
+import { overlapAdvice, type OverlapLaunch } from "./overlap.ts";
 import { reuseMapBriefProblems } from "./plan-edit.ts";
 import { isReviewSpawn, pendingWorkProblem, readMrCache, recordReviewSpawn, reviewPassProblem, reviewRole } from "./review.ts";
 import {
@@ -508,7 +509,10 @@ export function spawnProblem(
 	runner: CommandRunner = defaultRunner,
 	spawner: Spawner = "main",
 	graph: ReuseGraph = realGraphify,
+	advice: string[] = [],
+	runs?: RunSource,
 ): string | null {
+	const launches: OverlapLaunch[] = [];
 	const roles: Record<string, string | null> = {};
 	const plannerRoles: Record<string, string> = {};
 	const tasks = Array.isArray(input?.tasks) ? input.tasks : [];
@@ -599,6 +603,7 @@ export function spawnProblem(
 			for (const f of plans) staffing[f] = { ...staffing[f], [label]: role.plan === f ? "review" : "implementer" };
 		}
 		files.push(...plans);
+		if (!role.plan) launches.push({ plans, brief: text, name: label });
 	}
 	Object.assign(budgets, named);
 	// Who is limited and who goes first come from live data and ledger.prefer (plan 20261025_1700
@@ -643,6 +648,7 @@ export function spawnProblem(
 		cfg,
 	);
 	if (verdict) return verdict;
+	advice.push(...overlapAdvice(launches, cfg, runningJobs, runner, runs));
 	for (const [name, plan] of Object.entries(roles)) recordReviewSpawn(name, plan, cfg.paths);
 	for (const [name, plan] of Object.entries(plannerRoles)) recordPlannerSpawn(name, plan, cfg.paths);
 	return null;
@@ -652,7 +658,7 @@ export function spawnProblem(
  * A `task` launch: the cancel check, the spawn gates, then the records. Main's and a sub's launch
  * both come through here (plan 20261028_1600 P4i). Returns the refusal, or null.
  */
-export function taskLaunch(input: Record<string, unknown>, cfg: Config, runningJobs: string[] | undefined, spawner: Spawner, runs?: RunSource): string | null {
+export function taskLaunch(input: Record<string, unknown>, cfg: Config, runningJobs: string[] | undefined, spawner: Spawner, runs?: RunSource, advice: string[] = []): string | null {
 	const pending = q.cancelPending(cfg.paths);
 	if (pending) {
 		log(cfg.paths.guard_log, `BLOCK spawn: cancel pending (${pending.words})`);
@@ -663,7 +669,7 @@ export function taskLaunch(input: Record<string, unknown>, cfg: Config, runningJ
 	const files: string[] = [];
 	const budgets: Record<string, number | null> = {};
 	const staffing: Record<string, StaffingRoles> = {};
-	const why = spawnProblem(input, cfg, files, budgets, staffing, runningJobs, defaultRunner, spawner);
+	const why = spawnProblem(input, cfg, files, budgets, staffing, runningJobs, defaultRunner, spawner, realGraphify, advice, runs);
 	if (why) {
 		log(cfg.paths.guard_log, `BLOCK spawn: ${why}`);
 		return why;
@@ -804,6 +810,7 @@ function checkSpawnRules(e: SpawnEvent, cfg: Config, runner: CommandRunner = def
 	const staffing: Record<string, StaffingRoles> = {};
 	if (delegatedPlanner && e.name && plannerFor) staffing[plannerFor] = { [e.name]: "planner" };
 	else for (const f of named) staffing[f] = { [e.name || e.agent]: e.name ? (role.plan === f ? "review" : "implementer") : null };
+	const advice = delegatedPlanner || role.plan ? [] : overlapAdvice([{ plans: named, brief: e.brief, name: e.name ?? e.agent }], cfg, e.runningJobs, runner, runs);
 	const staffFail = recordSpawns(named, cfg.paths, staffing);
 	if (staffFail) {
 		const staffRefusal = staffingProblem(staffFail);
@@ -813,5 +820,5 @@ function checkSpawnRules(e: SpawnEvent, cfg: Config, runner: CommandRunner = def
 	if (e.name) recordReviewSpawn(e.name, role.plan, cfg.paths);
 	// planner mode P2 (b): the approved planner spawn binds its name to the plan its brief named.
 	if (delegatedPlanner && e.name && plannerFor) recordPlannerSpawn(e.name, plannerFor, cfg.paths);
-	return ALLOW;
+	return advice.length ? { ...ALLOW, inject: advice.join("\n") } : ALLOW;
 }

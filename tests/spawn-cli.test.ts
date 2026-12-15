@@ -220,6 +220,39 @@ function fakeRunner(opts: { sendState?: "idle" | "done" | "blocked"; sendError?:
 	};
 }
 
+for (const json of [false, true]) test(`named CLI shows overlap advice and exits zero (json=${json})`, async () => {
+	const cfg = setupSandbox();
+	const git = (args: string[]) => {
+		const r = spawnSync("git", ["-C", TOY, ...args], { encoding: "utf8" });
+		expect(r.status).toBe(0);
+	};
+	git(["add", "src/a.ts"]);
+	git(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base"]);
+	git(["update-ref", "refs/remotes/origin/trunk", "HEAD"]);
+	git(["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk"]);
+	git(["checkout", "-qb", "feat/live"]);
+	writeFileSync(join(TOY, "src/a.ts"), "export const a = 2;\n");
+	git(["add", "src/a.ts"]);
+	git(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "live edit"]);
+	const live = join(TOY, "docs/plans/live.md");
+	writeFileSync(live, PLAN_TEXT.replace("feat/toy", "feat/live"));
+	writeFileSync(INDEX, `${PLAN}\n${live}\n`);
+	writeFileSync(join(STATE, "staffing.json"), JSON.stringify({ [live]: { names: ["keeper"] } }));
+	const fake = fakeRunner({ agents: [{ name: "keeper", kind: "omp", paneId: "w1:p1", state: "working", cwd: TOY }], waitStates: ["working"] });
+	const err: string[] = [];
+	const out: string[] = [];
+	const code = await runSpawn(["--agent", "omp-coder", "--name", "next", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1\nWrites: src/a.ts", "--no-wait", ...(json ? ["--json"] : [])], {
+		loadConfig: () => cfg, getRunner: () => fake.runner, out: l => out.push(l), err: l => err.push(l),
+	});
+	expect(code).toBe(0);
+	expect(err.join("\n")).toContain("spawn overlap (direct)");
+	expect(err.join("\n")).toContain(PLAN);
+	expect(err.join("\n")).toContain(live);
+	expect(err.join("\n")).toContain("src/a.ts");
+	if (json) expect(JSON.parse(out[0]!).ok).toBe(true);
+	else expect(out.join("\n")).toContain("spawned next");
+});
+
 test("ompAdapter.subagentLaunchSpec builds omp args with optional model and env", () => {
 	const adapter = getAdapter({ harness: "omp" });
 	expect(

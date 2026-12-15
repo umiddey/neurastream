@@ -2,6 +2,8 @@
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import type { Config } from "../config.ts";
+import type { RunSource } from "../adapter.ts";
+import { nowSec } from "../clock.ts";
 import { defaultRunner, type CommandRunner } from "../mr-sweep.ts";
 import * as q from "../queue/lib.ts";
 import { citedQuotes, freshGraph, parseMapLine } from "../reuse-map.ts";
@@ -87,20 +89,24 @@ export function assessOverlap(candidates: OverlapCandidate[]): OverlapAssessment
 	const graphs = new Map<string, InterfaceLink[]>();
 	const histories = new Map<string, string>();
 	const bounded = candidates.slice(0, MAX_CANDIDATES);
+	const writes = new Map(bounded.map(c => [c, new Set(c.writes)]));
 	for (let i = 0; i < bounded.length; i++) {
 		const left = bounded[i]!;
-		for (const right of bounded.slice(i + 1)) {
+		const leftWrites = writes.get(left)!;
+		for (let j = i + 1; j < bounded.length; j++) {
+			const right = bounded[j]!;
+			const rightWrites = writes.get(right)!;
 			if ((!left.incoming && !right.incoming) || left.repo !== right.repo || out.length >= 8) continue;
 			const key = [left.plan, right.plan].toSorted().join("\0");
 			if (seen.has(key)) continue;
-			let paths = left.writes.filter(f => right.writes.includes(f)).slice(0, 4);
+			let paths = left.writes.filter(f => rightWrites.has(f)).slice(0, 4);
 			const confidence = paths.length ? "direct" : "possible";
 			const symbols: string[] = [];
 			if (!paths.length && left.writes.length && right.writes.length) {
 				if (!graphs.has(left.repo)) graphs.set(left.repo, interfaceLinks(left.repo));
 				const link = graphs.get(left.repo)!.find(l =>
-					(left.writes.includes(l.from) && right.writes.includes(l.to)) ||
-					(right.writes.includes(l.from) && left.writes.includes(l.to)));
+					(leftWrites.has(l.from) && rightWrites.has(l.to)) ||
+					(rightWrites.has(l.from) && leftWrites.has(l.to)));
 				if (link) {
 					paths = [link.from, link.to];
 					symbols.push(link.symbol);
@@ -114,6 +120,30 @@ export function assessOverlap(candidates: OverlapCandidate[]): OverlapAssessment
 		}
 	}
 	return out;
+}
+
+/** Deliver bounded advice separately from pending-work proof and every refusal gate. */
+export function overlapAdvice(
+	launches: OverlapLaunch[], cfg: Config, runningJobs: string[] | undefined,
+	run: CommandRunner = defaultRunner, source?: RunSource,
+): string[] {
+	if (!launches.length || (launches.length === 1 && launches[0]!.plans.length === 1 && !runningJobs?.length)) return [];
+	const briefs: Record<string, string> = {};
+	if (runningJobs?.length && source) {
+		// Older briefs are unavailable evidence; never scan the entire session archive on spawn.
+		for (const r of source.listRuns(nowSec() - 86_400, { subOnly: true })) {
+			if (r.kind !== "sub" || !runningJobs.includes(r.id)) continue;
+			const first = r.messages.find(m => m.role === "user");
+			if (first) briefs[r.id] = first.text;
+		}
+	}
+	return assessOverlap(overlapCandidates(launches, cfg, runningJobs, run, briefs)).map(pair => {
+		const first = pair.left.incoming && !pair.right.incoming ? pair.right : pair.left;
+		const next = first === pair.left ? pair.right : pair.left;
+		const symbols = pair.symbols.length ? `; interface ${pair.symbols.join(", ")}` : "";
+		const history = pair.history.length ? `; local conflict history: ${pair.history.join(", ")}` : "";
+		return `spawn overlap (${pair.confidence}): ${pair.left.plan.slice(-240)} [${pair.left.name.slice(0, 64)}] ↔ ${pair.right.plan.slice(-240)} [${pair.right.name.slice(0, 64)}]; paths: ${pair.paths.map(p => p.slice(0, 160)).join(", ")}${symbols}${history}. Suggested order: ${first.name.slice(0, 64)} then ${next.name.slice(0, 64)}; confirm the shared interface first. Add 1A Waits on only after Main confirms a dependency.`;
+	});
 }
 
 /** Normalize a path under its checkout; a linked checkout shares its main repo's identity. */
@@ -147,7 +177,8 @@ export function overlapCandidates(
 		for (const name of entry?.names ?? []) {
 			if (entry?.roles?.[name] || !jobHoldsName(name, runningJobs) || selected.length >= MAX_CANDIDATES) continue;
 			if (selected.some(c => c.name === name && c.plan.file === plan.file)) continue;
-			selected.push({ plan, name, brief: briefs[name] ?? "", incoming: false });
+			const live = runningJobs.find(job => job === name || job.startsWith(`${name}-`));
+			selected.push({ plan, name, brief: briefs[name] ?? briefs[live ?? ""] ?? "", incoming: false });
 		}
 	}
 	const bases = new Map<string, string>();

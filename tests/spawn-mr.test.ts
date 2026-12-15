@@ -11,7 +11,7 @@ import { join } from "node:path";
 import type { SpawnEvent } from "../src/core/adapter.ts";
 import type { Config } from "../src/core/config.ts";
 import { loadConfig } from "../src/core/config.ts";
-import { checkPlanEdit, checkSpawn, pendingWorkProblem, reviewHash, spawnProblem, type StaffingRoles } from "../src/core/guards.ts";
+import { checkPlanEdit, checkSpawn, checkTool, pendingWorkProblem, reviewHash, spawnProblem, type StaffingRoles } from "../src/core/guards.ts";
 import { listOpenMrs, type CommandResult, type CommandRunner } from "../src/core/mr-sweep.ts";
 import { unlandedRows } from "../src/core/wip-check.ts";
 import { fixturePlan } from "./fixtures/plan.ts";
@@ -249,8 +249,10 @@ function overlapFixture() {
 	const other = join(root, "other", "repo");
 	const files = [repo, tree, other].map((dir, i) => {
 		mkdirSync(join(dir, "docs/plans"), { recursive: true });
+		mkdirSync(join(dir, "src"), { recursive: true });
+		writeFileSync(join(dir, "src/read.ts"), "read\n");
 		const file = join(dir, "docs/plans", `plan${i}.md`);
-		writeFileSync(file, fixturePlan({ branch: `feat/part${i}`, reuse: '## Reuse\n- new: reader — checked: src/read.ts:1 "read" — reuse: reader\n\n' }));
+		writeFileSync(file, fixturePlan({ blocker: "no-push", branch: `feat/part${i}`, reuse: '## Reuse\n- new: reader — checked: src/read.ts:1 "read" — reuse: reader\n\n' }));
 		return file;
 	});
 	mkdirSync(join(repo, ".git/worktrees/tree"), { recursive: true });
@@ -286,9 +288,9 @@ test("overlap evidence ignores stale staffing, planners, reviewers and distinct 
 		[f.files[0]]: { names: ["stale", "review", "planner", "live"], roles: { review: "review", planner: "planner" } },
 		[f.files[2]]: { names: ["foreign"] },
 	}));
-	const found = overlapCandidates([{ plans: [f.files[1]], brief: "Writes: src/a.ts" }], f.config, ["review", "planner", "live-2", "foreign"], NO_ORIGIN_RUNNER);
+	const found = overlapCandidates([{ plans: [f.files[1]], brief: "Writes: src/a.ts" }], f.config, ["review", "planner", "live-2", "foreign"], NO_ORIGIN_RUNNER, { "live-2": "Writes: src/live.ts" });
 	expect(found.map(c => c.plan)).toEqual([f.files[1], f.files[0]]);
-	expect(found[1]).toMatchObject({ name: "live", incoming: false, writes: [], unavailable: true });
+	expect(found[1]).toMatchObject({ name: "live", incoming: false, writes: ["src/live.ts"], unavailable: true });
 	expect(overlapCandidates([{ plans: [f.files[1]], brief: "" }], f.config, undefined, NO_ORIGIN_RUNNER)).toHaveLength(1);
 });
 
@@ -322,6 +324,65 @@ test("local conflict history supports a write warning but cannot create one", ()
 	expect(overlap.assessOverlap(candidates)).toMatchObject([{ confidence: "direct", history: ["tests/shared.ts"] }]);
 	candidates[1]!.writes = ["src/disjoint.ts"];
 	expect(overlap.assessOverlap(candidates)).toEqual([]);
+});
+
+test("allowed task batches inject one bounded overlap warning per pair with both plans and order", () => {
+	const f = overlapFixture();
+	const config = { ...f.config, review: { ...f.config.review, plan: false } };
+	const tasks = [f.files[0], f.files[1]].map((plan, i) => ({ name: `batch${i}`, agent: "worker", task: `Work ${plan} on P1\nWrites: tests/shared.ts` }));
+	const d = checkTool({ tool: "task", input: { tasks }, cwd: f.repo, agent: "main", agentId: "main", calls: 0, paths: [], command: "", runningJobs: [] }, config);
+	expect(d).toMatchObject({ allow: true });
+	expect(d.inject).toContain("spawn overlap (direct)");
+	expect(d.inject).toContain(f.files[0]);
+	expect(d.inject).toContain(f.files[1]);
+	expect(d.inject).toContain("tests/shared.ts");
+	expect(d.inject).toContain("Suggested order:");
+	expect(d.inject).toContain("Main confirms");
+	expect(d.inject?.match(/spawn overlap/g)).toHaveLength(1);
+});
+
+test("allowed named launches inject overlap advice without extra forge queries", () => {
+	resetForge("[]");
+	refresh();
+	writeFileSync(join(STATE, "staffing.json"), JSON.stringify({ [PLAN]: { names: ["keeper"], at: 1 } }));
+	let forge = 0;
+	const local: CommandRunner = args => {
+		if (args[0] === "glab") forge++;
+		if (args.includes("symbolic-ref") || args.includes("diff")) return renameRunner(args, {});
+		return runner(args, {});
+	};
+	const d = checkSpawn({ ...spawnEv(`Work ${PLAN} on P1\nWrites: tests/shared.ts`), name: "next", runningJobs: ["keeper"] }, cfg, local);
+	expect(d).toMatchObject({ allow: true });
+	expect(d.inject).toContain("spawn overlap (direct)");
+	expect(d.inject).toContain("tests/shared.ts");
+	expect(forge).toBe(1);
+	resetForge("[]");
+	refresh();
+	forge = 0;
+	const advice: string[] = [];
+	expect(spawnProblem({ tasks: [{ name: "tasknext", agent: "worker", task: `Work ${PLAN} on P1\nWrites: tests/shared.ts` }] }, cfg, [], {}, {}, ["keeper"], local, "main", undefined, advice)).toBeNull();
+	expect(advice.join("\n")).toContain("spawn overlap (direct)");
+	expect(forge).toBe(1);
+});
+
+test("overlap feedback caps pairs and path evidence instead of flooding a launch", () => {
+	const f = overlapFixture();
+	const candidates = Array.from({ length: 30 }, (_, i) => ({
+		plan: `${f.files[0]}-${i}`, name: `batch${i}`, repo: f.repo, incoming: true,
+		writes: ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts"], reads: [], unavailable: false,
+	}));
+	const found = overlap.assessOverlap(candidates);
+	expect(found).toHaveLength(8);
+	for (const pair of found) expect(pair.paths).toEqual(["a.ts", "b.ts", "c.ts", "d.ts"]);
+});
+
+test("review-only incoming jobs get no overlap advice", () => {
+	const f = overlapFixture();
+	const config = { ...f.config, review: { ...f.config.review, agents: ["reviewer"], plan: false } };
+	writeFileSync(join(f.state, "staffing.json"), JSON.stringify({ [f.files[0]]: { names: ["keeper"] } }));
+	const d = checkSpawn({ agent: "reviewer", invocationKind: "task", name: "rev", runningJobs: ["keeper"], brief: `Plan review: ${f.files[1]}\nScope: whole plan\nP1\nWrites: tests/shared.ts` }, config, renameRunner);
+	expect(d).toMatchObject({ allow: true });
+	expect(d.inject).toBeUndefined();
 });
 
 afterAll(() => {
