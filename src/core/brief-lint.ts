@@ -4,6 +4,7 @@ import type { Config } from "./config.ts";
 import { briefBudget, briefNamesPending, MAIN_PLAN_FILE } from "./guards.ts";
 import { exitText, helpDoc, printText } from "./help.ts";
 import { readIndex, sections } from "./queue/lib.ts";
+import { plannerPlanProblem, plannerRolePlan } from "./guards/planner.ts";
 
 const OUTPUT_HINT = /(report|progress|review|handoff|log|brief)[\w-]*\.(md|log|txt|json)$|\.log$/;
 const TICKED_PHASE = /^\s*[-*]\s+\[[xX]\]/;
@@ -93,8 +94,15 @@ export function lintText(text: string, cfg: Config): { errs: string[]; warns: st
 
 
 	const paths = briefPaths(text, cfg);
+	const indexed = readIndex(cfg.paths.queue_index);
+	const plannerTarget = plannerRolePlan(text);
+	const plannerProblem = plannerTarget ? plannerPlanProblem(plannerTarget) : null;
+	if (plannerProblem) errs.push(plannerProblem);
+	const creatingPlan = plannerTarget && !plannerProblem && !existsSync(plannerTarget)
+		&& !indexed.some(p => basename(p) === basename(plannerTarget)) ? plannerTarget : null;
 	for (const raw of [...paths].toSorted()) {
 		const p = clean(raw);
+		if (p === creatingPlan) continue;
 		if (p.endsWith("-") || p.endsWith("_")) continue;
 		if (existsSync(p) || OUTPUT_HINT.test(p)) continue;
 		const parent = dirname(p);
@@ -129,11 +137,10 @@ export function lintText(text: string, cfg: Config): { errs: string[]; warns: st
 	// the brief told the helper to change — when a plan blocker script carries ALLOWED='…', every
 	// src/tests path the brief names must be inside it.
 	if (/\bplans?\b/i.test(text)) {
-		const indexed = readIndex(cfg.paths.queue_index);
 		const noPlanLine = "no line names the plan's absolute path in its main checkout (paths.queue_index)";
-		const planPaths = [...paths].map(clean).filter(p => MAIN_PLAN_FILE.test(p));
+		const planPaths = [...paths].map(clean).filter(p => MAIN_PLAN_FILE.test(p) && p !== creatingPlan);
 		const named = planPaths.filter(p => indexed.includes(p));
-		if (indexed.length && !named.length) {
+		if (indexed.length && !named.length && (planPaths.length || !creatingPlan)) {
 			const copy = planPaths[0];
 			if (copy) {
 				const main = indexed.find(p => basename(p) === basename(copy));
