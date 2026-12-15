@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { claimStoreFor } from "./team-client.ts";
 
@@ -166,6 +166,7 @@ export function queueClose(args: string[], cfg: Config, source?: RunSource): num
 		if (cached) console.log(`queue-close: done check passed before for this state (cached ${doneKey})`);
 		else {
 			let scratch: string | undefined;
+			let linkedDeps: string | undefined;
 			if (detached) {
 				// A shared clone of the base, deliberately NOT a registered worktree: it never shows up
 				// in `git worktree list` and can be dropped with a plain delete when it stays clean.
@@ -176,10 +177,19 @@ export function queueClose(args: string[], cfg: Config, source?: RunSource): num
 					rmSync(scratch, { recursive: true, force: true });
 					die(`could not check out ${base} for the done check: ${add.out}`);
 				}
+				// A clone carries no installed dependencies, so a check like `bun run typecheck` would
+				// find no tools: borrow the repo's untracked node_modules for the run only.
+				const deps = path.join(plan.repo, "node_modules");
+				if (existsSync(deps) && !existsSync(path.join(scratch, "node_modules"))) {
+					linkedDeps = path.join(scratch, "node_modules");
+					symlinkSync(deps, linkedDeps);
+				}
 			}
 			console.log(`queue-close: done check in ${detached ? `${base} (temporary worktree)` : runIn}: ${plan.doneCheck}`);
 			const dcStatus = heavyRun(["queue-close", path.basename(file), "--", "bash", "-lc", plan.doneCheck!], cfg, { cwd: scratch ?? runIn, timeout: 3600_000 });
 			if (scratch) {
+				// Drop only the borrowed link (never its target) before judging what the check left.
+				if (linkedDeps) rmSync(linkedDeps);
 				// Whatever the check left behind stays: a dirty scratch is kept for inspection, a clean
 				// one equals the base commit and is deleted outright.
 				if (git(scratch, "status", "--porcelain").out) console.log(`queue-close: kept the check scratch ${scratch}: the done check left changes in it`);
