@@ -626,7 +626,8 @@ export function parsePlan(repo: string, file: string, text: string | null, block
 		waitingBlocked: waitingParts.blocked,
 		waitingWhy: waitingParts.why,
 		waitingCheck: waitingParts.check,
-		waitsOn: [...text.matchAll(/^[ \t]*(?:[-*][ \t]+)?Waits on:[ \t]*(.+)$/gm)].map(m => m[1]!.trim()),
+		// A note may follow the plan path ("Waits on: /x.md (owner said ...)"); the path alone is the target.
+		waitsOn: [...text.matchAll(/^[ \t]*(?:[-*][ \t]+)?Waits on:[ \t]*(.+)$/gm)].map(m => m[1]!.trim().match(/^\S+\.md(?=\s|$)/)?.[0] ?? m[1]!.trim()),
 		priorityId: text.match(/^PRIORITY-ID:\s*`?([A-Z]{2}[0-9]{2})`?/m)?.[1] ?? null,
 		title: text.match(/^# (.+)$/m)?.[1]?.trim() || path.basename(file),
 		goal: items(secs.get("goal") ?? "").slice(0, 6),

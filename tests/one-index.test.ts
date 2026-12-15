@@ -211,6 +211,15 @@ test("dependency order: a waits-on target missing from the index is no problem",
 	expect(queueProblems(PATHS).filter(q => q.problem.includes("waits on"))).toEqual([]);
 });
 
+test("dependency order: a note after the waits-on path still names the target", () => {
+	const b = plan("20261025_2343_b.md", waitingPlan("Plan B"));
+	const a = plan("20261025_2344_a.md", waitingPlan("Plan A", `${b} (owner 2026-12-09: "lets do b first")`));
+	setIndex(a, b);
+	const probs = queueProblems(PATHS).filter(q => q.problem.includes("waits on"));
+	expect(probs).toHaveLength(1);
+	expect(probs[0]!.problem).toContain("#1 Plan A waits on #2 Plan B");
+});
+
 test("queueSummary flags an open plan waiting on an open plan with waits on #N, in any order", () => {
 	const b = plan("20261025_2341_b.md", waitingPlan("Plan B"));
 	const a = plan("20261025_2342_a.md", waitingPlan("Plan A", b));

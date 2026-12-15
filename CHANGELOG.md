@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.74
+
+### Fixed
+
+- A `Waits on:` line with a note after the plan path (`Waits on: /x.md (owner said ...)`) now names that plan. Before, the note was read as part of the path, so the wait was ignored: queue order, the spawn priority gate and `queue-check` treated the plan as idle.
+
 ## 0.3.73
 
 ### Fixed
