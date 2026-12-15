@@ -306,6 +306,16 @@ export type ProgressTrim = { body: string; moved: string; count: number };
 // and Main-only lines (status, owner parking, plan waits, owner cancel, cancelled-list clearance) never move to the archive.
 const POINTER_PREFIX = "- Older Progress entries:";
 const MAIN_ONLY_LINE = /^\s*(?:[-*]\s+)?(Status:|WAITING on owner:|Waits on:|Cancelled by owner:|False positive:)/;
+const PLAN_REVIEW_LINE = /^- (?:\d{4}-\d{2}-\d{2} ~?\d{2}:\d{2}(?: [A-Z]{2,5})? [^:\n]+?: )?PLAN REVIEW: (PASS|FAIL)\b/;
+const DATED_MAIN_LINE = /^- \d{4}-\d{2}-\d{2} ~?\d{2}:\d{2}(?: [A-Z]{2,5})? Main:/;
+
+/** The value after the entry's last "Findings:", or null when it has no Findings line with content. A "Findings:"
+ *  quoted earlier in the entry (e.g. inside resume steps) is entry text, never the findings (I-20261025-51). */
+export function findingsValue(block: string): string | null {
+	const line = block.split("\n").findLast(l => l.includes("Findings:"));
+	if (!line) return null;
+	return line.slice(line.lastIndexOf("Findings:") + "Findings:".length).trim() || null;
+}
 
 const WAITING_BLOCKED = " — blocked: ";
 const WAITING_WHY = " — why you: ";
@@ -345,26 +355,96 @@ export function splitWaiting(line: string): WaitingParts {
 	return { ask: line.slice(0, marks[0]!.at).trim(), blocked, why, check };
 }
 
+export type TrimProgressOptions = {
+	verdict?: { verdict: "PASS" | "FAIL"; finding: string };
+	open?: boolean;
+};
+
+function entryBlockAt(lines: string[], start: number): string {
+	const block = [lines[start]!];
+	for (let i = start + 1; i < lines.length; i++) {
+		const cont = lines[i];
+		if (cont === undefined || !/^[ \t]/.test(cont)) break;
+		block.push(cont);
+	}
+	return block.join("\n");
+}
+
 /** Keep the first `keep` entries (the file lists them newest first) and move the rest. Pure. */
-export function trimProgressBody(body: string, keep: number, pointer: string): ProgressTrim | undefined {
+export function trimProgressBody(body: string, keep: number, pointer: string, opts?: TrimProgressOptions): ProgressTrim | undefined {
 	const lines = body.split("\n").filter(l => !l.startsWith(POINTER_PREFIX));
 	const starts = lines.flatMap((l, i) => (l.startsWith('- ') && !MAIN_ONLY_LINE.test(l) ? [i] : []));
 	if (starts.length <= keep) return undefined;
-	const cut = starts[keep];
-	const tail = lines.slice(cut);
-	const pinned = tail.filter(l => MAIN_ONLY_LINE.test(l));
-	const moved = tail.filter(l => !MAIN_ONLY_LINE.test(l));
+
+	const isOpen = opts?.open ?? /^Status:\s*open\s*$/m.test(body);
+	const pinnedIndices = new Set<number>();
+	if (isOpen) {
+		if (opts?.verdict) {
+			for (let idx = 0; idx < starts.length; idx++) {
+				const s = starts[idx]!;
+				const m = PLAN_REVIEW_LINE.exec(lines[s]!);
+				if (m && m[1] === opts.verdict.verdict && (findingsValue(entryBlockAt(lines, s)) ?? "") === opts.verdict.finding) {
+					if (idx >= keep) pinnedIndices.add(idx);
+					break;
+				}
+			}
+		}
+		for (let idx = 0; idx < starts.length; idx++) {
+			if (DATED_MAIN_LINE.test(lines[starts[idx]!]!)) {
+				if (idx >= keep) pinnedIndices.add(idx);
+				break;
+			}
+		}
+	}
+
+	const movedCount = starts.length - keep - pinnedIndices.size;
+	if (movedCount <= 0) return undefined;
+
+	const cut = starts[keep]!;
+	let lastNonEmpty = lines.length - 1;
+	while (lastNonEmpty >= cut && lines[lastNonEmpty] === "") lastNonEmpty--;
+	const pinned: string[] = [];
+	const moved: string[] = [];
+	let entryIdx = keep;
+	let inPinnedEntry = false;
+	for (let i = cut; i <= lastNonEmpty; i++) {
+		const l = lines[i]!;
+		if (MAIN_ONLY_LINE.test(l)) {
+			inPinnedEntry = false;
+			pinned.push(l);
+		} else if (entryIdx < starts.length && i === starts[entryIdx]) {
+			inPinnedEntry = pinnedIndices.has(entryIdx);
+			entryIdx++;
+			(inPinnedEntry ? pinned : moved).push(l);
+		} else {
+			(inPinnedEntry ? pinned : moved).push(l);
+		}
+	}
 	let end = moved.length;
 	while (end > 0 && moved[end - 1] === "") end--;
 	return {
-		body: [...lines.slice(0, cut), ...pinned, pointer, ...moved.slice(end)].join("\n"),
+		body: [...lines.slice(0, cut), ...pinned, pointer, ...lines.slice(lastNonEmpty + 1)].join("\n"),
 		moved: moved.slice(0, end).join("\n"),
-		count: starts.length - keep,
+		count: movedCount,
 	};
 }
 
+function readRecordedPlanVerdict(planFile: string, paths?: Pick<QueuePaths, "queue_state">): { verdict: "PASS" | "FAIL"; finding: string } | undefined {
+	if (!paths) return undefined;
+	try {
+		const raw = JSON.parse(readFileSync(path.join(paths.queue_state, "plan-reviews.json"), "utf8")) as {
+			reviews?: Record<string, { verdict?: "PASS" | "FAIL"; finding?: string }>;
+		};
+		const rec = raw.reviews?.[planFile];
+		if (rec && (rec.verdict === "PASS" || rec.verdict === "FAIL")) {
+			return { verdict: rec.verdict, finding: rec.finding ?? "" };
+		}
+	} catch {}
+	return undefined;
+}
+
 /** Trim the `## Progress` body of a plan file in place and append the moved entries to its archive (newest batch on top). */
-export function trimPlanProgress(planFile: string, keep: number): { count: number; archive: string; before: string; after: string } | undefined {
+export function trimPlanProgress(planFile: string, keep: number, paths?: Pick<QueuePaths, "queue_state">): { count: number; archive: string; before: string; after: string } | undefined {
 	const text = readFileSync(planFile, "utf8");
 	const head = /^## Progress[^\n]*\n/m.exec(text);
 	if (!head) return undefined;
@@ -373,7 +453,10 @@ export function trimPlanProgress(planFile: string, keep: number): { count: numbe
 	const end = next === -1 ? text.length : start + next;
 	const before = text.slice(start, end);
 	const archiveName = `${path.basename(planFile, ".md")}-progress.md`;
-	const res = trimProgressBody(before, keep, `- Older Progress entries: archive/${archiveName}`);
+	const res = trimProgressBody(before, keep, `- Older Progress entries: archive/${archiveName}`, {
+		verdict: readRecordedPlanVerdict(planFile, paths),
+		open: statusOf(text) === "open",
+	});
 	if (!res) return undefined;
 	const dir = path.join(path.dirname(planFile), "archive");
 	const archive = path.join(dir, archiveName);

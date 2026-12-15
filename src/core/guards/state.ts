@@ -703,10 +703,4 @@ export function restoreKeepingForeign(before: string, after: string, own?: strin
 	return out;
 }
 
-/** The value after the entry's last "Findings:", or null when it has no Findings line with content. A "Findings:"
- *  quoted earlier in the entry (e.g. inside resume steps) is entry text, never the findings (I-20261025-51). */
-export function findingsValue(block: string): string | null {
-	const line = block.split("\n").findLast(l => l.includes("Findings:"));
-	if (!line) return null;
-	return line.slice(line.lastIndexOf("Findings:") + "Findings:".length).trim() || null;
-}
+export { findingsValue } from "../queue/lib.ts";

@@ -69,6 +69,51 @@ describe("trimProgressBody (pure)", () => {
 		expect(res?.moved).not.toContain("WAITING on owner");
 		expect(q.statusOf(`## Progress\n${res?.body ?? ""}`)).toBe("open");
 	});
+
+	test("P6: open plan pins recorded PASS (including undated and mismatched display author) and newest dated Main gate entry; trims older Main chatter", () => {
+		const entries = [
+			...all9.slice(0, 6),
+			"- 2026-12-14 14:23 Main: P2/P3 stay held",
+			"- 2026-12-14 12:00 Main: older chatter",
+			"- 2026-12-14 07:15 glm (spawned as guardrev4): PLAN REVIEW: PASS\n  Findings: none",
+		];
+		const res = q.trimProgressBody(q.progressBody(planText(entries)), 6, POINTER, {
+			verdict: { verdict: "PASS", finding: "none" },
+			open: true,
+		});
+		expect(res).toBeDefined();
+		expect(res?.count).toBe(1);
+		expect(res?.body).toContain("P2/P3 stay held");
+		expect(res?.body).toContain("PLAN REVIEW: PASS\n  Findings: none");
+		expect(res?.body).not.toContain("older chatter");
+		expect(res?.body.indexOf("PLAN REVIEW: PASS")).toBeLessThan(res?.body.indexOf(POINTER) ?? -1);
+		expect(res?.moved).toContain("older chatter");
+		expect(res?.moved).not.toContain("P2/P3 stay held");
+		expect(res?.moved).not.toContain("PLAN REVIEW: PASS");
+
+		// Undated verdict entry with empty/none findings
+		const undated = [
+			...all9.slice(0, 7),
+			"- PLAN REVIEW: PASS\n  Findings: all clear",
+		];
+		const resUndated = q.trimProgressBody(q.progressBody(planText(undated)), 6, POINTER, {
+			verdict: { verdict: "PASS", finding: "all clear" },
+			open: true,
+		});
+		expect(resUndated?.count).toBe(1);
+		expect(resUndated?.body).toContain("- PLAN REVIEW: PASS\n  Findings: all clear");
+		expect(resUndated?.moved).not.toContain("PLAN REVIEW: PASS");
+
+		// Closed plan does not pin verdict or Main gate entry
+		const closedText = planText(entries).replace("Status: open", "Status: complete");
+		const resClosed = q.trimProgressBody(q.progressBody(closedText), 6, POINTER, {
+			verdict: { verdict: "PASS", finding: "none" },
+			open: false,
+		});
+		expect(resClosed?.count).toBe(3);
+		expect(resClosed?.moved).toContain("P2/P3 stay held");
+		expect(resClosed?.moved).toContain("PLAN REVIEW: PASS");
+	});
 });
 
 describe("trimPlanProgress (IO)", () => {
@@ -121,6 +166,34 @@ describe("trimPlanProgress (IO)", () => {
 		expect(q.trimPlanProgress(file, 6)).toBeUndefined();
 		expect(readFileSync(file, "utf8")).toBe(before);
 		expect(existsSync(join(dir, "archive"))).toBe(false);
+	});
+
+	test("P6: trimPlanProgress reads plan-reviews.json to pin the recorded verdict entry", () => {
+		const dir = join(ROOT, "p6-io");
+		const stateDir = join(ROOT, "p6-state");
+		mkdirSync(dir, { recursive: true });
+		mkdirSync(stateDir, { recursive: true });
+		const file = join(dir, "20261023_1200_p6.md");
+		const entries = [
+			...all9.slice(0, 6),
+			"- 2026-12-14 14:23 Main: P2/P3 stay held",
+			"- 2026-12-14 12:00 Main: older chatter",
+			"- 2026-12-14 07:15 rev-display-name: PLAN REVIEW: PASS\n  Findings: none",
+		];
+		writeFileSync(file, planText(entries));
+		writeFileSync(
+			join(stateDir, "plan-reviews.json"),
+			JSON.stringify({ reviews: { [file]: { verdict: "PASS", hash: "abc", finding: "none", at: 1, by: "different_spawn_id" } } }),
+		);
+		const res = q.trimPlanProgress(file, 6, { queue_state: stateDir });
+		expect(res?.count).toBe(1);
+		const plan = readFileSync(file, "utf8");
+		expect(plan).toContain("P2/P3 stay held");
+		expect(plan).toContain("PLAN REVIEW: PASS");
+		expect(plan).not.toContain("older chatter");
+		const archive = readFileSync(join(dir, "archive", "20261023_1200_p6-progress.md"), "utf8");
+		expect(archive).toContain("older chatter");
+		expect(archive).not.toContain("PLAN REVIEW: PASS");
 	});
 });
 

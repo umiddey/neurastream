@@ -642,7 +642,7 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 
 	// Main ticked a phase: keep the newest Progress entries in the plan and move older ones to its archive.
 	const trimProgress = (file: string): string | undefined => {
-		const t = q.trimPlanProgress(file, cfg.queue.progress_keep);
+		const t = q.trimPlanProgress(file, cfg.queue.progress_keep, cfg.paths);
 		if (!t) return undefined;
 		rekeySpawnFile(file, t.before, t.after, cfg.paths);
 		return `plan-guard: moved ${t.count} older Progress entries to ${t.archive}; re-read the plan before editing it again.`;
