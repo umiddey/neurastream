@@ -19,6 +19,17 @@ function source(...rows: Run[]): RunSource {
 	return { listRuns: since => rows.filter(row => (row.startedAt ?? 0) >= since), mainSession: () => null };
 }
 
+test("episode builder requests only subs but keeps all-history ambiguity evidence", () => {
+	const calls: unknown[][] = [];
+	const rows = [run("reuse"), { ...run("reuse"), startedAt: 1 }, { ...run("main"), kind: "main" as const }];
+	const src: RunSource = {
+		listRuns: (since, options) => { calls.push([since, options]); return rows; },
+		mainSession: () => null,
+	};
+	expect(buildEpisodes(src, [{ type: "accept", agent: "reuse", ts: 150 }], [], 50)).toEqual([]);
+	expect(calls).toEqual([[0, { subOnly: true }]]);
+});
+
 test("joins accept events with run data and the matching spawn brief", () => {
 	const result = buildEpisodes(source(run("AgentA")), [{ type: "accept", agent: "AgentA", plan: "plan.md", phase: "P1", repo: "/repo", commits: ["abc"], ts: 150, rework: false }], [{ agent: "AgentA", brief: "build feature", ts: 90 }], 0);
 	expect(result).toEqual([{ id: "AgentA:plan.md:P1", agent: "AgentA", model: "test-model", plan: "plan.md", phase: "P1", repo: "/repo", commits: ["abc"], runId: "AgentA", briefRef: "90:AgentA", acceptedAt: 150, rework: false }]);

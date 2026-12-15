@@ -11,7 +11,9 @@ import type { Run } from "../src/core/adapter.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
 import type { Episode, EpisodeScoreEvent } from "../src/core/episodes.ts";
 import { openIncidents } from "../src/core/incidents.ts";
-import { labelLedgerPath, readLabels } from "../src/core/labels.ts";
+import { labelEpisodes, labelLedgerPath, readLabels } from "../src/core/labels.ts";
+import { buildEpisodes } from "../src/core/episodes.ts";
+import { ompRunSource } from "../src/adapters/omp/sessions.ts";
 import { updateLabels, type LabelUpdateDeps } from "../src/core/label-update.ts";
 
 const dirs: string[] = [];
@@ -65,6 +67,38 @@ function linesOf(scoreState: string): Record<string, unknown>[] {
 function bytesOf(scoreState: string): Buffer {
 	return readFileSync(labelLedgerPath(scoreState));
 }
+
+test("late, chunk-split and escaped named markers preserve unfiltered runs, episodes and labels", () => {
+	const { cfg } = homeCfg();
+	const root = join(sandbox(), "sessions");
+	const project = join(root, "-project");
+	mkdirSync(project, { recursive: true });
+	const events: EpisodeScoreEvent[] = [];
+	for (const [index, offset] of [5000, 65530, 131072].entries()) {
+		const id = `named-${index}`;
+		const marker = JSON.stringify({ type: "custom", customType: "neurastream.agent", data: { id } });
+		const encoded = index === 2 ? marker.replace("neurastream.agent", "\\u006eeurastream\\u002eagent") : marker;
+		const header = JSON.stringify({ type: "session", padding: "" }) + "\n";
+		const padding = offset - header.length - marker.indexOf("neurastream.agent");
+		writeFileSync(join(project, `2026-12-15-helper-${index}.jsonl`),
+			JSON.stringify({ type: "session", padding: "x".repeat(padding) }) + "\n" + encoded + "\n"
+			+ JSON.stringify({ type: "message", timestamp: "2026-12-15T10:00:00Z", message: { role: "user", content: "build feature" } }) + "\n"
+			+ JSON.stringify({ type: "message", timestamp: "2026-12-15T10:01:00Z", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }] } }) + "\n");
+		events.push({ type: index === 1 ? "penalty" : "accept", agent: id, plan: "plan", phase: "P1", ts: 1800000000 });
+	}
+	writeFileSync(join(project, "2026-12-15-main.jsonl"), '{"message":{"role":"user","content":"main"}}\nmalformed\n');
+	writeFileSync(join(project, "empty.jsonl"), "");
+	const src = ompRunSource(root, cfg);
+	const oldRuns = src.listRuns(0).filter(row => row.kind === "sub");
+	const filtered = src.listRuns(0, { subOnly: true }).filter(row => row.kind === "sub");
+	const oldEpisodes = buildEpisodes(oldRuns, events, [], 0);
+	const oldLabels = labelEpisodes(oldEpisodes, events, oldRuns, 1800000001);
+	expect(oldLabels.map(row => row.label).toSorted()).toEqual(["bad", "good", "good"]);
+	expect(filtered).toEqual(oldRuns);
+	const episodes = buildEpisodes(filtered, events, [], 0);
+	expect(episodes).toEqual(oldEpisodes);
+	expect(labelEpisodes(episodes, events, filtered, 1800000001)).toEqual(oldLabels);
+});
 
 test("update appends once and not twice", () => {
 	const { cfg } = homeCfg();
