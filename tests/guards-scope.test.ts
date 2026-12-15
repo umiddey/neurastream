@@ -306,6 +306,24 @@ test("P2 (20261215_1355): a sub's own targeted plan write is still refused and r
 	expect(readFileSync(PLAN_B, "utf8")).toBe(PLAN_B_TEXT);
 });
 
+test("an omp edit naming the plan only inside its patch text (`[PATH#TAG]` or `@@:open PATH`) is judged as the caller's own write", () => {
+	const ticked = RICH_B.replace("- [ ] P1 do the thing", "- [x] P1 do the thing");
+	for (const patch of [`[${PLAN_B}#ABCD]\nPUT 5.=5:\n+- [x] P1 do the thing`, `@@:open ${PLAN_B}\n@@:find\n- [ ] P1 do the thing\n@@:replace\n- [x] P1 do the thing`]) {
+		fresh();
+		writeFileSync(PLAN_B, RICH_B);
+		writeFileSync(join(STATE, "staffing.json"), JSON.stringify({ [PLAN_A]: ["s1"] }));
+		const cfg = loadConfig({ home: HOME });
+		writeFileSync(plannerFile(cfg.paths), "delegated\n");
+		const sub = { agent: "sub" as const, agentId: "s1" };
+		const input = { input: patch };
+		saveCall(STATE, sub, "s1-patch", "edit", input, WT_A, cfg, 0);
+		writeFileSync(PLAN_B, ticked);
+		const j = postTool(STATE, sub, "s1-patch", "edit", input, WT_A, cfg, false);
+		expect(j?.reasons.join("\n")).toContain("planner is delegated");
+		expect(readFileSync(PLAN_B, "utf8")).toBe(RICH_B);
+	}
+});
+
 test("P2 (20261215_1355): a Main call targeting the same plan is still judged by the plan rules", () => {
 	fresh();
 	writeFileSync(PLAN_B, RICH_B);

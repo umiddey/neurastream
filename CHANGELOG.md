@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.76
+
+### Fixed
+
+- An omp `edit` call that names its file only inside the patch text (`[PATH#TAG]` hashline header or `@@:open PATH`, no `path` field) is now judged as that call's own write. Before, the change was treated as a concurrent writer's, so plan rules were skipped and a reviewer's `PLAN REVIEW: PASS` was never recorded at edit time; the end-of-run check then turned it into a FAIL ("PASS reached … with no edit hook").
+
 ## 0.3.75
 
 ### Fixed
