@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.72
+
+### Fixed
+
+- A `--no-wait` spawn records its pane as soon as the pane exists, and removes it when the helper is confirmed never to have picked up; no helper pane outlives the sweep.
+- Guards judge a call on its own targeted changes; concurrent writers to the same file are rebased instead of refused.
+
 ## 0.3.71
 
 ### Fixed
