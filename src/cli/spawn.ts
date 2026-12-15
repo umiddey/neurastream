@@ -10,7 +10,7 @@ import { ConfigError, loadConfig, type Config } from "../core/config.ts";
 import { appendRunRow, endRunRow } from "../core/oc-run.ts";
 import { checkSpawn, reviewSpawnEnd } from "../core/guards.ts";
 import { defaultRunner } from "../core/mr-sweep.ts";
-import { agentProvider, agentRole, reachableAgentsForRole, recordOut, resetEpochFromText } from "../core/provider-state.ts";
+import { agentProvider, agentRole, isKeySpentText, reachableAgentsForRole, recordOut, resetEpochFromText, SPENT_UNTIL } from "../core/provider-state.ts";
 import { readIndex } from "../core/queue/lib.ts";
 import { rateLimited } from "../core/rate-limit.ts";
 import { recordSweepPane, sweepDoneSpawns } from "../core/spawn-panes.ts";
@@ -458,9 +458,14 @@ function inferPlanPath(parsed: ParsedLaunchArgs, brief: string, cfg: Config): st
  *     boolean: True when a rate limit was detected in `text`
  */
 function maybeRecordSpawnRateLimit(cfg: Config, agent: string, text: string, now: number = nowSec()): boolean {
-	if (!rateLimited("error", text, cfg.guards.rate_limit)) return false;
+	const spent = isKeySpentText(text);
+	if (!spent && !rateLimited("error", text, cfg.guards.rate_limit)) return false;
 	const provider = agentProvider(cfg, agent);
 	if (provider) {
+		if (spent) {
+			recordOut(cfg, provider, SPENT_UNTIL, "spawn-key-spent", Math.floor(now), true);
+			return true;
+		}
 		const parsedEpoch = resetEpochFromText(
 			text,
 			{

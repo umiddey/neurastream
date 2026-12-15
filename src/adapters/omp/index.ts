@@ -54,7 +54,7 @@ import { postTool, saveCall } from "../../core/guards/changes.ts";
 // Registers the plugin-command matcher into core's shellWriteTargets (side effect).
 import { createLimitWake } from "./limit-wake.ts";
 import "./package-ops.ts";
-import { createRateLimitController, limitProbeSpawn, recordProviderOutFromRateLimit, recordProviderOutFromTask } from "./rate-limit-controller.ts";
+import { createRateLimitController, limitProbeSpawn, recordProviderOutFromKeySpent, recordProviderOutFromRateLimit, recordProviderOutFromTask } from "./rate-limit-controller.ts";
 import { createRolloverController } from "./rollover-controller.ts";
 import { defaultCompletedResults, defaultRunSource, runIdOf, SPAWN_NAME_ENTRY } from "./sessions.ts";
 import { parseTraceFile } from "./traces.ts";
@@ -761,6 +761,14 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 			rateLimit.onRateLimitedStop(c, named, reply?.errorMessage ?? "", reply?.model ?? "");
 			return undefined;
 		}
+		try {
+			if (recordProviderOutFromKeySpent(reply, cfg)) {
+				rateLimit.disarmEpisode();
+				return undefined;
+			}
+		} catch (err) {
+			log(cfg.paths.guard_log, `PROVIDER-OUT record failed: ${err instanceof Error ? err.message : String(err)}`);
+		}
 		// Any turn that ends without a rate limit ends the episode and disarms its resume timer.
 		rateLimit.disarmEpisode();
 		// A pending rollover decides the stop and checkStop is not consulted: its queue, incident and cancel
@@ -849,6 +857,11 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 			}
 			rateLimit.onRateLimitedStop(asCtx(ctx), named, reply?.errorMessage ?? "", reply?.model ?? "");
 			return;
+		}
+		try {
+			if (recordProviderOutFromKeySpent(reply, cfg)) return;
+		} catch (err) {
+			log(cfg.paths.guard_log, `PROVIDER-OUT record failed: ${err instanceof Error ? err.message : String(err)}`);
 		}
 		const jobCount = asRolloverCtx(ctx)?.runningJobs().length ?? 0;
 		if (jobCount === 0) {

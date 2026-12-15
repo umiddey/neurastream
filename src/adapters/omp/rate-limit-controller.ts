@@ -7,7 +7,7 @@ import type { Config } from "../../core/config.ts";
 import { backPost, clearLimitState, limitMetric, limitedPost, onLimited, readLimitState, timingOf, writeLimitState } from "../../core/limit-probe.ts";
 import { appendMetric } from "../../core/metrics.ts";
 import { postReply } from "../../core/notify.ts";
-import { pinModel, providerOfModel, recordOut, resetEpochFromText } from "../../core/provider-state.ts";
+import { isKeySpentText, pinModel, providerOfModel, recordOut, resetEpochFromText, SPENT_UNTIL } from "../../core/provider-state.ts";
 import { rateLimited } from "../../core/rate-limit.ts";
 import { MAIN_ENV } from "./launch.ts";
 import { log } from "../../core/guards.ts";
@@ -20,12 +20,14 @@ import { asRecord, asString, type EventReply, type ExtensionHost, type HostCtx }
 // the file the guards and the ledger read.
 const resetRule = (cfg: Config): { pattern: string; zone: string } => ({ pattern: cfg.quota.reset_pattern, zone: cfg.quota.reset_tz });
 
-/** Task result that quotes a reset time: record it for the sub's provider. A batch naming
+/** Task result that quotes a reset time or a spent-key error: record it for the sub's provider. A batch naming
  *  several providers cannot attribute the time to one of them, so it records nothing. */
 export function recordProviderOutFromTask(e: Record<string, unknown>, content: unknown[], cfg: Config): void {
-	if (asString(e.toolName) !== "task" || e.isError === true) return;
+	if (asString(e.toolName) !== "task") return;
 	const text = content.map(p => asString(asRecord(p).text)).join("\n");
-	const epoch = resetEpochFromText(text, resetRule(cfg));
+	const spent = isKeySpentText(text);
+	if (e.isError === true && !spent) return;
+	const epoch = spent ? SPENT_UNTIL : resetEpochFromText(text, resetRule(cfg));
 	if (epoch === null) return;
 	const tasks = Array.isArray(asRecord(e.input).tasks) ? (asRecord(e.input).tasks as unknown[]) : [];
 	const providers = new Set<string>();
@@ -35,8 +37,24 @@ export function recordProviderOutFromTask(e: Record<string, unknown>, content: u
 	}
 	if (providers.size !== 1) return;
 	const provider = [...providers][0]!;
-	recordOut(cfg, provider, epoch, "task-result");
-	log(cfg.paths.guard_log, `PROVIDER-OUT recorded: ${provider} out until ${new Date(epoch * 1000).toISOString()} (task result)`);
+	recordOut(cfg, provider, epoch, spent ? "task-result-spent" : "task-result", undefined, spent);
+	log(
+		cfg.paths.guard_log,
+		spent
+			? `PROVIDER-OUT recorded: ${provider} out (spent) (task result)`
+			: `PROVIDER-OUT recorded: ${provider} out until ${new Date(epoch * 1000).toISOString()} (task result)`,
+	);
+}
+
+/** Error turn end whose text indicates a spent key / exhausted quota: record provider as spent. */
+export function recordProviderOutFromKeySpent(reply: EventReply | null, cfg: Config): boolean {
+	if (reply?.stopReason !== "error" || !isKeySpentText(reply.errorMessage ?? "")) return false;
+	const provider = reply.provider ?? providerOfModel(reply.model ?? null);
+	if (provider) {
+		recordOut(cfg, provider, SPENT_UNTIL, "key-spent", undefined, true);
+		log(cfg.paths.guard_log, `PROVIDER-OUT recorded: ${provider} out (spent) (key-spent turn end)`);
+	}
+	return true;
 }
 
 /** Rate-limited turn end: record the reset time the error text names, else the armed wait. Returns the

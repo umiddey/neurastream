@@ -23,6 +23,17 @@ export interface OutRecord {
 	until: number;
 	at: number;
 	source: string;
+	spent?: boolean;
+}
+
+/** Far-future epoch (3000-01-01T00:00:00Z) for a spent API key with no automatic reset. */
+export const SPENT_UNTIL = 32_503_680_000;
+
+const KEY_SPENT_RE = /key limit exceeded|does not reset|\b(?:quota|credits?)\b[^.\n]*\bexhausted\b|insufficient[_ ]quota|exceeded your current quota/i;
+
+/** True when provider error text indicates a spent key / exhausted quota that will not auto-reset. */
+export function isKeySpentText(text: string): boolean {
+	return KEY_SPENT_RE.test(text);
 }
 
 export function outFile(cfg: Config): string {
@@ -44,7 +55,7 @@ export function readOut(cfg: Config): OutRecord[] {
 			const r = JSON.parse(line) as Partial<OutRecord>;
 			if (typeof r.provider === "string" && typeof r.until === "number" && Number.isFinite(r.until)
 				&& typeof r.at === "number" && Number.isFinite(r.at) && typeof r.source === "string") {
-				out.push({ provider: r.provider, until: r.until, at: r.at, source: r.source });
+				out.push({ provider: r.provider, until: r.until, at: r.at, source: r.source, ...(r.spent === true ? { spent: true } : {}) });
 			}
 		} catch {}
 	}
@@ -52,10 +63,10 @@ export function readOut(cfg: Config): OutRecord[] {
 }
 
 /** Append one record. A failed write is swallowed like the other guard state files. */
-export function recordOut(cfg: Config, provider: string, untilEpoch: number, source: string, at: number = Math.floor(Date.now() / 1000)): void {
+export function recordOut(cfg: Config, provider: string, untilEpoch: number, source: string, at: number = Math.floor(Date.now() / 1000), spent = false): void {
 	try {
 		mkdirSync(cfg.paths.queue_state, { recursive: true });
-		appendFileSync(outFile(cfg), `${JSON.stringify({ provider, until: untilEpoch, at, source })}\n`);
+		appendFileSync(outFile(cfg), `${JSON.stringify({ provider, until: untilEpoch, at, source, ...(spent ? { spent: true } : {}) })}\n`);
 	} catch {}
 }
 
@@ -77,6 +88,7 @@ export interface ProviderOut {
 	provider: string;
 	/** Epoch seconds while out, null when free. */
 	until: number | null;
+	spent?: boolean;
 }
 
 /** Per recorded provider (configured order first, then the rest as first recorded): free or out. */
@@ -89,18 +101,28 @@ export function providerStatus(cfg: Config, now: number = nowSec()): ProviderOut
 	for (const r of records) {
 		if (!seen.includes(r.provider)) seen.push(r.provider);
 	}
-	return seen.map(provider => ({ provider, until: outUntil(cfg, provider, now) }));
+	return seen.map(provider => {
+		const until = outUntil(cfg, provider, now);
+		const last = records.findLast(r => r.provider === provider);
+		return { provider, until, ...(until !== null && last?.spent ? { spent: true } : {}) };
+	});
 }
 
 /**
  * The one `providers:` line for Main's decision points (agent-ledger --cap, main-start): each
- * recorded provider `free` or `out until <local HH:MM>`, configured order first. Null when
+ * recorded provider `free`, `out (spent)`, or `out until <local HH:MM>`, configured order first. Null when
  * nothing is recorded — an empty line would invite guessing, the incident's exact mistake.
  */
 export function providersLine(cfg: Config, now: number = nowSec()): string | null {
 	const status = providerStatus(cfg, now);
 	if (status.length === 0) return null;
-	const parts = status.map(s => (s.until === null ? `${s.provider} free` : `${s.provider} out until ${strftime(s.until, "%H:%M")}`));
+	const parts = status.map(s =>
+		s.until === null
+			? `${s.provider} free`
+			: s.spent
+				? `${s.provider} out (spent)`
+				: `${s.provider} out until ${strftime(s.until, "%H:%M")}`,
+	);
 	return `providers: ${parts.join(" · ")}`;
 }
 

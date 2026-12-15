@@ -250,3 +250,25 @@ test("a turn that ends without a rate limit records nothing", async () => {
 	await host.emit("session_stop", { last_assistant_message: turn, messages: [turn] }, mainCtx(session));
 	expect(readOut(cfg)).toEqual([]);
 }, 20_000);
+
+test("a 403 key-spent turn-end error records the provider as spent", async () => {
+	const cfg = sandbox([["deepseek", "openrouter/deepseek-v3"]]);
+	mkdirSync(cfg.paths.queue_state, { recursive: true });
+	const host = await adapterWith(cfg);
+	const session = join(TMP, "spent-stop-session.jsonl");
+	writeFileSync(session, "");
+	const turn = {
+		role: "assistant",
+		stopReason: "error",
+		provider: "openrouter",
+		model: "deepseek-v3",
+		errorMessage: "403 Key limit exceeded ($2.70 of $2.70 used; does not reset)",
+		content: [],
+	};
+	await host.emit("session_stop", { last_assistant_message: turn, messages: [turn] }, mainCtx(session));
+	const records = readOut(cfg);
+	expect(records).toHaveLength(1);
+	expect(records[0]!.provider).toBe("openrouter");
+	expect(records[0]!.spent).toBe(true);
+	expect(outUntil(cfg, "openrouter", nowSec())).not.toBeNull();
+}, 20_000);
