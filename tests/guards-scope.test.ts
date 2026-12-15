@@ -221,6 +221,31 @@ test("P5g: task brief prose and plan text are not secret reads; a read of the re
 	expect(read.code).toBe(2);
 	expect(read.d.reason).toContain("is a notify secret path");
 });
+test.each(["'", '"'])("quoted du1 P6j verify passes the real pre-tool guard (%s)", quote => {
+	freshNotify();
+	const command = `! git diff 485aa9b3f -U0 -- frontend | grep -qE ${quote}^\\+.*(eslint-disable|@ts-expect-error|@ts-ignore|@ts-nocheck)${quote}`;
+	const result = guardCli("pre-tool", toolEvent("bash", { command }, "sub"));
+	expect(result).toEqual({ code: 0, d: expect.objectContaining({ allow: true, reason: "" }) });
+});
+
+test("quoted real paths and genuine unsafe globs still refuse secret reads", () => {
+	freshNotify();
+	const secret = join(HOME, ".config/neurastream/secrets/discord-webhook");
+	for (const command of [
+		`cat "${secret}"`,
+		`cat '../../.config/neurastream/secrets/discord-webhook'`,
+		`grep -e'anything' '../../.config/neurastream/secrets/discord-webhook'`,
+		`grep -f 'patterns.txt' '../../.config/neurastream/secrets/discord-webhook'`,
+		`cat '${join(HOME, ".config/neurastream")}/**'`,
+		`cat ${HOME}/**`,
+	]) {
+		const result = guardCli("pre-tool", toolEvent("bash", { command }, "sub"));
+		expect(result.code).toBe(2);
+		expect(result.d.allow).toBe(false);
+		expect(result.d.reason).toContain("is a notify secret path");
+	}
+});
+
 import { checkTool } from "../src/core/guards.ts";
 
 // --- P5g (plan 20261027_0915): a bare `$` template tag from "bun" starts the owner page too ---
