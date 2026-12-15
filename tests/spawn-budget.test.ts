@@ -422,8 +422,11 @@ spawn:
 	const inst = spawnSync("bun", [join(REPO, "src/cli/main.ts"), "adapter", "install", "omp"], { encoding: "utf8", env: envFor() });
 	expect(inst.status).toBe(0);
 
-	// With agy hooks absent, doctor warns (exit 0) and names PostToolUse.
-	const doc = spawnSync("bun", [join(REPO, "src/cli/main.ts"), "doctor"], { encoding: "utf8", env: envFor() });
+	// With agy hooks absent, doctor warns (exit 0) and names PostToolUse (offline so an unpublished version bump does not fail).
+	const doc = spawnSync("bun", [join(REPO, "src/cli/main.ts"), "doctor"], {
+		encoding: "utf8",
+		env: { ...envFor(), npm_config_offline: "true" },
+	});
 	expect(doc.status).toBe(0);
 	expect(`${doc.stdout}\n${doc.stderr}`).toMatch(/warning:.*PostToolUse/);
 
