@@ -110,10 +110,12 @@ test("a pages server older than the installed package fails doctor", () => {
 	mkdirSync(join(HOME, "stub-pkg"), { recursive: true });
 	writeFileSync(pkg, JSON.stringify({ name: "neurastream", version: INSTALLED }));
 	process.env.NEURASTREAM_PACKAGE_JSON = pkg;
+	// Stub npm like the other tests: the real `npm view` is a network call (8 s timeout) that timed this test out on macOS CI.
+	const env = { ...process.env, PATH: `${npmStub(`#!/bin/sh\necho ${INSTALLED}\n`)}:${process.env.PATH ?? ""}` };
 	try {
-		const stale = doctorReport(HOME, process.env, NO_TS, () => ({ status: 0, stderr: "", stdout: "Thu 2020-01-02 03:04:05 CET\n" }));
+		const stale = doctorReport(HOME, env, NO_TS, () => ({ status: 0, stderr: "", stdout: "Thu 2020-01-02 03:04:05 CET\n" }));
 		expect(stale.problems.some(p => p.includes("systemctl --user restart neurastream-pages.service"))).toBe(true);
-		const fresh = doctorReport(HOME, process.env, NO_TS, () => ({ status: 0, stderr: "", stdout: "Sun 2037-06-05 04:03:02 CEST\n" }));
+		const fresh = doctorReport(HOME, env, NO_TS, () => ({ status: 0, stderr: "", stdout: "Sun 2037-06-05 04:03:02 CEST\n" }));
 		expect(fresh.problems.some(p => p.includes("neurastream-pages.service"))).toBe(false);
 	} finally {
 		delete process.env.NEURASTREAM_PACKAGE_JSON;
