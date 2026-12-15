@@ -635,6 +635,12 @@ const out = [];
 out.push(await h["session_start"]({}, ctx));
 out.push(await h["tool_call"]({ toolName: "bash", input: { command: "echo hi" }, toolCallId: "b1" }, ctx));
 out.push(await h["tool_result"]({ toolName: "bash", input: { command: "echo hi" }, toolCallId: "b1" }, ctx));
+// Clear the P7 auto-close back-off log so the immediate push trigger is also exercised.
+const { readdirSync: _ls, rmSync: _rm } = await import("node:fs");
+const { join: _join } = await import("node:path");
+for (const f of _ls(${JSON.stringify(STATE)})) {
+	if (f.startsWith("close-")) _rm(_join(${JSON.stringify(STATE)}, f), { force: true });
+}
 out.push(await h["tool_result"]({ toolName: "bash", input: { command: "git push origin HEAD" }, toolCallId: "b2" }, ctx));
 console.log(JSON.stringify(out));
 `);

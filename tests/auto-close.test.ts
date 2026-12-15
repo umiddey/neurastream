@@ -12,7 +12,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { autoClose, spawnSweep } from "../src/adapters/omp/index.ts";
+import { autoClose, AUTO_CLOSE_BACKOFF_MS, spawnSweep } from "../src/adapters/omp/index.ts";
 import type { StopEvent } from "../src/core/adapter.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
 import { checkStop, planGate } from "../src/core/guards.ts";
@@ -287,3 +287,40 @@ test("(n) spawnSweep starts a detached sweep child appending to <queue_state>/sp
 	const log = join(s.state, "spawn-sweep.log");
 	expect(waitFor(() => existsSync(log) && readFileSync(log, "utf8").includes("swept spawn sweep"), 10_000)).toBe(true);
 }, 15_000);
+
+test("(o) P7: autoClose backs off on a failing plan inside the window and retries after the window; passing close is unaffected", () => {
+	const s = seed();
+	const countFile = join(s.home, "spawn-count.txt");
+	const stub = join(s.home, "count-stub");
+	writeFileSync(stub, `#!/bin/sh\necho 1 >> "${countFile}"\nexit 1\n`);
+	chmodSync(stub, 0o755);
+	process.env.QUEUE_CLOSE_BIN = stub;
+
+	const repo = landedRepo(s.home, "fix/backoff");
+	const plan = join(repo, "docs/plans/20261020_1600_backoff.md");
+	writeFileSync(plan, openPlanText({ title: "backoff", branch: "fix/backoff", done: "exit 1" }));
+	writeFileSync(s.index, `${plan}\n`);
+
+	const t0 = Date.now();
+	expect(autoClose(s.cfg, { now: t0 })).toEqual([plan]);
+	expect(waitFor(() => existsSync(countFile) && readFileSync(countFile, "utf8").trim().split("\n").length === 1, 10_000)).toBe(true);
+
+	// Second trigger inside the back-off window: skipped, still 1 spawn total.
+	expect(autoClose(s.cfg, { now: t0 + 1_000 })).toEqual([]);
+	expect(readFileSync(countFile, "utf8").trim().split("\n").length).toBe(1);
+
+	// Trigger after the back-off window: spawns a second child.
+	expect(autoClose(s.cfg, { now: t0 + AUTO_CLOSE_BACKOFF_MS + 1_000 })).toEqual([plan]);
+	expect(waitFor(() => readFileSync(countFile, "utf8").trim().split("\n").length === 2, 10_000)).toBe(true);
+
+	// Passing close on a fresh plan is unaffected.
+	process.env.QUEUE_CLOSE_BIN = closeStub(s);
+	const okRepo = landedRepo(join(s.home, "ok"), "fix/ok-backoff");
+	const okPlan = join(okRepo, "docs/plans/20261020_1601_ok.md");
+	writeFileSync(okPlan, openPlanText({ title: "ok backoff", branch: "fix/ok-backoff", done: "exit 0" }));
+	writeFileSync(s.index, `${okPlan}\n`);
+	expect(autoClose(s.cfg)).toEqual([okPlan]);
+	const month = new Date().toISOString().slice(0, 7).replace("-", "");
+	const archived = join(okRepo, "docs/plans/archive", month, "20261020_1601_ok.md");
+	expect(waitFor(() => existsSync(archived) && !readIndex(s.index).includes(okPlan), 20_000)).toBe(true);
+}, 30_000);

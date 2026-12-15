@@ -553,8 +553,10 @@ function checkToolRules(e: ToolEvent, cfg: Config, runs?: RunSource): Decision {
 	const rollover = e.agent === "main" && e.tool === "write" && writes.length > 0 && writes.every(p => isRolloverNote(p, cfg));
 	const openWrites = e.agent === "main" && e.tool === "write" ? writes.filter(p => !isRolloverNote(p, cfg)) : writes;
 	// Raw input that names a guard file is refused too (a shell command spells its target), except for
-	// reads and Main's rollover note.
-	const named = cfg.guards.read_tools.includes(e.tool) || rollover ? null : rawProtectedHit(e.tool, input, cfg);
+	// reads, prose/write tools (whose path args are already in openWrites), eval (whose write targets
+	// are in openWrites via shellWriteTargets), and Main's rollover note.
+	const skipRaw = cfg.guards.read_tools.includes(e.tool) || PROSE_TOOLS[e.tool] === true || cfg.guards.write_tools.includes(e.tool) || e.tool === "eval" || rollover;
+	const named = skipRaw ? null : rawProtectedHit(e.tool, input, cfg);
 	const hit = protectedHit(openWrites, cfg) ?? named;
 	if (hit && unlockUntilMs(cfg) === null) {
 		log(cfg.paths.plan_guard_log, `BLOCK ${e.agent}:${e.agentId} tool=${e.tool} protected: ${hit} rule=tool.protected`);

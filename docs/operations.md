@@ -90,3 +90,13 @@ neurastream recall backfill [--since ...]
 ```
 
 Set `recall.topics_model` to enable background LLM topic segmentation (every `recall.topics_every` Main entries, default 30, and at session shutdown; manual run via `neurastream recall topics [--close]`).
+
+## GitLab push credentials (`glab`)
+
+```sh
+git config --global --replace-all credential.helper ""
+git config --global --add credential.helper "glab auth git-credential"
+```
+
+1. Reset `credential.helper` to empty first, because without the reset git keeps trying any previously stored helper ahead of `glab` and the push fails.
+2. Add `glab auth git-credential` second so GitLab HTTPS pushes authenticate through `glab`.

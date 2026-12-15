@@ -5,9 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ToolEvent } from "../src/core/adapter";
 import { loadConfig } from "../src/core/config";
+import { plannerFile } from "../src/core/autonomy";
 import { applyChangeDecision, callKey, CAP_UNTRACKED, type CallCtx, changeRefusal, diffSnapshot, dropSaved, gcSnapshots, protectedHit, rawProtectedHit, rebasePending, saveSnapshot, takeSaved, takeSnapshot, type Change, type Scope, type Unjudged } from "../src/core/guards/changes";
 import type { HelperPlan } from "../src/core/guards/state";
-import { checkTool, postTool, saveCall, writeWindow } from "../src/core/guards";
+import { nowSec } from "../src/core/clock";
+import { checkTool, postTool, reviewHash, saveCall, writeWindow } from "../src/core/guards";
 import { PLACEHOLDER } from "../src/core/secret-redact";
 import { BUILTIN_SECRET_GLOBS } from "../src/core/trace-actions";
 
@@ -103,6 +105,43 @@ describe("protectedHit and rawProtectedHit", () => {
 			expect(d.allow).toBe(false);
 			expect(d.reason).toMatch(/protected guard file/);
 		}
+	});
+
+	test("checkTool allows prose writes and eval cells that only mention a protected path, while still refusing real writes to it", () => {
+		const { home, cfg } = homeSetup();
+		const store = join(cfg.paths.queue_state, "change-snapshots", "blobs", "abc");
+		const cfgFile = join(home, ".config", "neurastream", "config.yml");
+		const planDraft = join(home, "projects", "app", "docs", "plans", "draft.md");
+
+		// Prose write whose content mentions protected paths is allowed.
+		const draftWrite = checkTool(
+			{ tool: "write", input: { path: planDraft, content: `Mentions ${store} and ${cfgFile}` }, cwd: home, agent: "main", agentId: "M", calls: 0, paths: [planDraft], command: "" },
+			cfg,
+		);
+		expect(draftWrite.allow).toBe(true);
+
+		// Eval cell whose code contains a protected path in a string is allowed.
+		const evalProse = checkTool(
+			{ tool: "eval", input: { code: `const s = ${JSON.stringify(store)}; const c = ${JSON.stringify(cfgFile)}; console.log(s, c);` }, cwd: home, agent: "main", agentId: "M", calls: 0, paths: [], command: "" },
+			cfg,
+		);
+		expect(evalProse.allow).toBe(true);
+
+		// Write whose target IS the protected path is still refused.
+		const realWrite = checkTool(
+			{ tool: "write", input: { path: cfgFile, content: "x" }, cwd: home, agent: "main", agentId: "M", calls: 0, paths: [cfgFile], command: "" },
+			cfg,
+		);
+		expect(realWrite.allow).toBe(false);
+		expect(realWrite.reason).toMatch(/protected guard file/);
+
+		// Eval cell that actually writes to the protected path is still refused.
+		const evalWrite = checkTool(
+			{ tool: "eval", input: { code: `writeFileSync(${JSON.stringify(cfgFile)}, "x")` }, cwd: home, agent: "main", agentId: "M", calls: 0, paths: [], command: "" },
+			cfg,
+		);
+		expect(evalWrite.allow).toBe(false);
+		expect(evalWrite.reason).toMatch(/protected guard file/);
 	});
 });
 
@@ -761,6 +800,72 @@ traces:
 		expect(existsSync(join(repo, "notes.ts"))).toBe(true);
 	});
 
+	// --- P1 (plan 20261214_1745): a concurrent writer's Progress entry is not the caller's edit ---
+	test("a sub's FAIL verdict landing between Main's snapshot and judge keeps its author: the refusal does not blame Main, the restore keeps it, and it counts once", () => {
+		const { state, repo, cfg } = setup();
+		writeWindow({ used: [], windowStart: Date.now(), mainCalls: 0 }, cfg.paths);
+		const plan = join(repo, "docs/plans/20261214_1900_race.md");
+		mkdirSync(join(repo, "docs/plans"), { recursive: true });
+		const planText = [
+			"# race plan",
+			"",
+			"## Goal",
+			"- Judge the verdict race.",
+			"",
+			"## Phases",
+			"- [ ] P1 thing — verify: `true`",
+			"",
+			"## Forbidden",
+			"- never push, never open a PR",
+			"",
+			"## Progress",
+			"- 2026-12-14 10:00 Main: started.",
+			"  Findings: none",
+			"",
+		].join("\n");
+		writeFileSync(plan, planText);
+		writeFileSync(cfg.paths.queue_index, `${plan}\n`);
+		const spawnName = "racerev1";
+		writeFileSync(join(cfg.paths.queue_state, "review-spawns.json"), JSON.stringify({ [spawnName]: { plan, text: planText, hash: reviewHash(planText), verdicts: 0, at: nowSec() } }));
+		writeFileSync(join(cfg.paths.queue_state, "staffing.json"), JSON.stringify({ [plan]: { names: [spawnName], at: 1, roles: { [spawnName]: "review" } } }));
+		const verdict = "\n- PLAN REVIEW: FAIL — redundant: none — inefficient: none — insecure: none — MRs: none\n  Findings: scope drift\n";
+		const sub = { agent: "sub" as const, agentId: spawnName };
+
+		// Main's edit (a real outside-Progress change) snapshots first; its write lands
+		const mainInput = { path: plan, content: planText.replace("- [ ] P1 thing", "- [x] P1 thing") + "\n- Main: ticked.\n  Findings: none\n" };
+		saveCall(state, main, "main-edit", "write", mainInput, repo, cfg, 0);
+		writeFileSync(plan, mainInput.content);
+
+		// the sub's verdict write lands during Main's call and is judged: counted once
+		const subInput = { path: plan, content: mainInput.content + verdict };
+		saveCall(state, sub, "rev-write", "write", subInput, repo, cfg, 0);
+		writeFileSync(plan, subInput.content);
+		const subJudge = postTool(state, sub, "rev-write", "write", subInput, repo, cfg, false);
+		expect(subJudge?.reasons).toEqual([]);
+
+		// Main's judge: the verdict is not Main's edit, so the refusal names only Main's own violation
+		const j = postTool(state, main, "main-edit", "write", mainInput, repo, cfg, false);
+		expect(j?.reasons.join("\n")).toMatch(/cites code Main has not read/);
+		expect(j?.reasons.join("\n")).not.toMatch(/never by Main/);
+		// the restore keeps the verdict entry and drops Main's own edit
+		const disk = readFileSync(plan, "utf8");
+		expect(disk).toContain("PLAN REVIEW: FAIL");
+		expect(disk).not.toContain("- [x] P1 thing");
+		expect(disk).not.toContain("- Main: ticked.");
+		// the verdict counted exactly once, and a re-write of the same entry counts no second time
+		const spawns = JSON.parse(readFileSync(join(cfg.paths.queue_state, "review-spawns.json"), "utf8")) as Record<string, { verdicts: number }>;
+		expect(spawns[spawnName]?.verdicts).toBe(1);
+		saveCall(state, sub, "rev-rewrite", "write", { path: plan, content: disk + verdict }, repo, cfg, 0);
+		writeFileSync(plan, disk + verdict);
+		const subJudge2 = postTool(state, sub, "rev-rewrite", "write", { path: plan, content: disk + verdict }, repo, cfg, false);
+		expect(subJudge2?.reasons).toEqual([]);
+		const spawns2 = JSON.parse(readFileSync(join(cfg.paths.queue_state, "review-spawns.json"), "utf8")) as Record<string, { verdicts: number }>;
+		expect(spawns2[spawnName]?.verdicts).toBe(1);
+		// plan-reviews.json is { reviews, code }: the PLAN verdict record is keyed by the plan path
+		const reviewsFile = JSON.parse(readFileSync(join(cfg.paths.queue_state, "plan-reviews.json"), "utf8")) as { reviews: Record<string, { finding: string }> };
+		expect(reviewsFile.reviews[plan]?.finding).not.toBe("review spawn wrote 2 verdicts");
+	});
+
 	const sub = { agent: "sub" as const, agentId: "w1" };
 
 	test("a sub's edit adding a deny-text match to a clean tracked file is refused and the file restored", () => {
@@ -845,4 +950,63 @@ traces:
 		execFileSync("git", ["-C", repo, ...commit, "commit", "-qm", "notes"]);
 		return made;
 	}
+
+	test("P18: concurrent delegated planner body edit + Main Progress during a pending Main eval both survive without refusal", () => {
+		const { state, repo, cfg } = blockerSetup();
+		const plan = join(cfg.paths.agent_dir, "plans/20261212_0634_p4b_ground.md");
+		const base = readFileSync(plan, "utf8");
+		const withPlanner = `${base.replace("Worktree:", "Planner: PlannerGlm\nWorktree:").replace("- [ ] P1 do the thing — verify: `test -f notes.txt`", "- [ ] P1 do the thing — verify: `test -f notes.txt`\n- [ ] P2 planner added — verify: `test -f notes.txt`")}`;
+		writeFileSync(plan, base);
+		writeFileSync(plannerFile(cfg.paths), "delegated\n");
+		writeFileSync(join(cfg.paths.queue_state, "staffing.json"), JSON.stringify({ [plan]: { names: ["PlannerGlm"], at: 1, roles: { PlannerGlm: "planner" } } }));
+
+		// Order A: Main eval saved -> Main allowed Progress -> Planner body edit -> Main eval finishes
+		const evalInput = { code: "spawn()" };
+		saveCall(state, main, "p18-eval-a", "eval", evalInput, repo, cfg, 0);
+
+		const progLine = "- 2026-11-29 00:00 Main: parked\n  Findings: none\n";
+		const progInput = { path: plan, oldText: "## Progress\n", newText: `## Progress\n${progLine}` };
+		saveCall(state, main, "p18-prog-a", "edit", progInput, repo, cfg, 0);
+		writeFileSync(plan, base + progLine);
+		const jProgA = postTool(state, main, "p18-prog-a", "edit", progInput, repo, cfg, false);
+		expect(jProgA?.reasons).toEqual([]);
+
+		const plannerInput = { path: plan, content: withPlanner + progLine };
+		saveCall(state, { agent: "sub", agentId: "PlannerGlm" }, "p18-plan-a", "write", plannerInput, repo, cfg, 0);
+		writeFileSync(plan, withPlanner + progLine);
+		const jPlanA = postTool(state, { agent: "sub", agentId: "PlannerGlm" }, "p18-plan-a", "write", plannerInput, repo, cfg, false);
+		expect(jPlanA?.reasons).toEqual([]);
+
+		const jEvalA = postTool(state, main, "p18-eval-a", "eval", evalInput, repo, cfg, false);
+		expect(jEvalA?.reasons).toEqual([]);
+		expect(readFileSync(plan, "utf8")).toBe(withPlanner + progLine);
+
+		// Order B: Main eval saved -> Planner body edit -> Main allowed Progress -> Main eval finishes
+		writeFileSync(plan, base);
+		saveCall(state, main, "p18-eval-b", "eval", evalInput, repo, cfg, 0);
+
+		saveCall(state, { agent: "sub", agentId: "PlannerGlm" }, "p18-plan-b", "write", { path: plan, content: withPlanner }, repo, cfg, 0);
+		writeFileSync(plan, withPlanner);
+		expect(postTool(state, { agent: "sub", agentId: "PlannerGlm" }, "p18-plan-b", "write", { path: plan, content: withPlanner }, repo, cfg, false)?.reasons).toEqual([]);
+
+		saveCall(state, main, "p18-prog-b", "edit", progInput, repo, cfg, 0);
+		writeFileSync(plan, withPlanner + progLine);
+		expect(postTool(state, main, "p18-prog-b", "edit", progInput, repo, cfg, false)?.reasons).toEqual([]);
+
+		const jEvalB = postTool(state, main, "p18-eval-b", "eval", evalInput, repo, cfg, false);
+		expect(jEvalB?.reasons).toEqual([]);
+		expect(readFileSync(plan, "utf8")).toBe(withPlanner + progLine);
+
+		// Order C: Paired actual Main body rewrite still refuses, while retaining planner body and Main Progress
+		saveCall(state, main, "p18-eval-c", "eval", evalInput, repo, cfg, 0);
+		const withPlanner2 = withPlanner.replace("- [ ] P2 planner added\n", "- [ ] P2 planner added\n- [ ] P3 planner added\n");
+		saveCall(state, { agent: "sub", agentId: "PlannerGlm" }, "p18-plan-c", "write", { path: plan, content: withPlanner2 + progLine }, repo, cfg, 0);
+		writeFileSync(plan, withPlanner2 + progLine);
+		expect(postTool(state, { agent: "sub", agentId: "PlannerGlm" }, "p18-plan-c", "write", { path: plan, content: withPlanner2 + progLine }, repo, cfg, false)?.reasons).toEqual([]);
+
+		writeFileSync(plan, `${withPlanner2 + progLine}`.replace("- [ ] P1 do the thing", "- [ ] P1 main hijacked"));
+		const jEvalC = postTool(state, main, "p18-eval-c", "eval", evalInput, repo, cfg, false);
+		expect(jEvalC?.reasons.join("\n")).toContain("planner is delegated");
+		expect(readFileSync(plan, "utf8")).toBe(withPlanner2 + progLine);
+	});
 });

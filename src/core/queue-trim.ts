@@ -32,7 +32,7 @@ export function queueTrim(args: string[], cfg: Config): number {
 		console.error(`queue-trim: ${file} is not an indexed plan`);
 		return 2;
 	}
-	const t = q.trimPlanProgress(file, keep);
+	const t = q.trimPlanProgress(file, keep, cfg.paths);
 	if (!t) {
 		console.log(`queue-trim: ${file} has no more than ${keep} Progress entries; nothing moved`);
 		return 0;

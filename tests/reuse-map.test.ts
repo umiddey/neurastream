@@ -16,6 +16,7 @@ test("git stdout keeps whitespace and failures return null", () => {
 });
 import {
 	GRAPHIFY_VERSION,
+	citedQuotes,
 	freshGraph,
 	isMapOrNoneLine,
 	mapLine,
@@ -146,6 +147,23 @@ describe("line helpers", () => {
 		expect(isMapOrNoneLine(mapLine(["t"], ["a.ts"], 2))).toBe(true);
 		expect(isMapOrNoneLine(noneLine(["t1", "t2", "t3"]))).toBe(true);
 		expect(isMapOrNoneLine("- new: gate — checked: src/a.ts:1 \"x\"")).toBe(false);
+	});
+
+	test("P15: citedQuotes accepts double quotes and checked: inside the cited line without swallowing reuse prose", () => {
+		expect(citedQuotes('- new: gate — checked: src/a.ts:1 "const x = "open";" — reuse: "existing a"')).toEqual([
+			{ file: "src/a.ts", n: 1, quote: 'const x = "open";' },
+		]);
+		expect(citedQuotes('- new: meta — checked: src/a.ts:2 "const s = "checked: foo";" — reuse: "existing"')).toEqual([
+			{ file: "src/a.ts", n: 2, quote: 'const s = "checked: foo";' },
+		]);
+		expect(
+			citedQuotes(
+				'- new: both — checked: src/a.ts:1 "const a = "1";" checked: src/b.ts:2 "const b = "2";" — reuse: existing',
+			),
+		).toEqual([
+			{ file: "src/a.ts", n: 1, quote: 'const a = "1";' },
+			{ file: "src/b.ts", n: 2, quote: 'const b = "2";' },
+		]);
 	});
 
 });

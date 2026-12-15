@@ -13,7 +13,7 @@ import { reviewHash } from "../plan-approval.ts";
 import * as q from "../queue/lib.ts";
 import { actionsRules, globMatch } from "../trace-actions.ts";
 import { unlandedRows } from "../wip-check.ts";
-import { findingsValue, helperPlan, type HelperPlan, log, newProgressEntries, progressEntries, readStaffingEntries, type Spawner } from "./state.ts";
+import { helperPlan, type HelperPlan, log, newProgressEntries, ownNewEntries, progressEntries, readStaffingEntries, type Spawner } from "./state.ts";
 
 // --- plan review gate state (plan 20261028_1600): the open-MR cache beside the edit window ---
 
@@ -123,14 +123,15 @@ export function reviewPassProblem(named: string[], brief: string, agent: string,
 
 /** A sub's PLAN REVIEW / CODE REVIEW lines (P6) count against the review snapshot of the plan its exact name is bound to as `review` (`bound`). Main's edit path never reaches this. */
 export function recordReviews(e: PlanEditEvent, cfg: Config, bound: HelperPlan | null): void {
-	if (!newProgressEntries(e.before, e.after).some(b => REVIEW_LINE.test(b))) return;
+	// P1 (plan 20261214_1745): only the caller's own entries count — a foreign verdict is not this caller's.
+	if (!ownNewEntries(e.before, e.after, e.own).some(b => REVIEW_LINE.test(b))) return;
 	// Lock order: review-spawns.json.lock -> plan-reviews.json.lock (strictly acyclic).
 	withFileLock(`${reviewSpawnsFile(cfg.paths)}.lock`, () => recordReviewsUnlocked(e, cfg, readReviewSpawns(cfg.paths), bound, false));
 }
 
 /** recordReviews' body under the review-spawns lock, on a snapshot the caller has read. Writes the snapshot back when a verdict is recorded. */
 function recordReviewsUnlocked(e: PlanEditEvent, cfg: Config, spawns: Record<string, ReviewSpawn>, bound: HelperPlan | null, backstop: boolean): void {
-	const entries = newProgressEntries(e.before, e.after).filter(b => REVIEW_LINE.test(b));
+	const entries = ownNewEntries(e.before, e.after, e.own).filter(b => REVIEW_LINE.test(b));
 	const name = e.agentId ?? "";
 	const spawn = Object.hasOwn(spawns, name) ? spawns[name] : undefined;
 	if (!entries.length || !spawn || bound?.role !== "review" || bound.plans[0] !== e.path) return;
@@ -150,7 +151,7 @@ function recordReviewsUnlocked(e: PlanEditEvent, cfg: Config, spawns: Record<str
 					? { verdict: "FAIL", hash: spawn.hash, finding: "plan changed during review", at, by: name }
 					: backstop && pass
 						? { verdict: "FAIL", hash: spawn.hash, finding: `PASS reached ${e.path} with no edit hook; re-review`, at, by: name }
-						: { verdict: pass ? "PASS" : "FAIL", hash: spawn.hash, finding: findingsValue(block) ?? "", at, by: name };
+						: { verdict: pass ? "PASS" : "FAIL", hash: spawn.hash, finding: q.findingsValue(block) ?? "", at, by: name };
 			// A CODE REVIEW record covers only the phases the verdict names before its Findings line: a phase in the Findings text ("see P2") is a reference, not coverage; an entry without a Findings line covers nothing.
 			if (kind === "CODE") {
 				const head = block.slice(0, Math.max(block.indexOf("Findings:"), 0));
@@ -160,6 +161,35 @@ function recordReviewsUnlocked(e: PlanEditEvent, cfg: Config, spawns: Record<str
 		writePlanReviewsUnlocked(reviews, code, cfg);
 	});
 	writeReviewSpawnsUnlocked(spawns, cfg.paths);
+}
+
+/** Reads the spawn's last blocked write refusal from `plan_guard_log` (tool.ts / changes.ts) and returns its rule and path, if any. */
+function lastBlockedRefusal(agentId: string, cfg: Config): { rule: string; path?: string } | null {
+	const file = cfg.paths.plan_guard_log;
+	if (!file) return null;
+	let raw: string;
+	try {
+		raw = readFileSync(file, "utf8");
+	} catch {
+		return null;
+	}
+	const writeTools = new Set(cfg.guards?.write_tools ?? ["write", "edit"]);
+	const prefix = `BLOCK sub:${agentId} `;
+	const lines = raw.split("\n");
+	for (let i = lines.length - 1; i >= 0; i--) {
+		const line = lines[i]!;
+		const idx = line.indexOf(prefix);
+		if (idx < 0) continue;
+		const rest = line.slice(idx + prefix.length);
+		const tool = /^tool=(\S+)/.exec(rest)?.[1];
+		if (!tool || !writeTools.has(tool)) continue;
+		const rule = /\brule=(\S+)/.exec(rest)?.[1];
+		if (!rule) continue;
+		const body = rest.replace(/^tool=\S+\s+/, "").replace(/\s+rule=\S+.*$/, "").trim();
+		const pathMatch = /(?:^|\s)(\/\S+)/.exec(body);
+		return { rule, path: pathMatch?.[1] };
+	}
+	return null;
 }
 
 /** P4k backstop, at a sub agent's end: a named review spawn whose PLAN REVIEW line reached no edit (a path the write targets miss) is recorded here. Returns Main's note when the spawn wrote no verdict at all. The binding is read once, outside the lock. */
@@ -172,7 +202,11 @@ export function reviewSpawnEnd(agentId: string, cfg: Config): string | null {
 		if (!spawn || spawn.verdicts > 0) return;
 		const after = readPlanText(spawn.plan);
 		if (newProgressEntries(spawn.text, after).some(b => REVIEW_LINE.test(b))) recordReviewsUnlocked({ path: spawn.plan, before: spawn.text, after, agent: "sub", agentId }, cfg, spawns, bound, true);
-		else note = `${agentId} wrote no verdict on ${spawn.plan}.`;
+		else {
+			const blocked = lastBlockedRefusal(agentId, cfg);
+			const detail = blocked ? ` (blocked ${blocked.path ? `${blocked.path} ` : ""}[rule=${blocked.rule}])` : "";
+			note = `${agentId} wrote no verdict on ${spawn.plan}${detail}.`;
+		}
 	});
 	return note;
 }

@@ -23,6 +23,7 @@ import {
 	num,
 	parseIsoSec,
 	parseJsonlRecords,
+	postToolHookStatus,
 	readJsonConfigObject,
 	runAdapterDoctorCli,
 	runAdapterInstallCli,
@@ -549,6 +550,7 @@ export const claudeAdapter: HarnessAdapter = {
 	launchMain: (args, cfg) => spawnHarnessMain("claude", args, cfg),
 	install: runClaudeInstall,
 	doctor: runClaudeDoctor,
+	reviewHookStatus: (cfg) => postToolHookStatus({ name: "claude", hooksFile: claudeSettingsFile(cfg.paths.home), postToolCmd: CLAUDE_POST_TOOL_CMD }),
 	subagentLaunchSpec: (profile: SpawnProfile) =>
 		subagentLaunchSpecFrom("claude", profile, true, skipPermissionsArgs(profile.args)),
 	prepareSubagentCwd: ensureClaudeTrustedDir,

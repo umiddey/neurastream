@@ -377,3 +377,116 @@ test("agent-ledger --cap reports budgeted runs past their own budget; the global
 	expect(global.code).toBe(1);
 	expect(global.out).toContain("BudgetHog past 100 calls: stop them");
 });
+
+test("review spawn refuses a resolved harness (or fallback) whose PostToolUse hook is missing, while allowing omp and implementer spawns", () => {
+	fresh();
+	writeFileSync(PLAN, `${TOY_PLAN.replace("## Progress", "## Reuse\n- new: none — checked: src/a.ts:1 — reuse: none\n\n## Progress")}`);
+	writeFileSync(SUBAGENTS, "## Allowed\n\n- `toy-worker`\n- `toy-rev`\n- `omp-rev`\n- `fb-rev`\n");
+	writeFileSync(
+		join(HOME, ".config/neurastream/config.yml"),
+		`paths:
+  home: "${HOME}"
+  work_roots: ["${TOY}"]
+  agent_dir: "${AGENT}"
+  queue_index: "${join(AGENT, "INDEX.md")}"
+  blockers: "${join(AGENT, "blockers")}"
+  queue_state: "${STATE}"
+  subagents: "${SUBAGENTS}"
+  cancelled: "${join(AGENT, "CANCELLED.md")}"
+  unlock: "${UNLOCK}"
+  guard_log: "${join(HOME, "main-guard.log")}"
+  plan_guard_log: "${join(HOME, "plan-guard.log")}"
+guards:
+  free_prefixes: ["${join(HOME, "Work/heavy-run.sh")}"]
+review:
+  agents: ["toy-rev", "omp-rev", "fb-rev"]
+  plan: false
+spawn:
+  profiles:
+    toy-rev:
+      harness: agy
+      model: agy/gemini
+    omp-rev:
+      harness: omp
+      model: zai/glm
+    fb-rev:
+      harness: omp
+      fallback_harness: agy
+      model: zai/glm
+`,
+	);
+	const reviewBrief = `Plan review: ${PLAN}\nScope: whole plan\nP1\nNever push.\nStop and report within ~100 calls.`;
+	const implBrief = `Work ${PLAN} on P1.\nNever push.\nStop and report within ~100 calls.`;
+
+	// Install the omp adapter so doctor only exercises the agy review-hook gap (warning, exit 0).
+	const inst = spawnSync("bun", [join(REPO, "src/cli/main.ts"), "adapter", "install", "omp"], { encoding: "utf8", env: envFor() });
+	expect(inst.status).toBe(0);
+
+	// With agy hooks absent, doctor warns (exit 0) and names PostToolUse (offline so an unpublished version bump does not fail).
+	const doc = spawnSync("bun", [join(REPO, "src/cli/main.ts"), "doctor"], {
+		encoding: "utf8",
+		env: { ...envFor(), npm_config_offline: "true" },
+	});
+	expect(doc.status).toBe(0);
+	expect(`${doc.stdout}\n${doc.stderr}`).toMatch(/warning:.*PostToolUse/);
+
+	// Review spawn on agy is refused and names the missing hook.
+	const agyRev = guardCli("spawn", { agent: "toy-rev", name: "rev-agy", brief: reviewBrief, runningJobs: [] });
+	expect(agyRev.code).toBe(2);
+	expect(agyRev.d.allow).toBe(false);
+	expect(agyRev.d.reason).toMatch(/PostToolUse/);
+
+	// Primary omp with fallback_harness=agy is also refused for review.
+	const fbRev = guardCli("spawn", { agent: "fb-rev", name: "rev-fb", brief: reviewBrief, runningJobs: [] });
+	expect(fbRev.code).toBe(2);
+	expect(fbRev.d.allow).toBe(false);
+	expect(fbRev.d.reason).toMatch(/PostToolUse/);
+
+	// Implementer spawn on the hookless harness is untouched.
+	const impl = guardCli("spawn", { agent: "toy-rev", name: "impl-agy", brief: implBrief, runningJobs: [] });
+	expect(impl.code).toBe(0);
+	expect(impl.d.allow).toBe(true);
+
+	// Same review spawn against omp is allowed (after recording a Progress entry for the implementer).
+	writeFileSync(
+		PLAN,
+		`${TOY_PLAN.replace("## Progress", "## Reuse\n- new: none — checked: src/a.ts:1 — reuse: none\n\n## Progress")}\n- 2026-10-19 12:00 impl-agy: done.\n`,
+	);
+	const ompRev = guardCli("spawn", { agent: "omp-rev", name: "rev-omp", brief: reviewBrief, runningJobs: [] });
+	expect(ompRev.code).toBe(0);
+	expect(ompRev.d.allow).toBe(true);
+});
+
+test("P19: task spawn refusal advice lints each task's own brief (not the plan or another task) and stays advice-only", () => {
+	fresh();
+	// 1) Refused task call (missing unticked phase): task a has markers, task b omits them; plan lacks markers.
+	const refused = guardCli("pre-tool", {
+		tool: "task",
+		input: {
+			context: `Shared context naming ${PLAN}.`,
+			tasks: [
+				{ agent: "toy-worker", name: "alpha", task: "Work without phase.\nNever push.\nStop and report within ~100 calls.\nAcceptance: test passes." },
+				{ agent: "toy-worker", name: "beta", task: "Work without phase or markers." },
+			],
+		},
+		runningJobs: [],
+	});
+	expect(refused.code).toBe(2);
+	expect(refused.d.allow).toBe(false);
+	expect(refused.d.reason).not.toContain(`${PLAN}: missing`);
+	expect(refused.d.reason).not.toContain("task alpha: missing:");
+	expect(refused.d.reason).toContain("task beta: missing: 'never push' line");
+	expect(refused.d.reason).toContain("task beta: missing: call budget line");
+
+	// 2) Allowed task call with lint nits (no markers, valid P1 phase) still passes.
+	const allowed = guardCli("pre-tool", {
+		tool: "task",
+		input: {
+			context: `Shared context naming ${PLAN}.`,
+			tasks: [{ agent: "toy-worker", name: "gamma", task: "Implement P1." }],
+		},
+		runningJobs: [],
+	});
+	expect(allowed.code).toBe(0);
+	expect(allowed.d.allow).toBe(true);
+});

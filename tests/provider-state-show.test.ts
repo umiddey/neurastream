@@ -8,6 +8,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agentLedger } from "../src/core/agent-ledger.ts";
+import { createOmpAdapter, reset as resetAdapter, type ExtensionHost } from "../src/adapters/omp/index.ts";
 import type { RunSource } from "../src/core/adapter.ts";
 import { nowSec, strftime } from "../src/core/clock.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
@@ -23,6 +24,7 @@ const queueEnvBefore = Object.fromEntries(Object.entries(process.env).filter(([k
 for (const k of Object.keys(queueEnvBefore)) delete process.env[k];
 
 afterAll(() => {
+	resetAdapter();
 	for (const k of Object.keys(queueEnvBefore)) delete process.env[k];
 	Object.assign(process.env, queueEnvBefore);
 	rmSync(TMP, { recursive: true, force: true });
@@ -95,4 +97,53 @@ test("the rollover note request points rate-limit state at agent-ledger --cap", 
 	expect(noteRequest("/s/n.md")).toContain(
 		"Do not state which agents or providers are rate-limited or free; that comes from agent-ledger --cap.",
 	);
+});
+
+test("agent-ledger --cap shows a key-spent provider as out (spent) and --provider refuses slots", async () => {
+	const cfg = sandbox();
+	const agents = join(cfg.paths.home, ".omp/agent/agents");
+	mkdirSync(agents, { recursive: true });
+	writeFileSync(join(agents, "deepseek.md"), "---\nname: deepseek\nmodel: openrouter/deepseek-v3\n---\n\nBody.\n");
+	writeFileSync(
+		join(cfg.paths.home, ".config/neurastream/config.yml"),
+		`adapter:\n  name: omp\n  sessions: "${join(cfg.paths.home, ".omp/agent/sessions")}"\n  pins: "${agents}"\n  extensions: "${join(cfg.paths.home, ".omp/agent/extensions")}"\n`,
+	);
+	const loaded = loadConfig({ home: cfg.paths.home, env: {} });
+	mkdirSync(loaded.paths.queue_state, { recursive: true });
+
+	const handlers = new Map<string, Array<(e: unknown, ctx: unknown) => unknown>>();
+	const host: ExtensionHost = {
+		on: (event, cb) => { handlers.set(event, [...(handlers.get(event) ?? []), cb]); },
+		registerCommand: () => {},
+		sendUserMessage: () => {},
+		sendMessage: () => {},
+		appendEntry: () => {},
+	};
+	createOmpAdapter(host, loaded);
+	const session = join(TMP, "spent-session.jsonl");
+	writeFileSync(session, "");
+	const ctx = {
+		agent: { kind: "main", id: "main" },
+		cwd: TMP,
+		sessionManager: { getSessionId: () => "spent-test", getSessionFile: () => session },
+	};
+	for (const cb of handlers.get("tool_result") ?? []) {
+		await cb(
+			{
+				toolCallId: "t-spent",
+				toolName: "task",
+				isError: true,
+				input: { tasks: [{ name: "w1", agent: "deepseek", task: "x", context: "" }] },
+				content: [{ type: "text", text: '403 {"error":{"message":"Key limit exceeded ($2.70 of $2.70 used; does not reset)"}}' }],
+			},
+			ctx,
+		);
+	}
+
+	const cap = ledger(["--cap"], loaded);
+	expect(cap.out).toContain("providers: openrouter out (spent)");
+
+	const plan = ledger(["--cap", "--provider", "openrouter", "--slots", "1"], loaded);
+	expect(plan.code).not.toBe(0);
+	expect(plan.out).toContain("planned provider: openrouter, current=0, slots=1, allowed=False");
 });

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.68
+
+### Fixed
+
+- `plan-guard` stamps the `Planner:` header on a delegated planner's edit instead of throwing the edit away.
+- `brief-lint` `repo_rules` triggers match bounded task words on the title line or in `## Goal` (excluding `- map:` lines), while `require` matches anywhere in the brief or plan.
+- `plan-guard` preserves concurrent `Progress` entries and their authorship when another writer edits a plan between snapshot and judge, so a refused edit never deletes a reviewer's verdict or causes a false double-verdict failure.
+- `spawn-panes` runs `reviewSpawnEnd` and traces `wrote no verdict` (with plan path and blocked rule) on the staffed plan when a review spawn's pane vanishes.
+- `plan-guard` skips the whole-input protected-path scan for prose, write, and eval tools, judging only their real write targets.
+- `provider-state` records key-spent 403 errors from task errors and turn-end replies as spent, and `agent-ledger --provider` blocks slots while a provider is spent.
+- `checkSpawn` refuses review spawns when the resolved harness (or `fallback_harness`) lacks a `PostToolUse` hook, and `neurastream doctor` reports review-hook gaps as warnings.
+- `trimProgress` keeps the recorded verdict entry and the newest dated `Main` entry visible while a plan is open.
+- `autoClose` backs off between attempts per plan so a failing close does not re-spawn on every trigger.
+- `heavy-run` exits `124` and logs `END … timeout` on a timeout instead of returning exit `1`.
+- `reuse-map` quote parsing accepts exact citations of source lines containing double quotes or `checked:`.
+- `neurastream doctor` prints a notice for profile-less spawnable agent names, `docs/config.md` documents `spawn.profiles`, and `docs/operations.md` documents the `glab` `credential.helper` reset order.
+- `plan-guard` carries verified foreign planner edits into pending Main snapshots, and the `omp` adapter preserves the original tool result alongside post-tool refusals.
+- `spawnVerdict` refusal advice lints the actual brief (and per-task text) instead of named plan files.
+- `neurastream spawn` waits out `herdr`'s 5000 ms `agent_prompt_stalled` window via pick-up confirmation and `wait` instead of failing and closing a healthy pane.
+
 ## 0.3.67
 
 ### Fixed

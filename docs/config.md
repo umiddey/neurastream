@@ -146,12 +146,12 @@ brief:
   path_prefixes: ["$HOME/"]
   method_read: ""  # text of the missing-method line
   heavy_path: "heavy-run"  # text of the missing-heavy-run line
-  repo_rules: []   # optional repo-specific lint rules; each fires when `match` (regex, whole brief) hits and the body lacks `require`:
-  # - match: 'legacy-api'            # trigger anywhere in the brief (case-insensitive)
+  repo_rules: []   # optional repo-specific lint rules; each fires when `match` (regex, bounded task words on the title line or in ## Goal) hits and the body lacks `require`:
+  # - match: 'test-map|obligation|gateforge check|coverage'  # task words, word-bounded, on the title line or in Goal; a `- map:` line in Goal never fires
   #   first: 'Refactor'              # optional: also require this on the title line
   #   unless: 'plan only|read-only'  # optional: skip when the title matches this
-  #   require: 'regression test'     # the brief must contain this when the rule fires
-  #   message: 'legacy-api work must name its regression test'
+  #   require: 'regression test'     # the brief must contain this anywhere when the rule fires
+  #   message: 'coverage work must name its Gate-before line and before->after count'
 
 oc:
   model_prefix: "opencode/"
@@ -356,6 +356,20 @@ traces:
 `guards.sub_max_calls_cap` bounds the per-spawn call budget: a `Call budget: <N>` line in a `task` brief (the task's own text, or the shared `context` of the same call; the task's own line wins) gives that run a hard stop at N calls — warning at N − (`guards.sub_max_calls` − `guards.sub_warn_calls`), floored at 1 — instead of the global warn 90 / stop 100. At the stop only plan Progress reads and edits pass, as at the global limit. The spawn is refused when N is outside 10..`guards.sub_max_calls_cap` or the task has no `name`: the budget is keyed by the task name in `<queue_state>/spawn-budgets.json` (next to `spawns.json`), and the ledger flags a still-running sub `OVER-BUDGET` past its own N. A task without the line keeps the global values.
 
 `spawn.cache_window_min` (default `5`, integer minutes; `0` = refuse every measurable resume) and `spawn.cache_window_by_provider` (default `{}`, keyed by provider slug, the provider half of a run's model pin) set how long a helper may sit idle before Main's resume paths refuse it. Past the window, an `agent://<id>` write, a shell send into the helper's recorded pane (an entry of `spawn.pane_send_commands`, default the four herdr pane-text verbs), and a session resume launch (an entry of `spawn.resume_commands`, default the five `omp` `-r/--resume/--restore/-c/--continue` launches, refused at any idle) are each refused once with the fresh-spawn path: `neurastream spawn --agent <profile> --brief-file <handoff.md>` with a short done/found/next handoff. A fresh send re-stamps the recorded pane, so chained contacts stay allowed. Fresh spawns are never gated, Main's own pane is never gated, and a target with no measurable anchor (no run, no recorded pane) stays allowed.
+
+`spawn.profiles` (default `{}`) maps each helper name (from `review.agents` or `ledger.prefer`) to its own `harness`, `fallback_harness`, `runner`, `model`, `provider`, `role` (`implementer`, `planner`, or `reviewer`), and optional `direction`, `start_timeout_ms`, `timeout_ms`, `args`, `env`. Any spawnable name without a profile silently falls back to `spawn.default_runner` and the active default harness (`neurastream doctor` warns for unprofiled names). Example:
+
+```yaml
+spawn:
+  profiles:
+    grok:
+      harness: opencode
+      fallback_harness: omp
+      runner: herdr
+      provider: xai-oauth
+      model: grok-4
+      role: reviewer
+```
 
 `guards.plan_offer` is the case-insensitive regex a Main stop reply is matched against. A hit refuses the stop with "don't promise it — do it now, or write the plan and index it": offering the owner a plan for a found bug is not progress, the plan is (plan 20261028_0900, owner 2026-10-28: "I mean to plan bugs … how is one and two going to force you to plan them?"). A promise ("I will", "I'll") is refused the same way: Main does it now or files it. The omp adapter hands the guard the reply text Main stops with; the two-idle-stops release does not lift the block, and a reply without an offer stops as before. The value must be a non-empty string that compiles as a regex, validated like its neighbours.
 

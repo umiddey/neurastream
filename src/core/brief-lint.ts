@@ -77,8 +77,15 @@ export function lintText(text: string, cfg: Config): { errs: string[]; warns: st
 	if (heavy) need(text.includes(cfg.brief.heavy_marker), `runs tests/suites but never names ${cfg.brief.heavy_path}`);
 
 	// Repo-specific rules are config-driven (brief.repo_rules); the shipped default list is empty.
+	// P17 (plan 20261214_1745): the trigger is task words on the title line plus Goal — a `- map:`
+	// filename or a prose mention elsewhere must not fire the rule (the original PM/CP trigger is
+	// the task-word alternation, tests/fixtures/originals/bin/brief-lint:45-49). The whole configured
+	// trigger is grouped before the word boundaries go on so every alternative gets both edges;
+	// `rule.require` still scans the whole text.
+	const goal = sections(text).get("goal") ?? "";
+	const trigger = `${first}\n${goal.split("\n").filter(l => !/^\s*[-*]\s+map:/.test(l)).join("\n")}`.toLowerCase();
 	for (const rule of cfg.brief.repo_rules) {
-		if (!new RegExp(rule.match, "i").test(low)) continue;
+		if (!new RegExp(`\\b(?:${rule.match})\\b`, "i").test(trigger)) continue;
 		if (rule.first && !new RegExp(rule.first, "i").test(first)) continue;
 		if (rule.unless && new RegExp(rule.unless, "i").test(first)) continue;
 		need(new RegExp(rule.require, "i").test(low), rule.message);

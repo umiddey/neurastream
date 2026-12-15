@@ -2,6 +2,7 @@
 // can run a hook command. Stdin is the event JSON, stdout one Decision JSON, exit 0 when allowed
 // and 2 when refused (same code a blocker uses).
 
+import { reviewHookProblemForAgent } from "../adapters/index.ts";
 import { GUARD_EVENTS, type Decision, type InjectEvent, type PlanEditEvent, type SpawnEvent, type StopEvent, type ToolEvent } from "../core/adapter.ts";
 import { plannerPin, verifyPlannerMode } from "../core/autonomy.ts";
 import { ConfigError, loadConfig } from "../core/config.ts";
@@ -69,12 +70,15 @@ function decide(event: string, p: Record<string, unknown>, cfg: Config): Decisio
 			return checkInject(e, cfg);
 		}
 		case "spawn": {
+			const agent = asString(p.agent);
+			const reviewHookProblem = reviewHookProblemForAgent(agent, cfg);
 			const e: SpawnEvent = {
-				agent: asString(p.agent),
+				agent,
 				invocationKind: asString(p.invocationKind, "task"),
 				brief: asString(p.brief ?? p.context ?? p.task),
 				...(p.runningJobs === undefined ? {} : { runningJobs: asStringList(p.runningJobs) }),
 				...(p.name === undefined ? {} : { name: asString(p.name) }),
+				...(reviewHookProblem === undefined ? {} : { reviewHookProblem }),
 			};
 			return checkSpawn(e, cfg);
 		}

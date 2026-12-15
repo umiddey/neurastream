@@ -144,9 +144,13 @@ test("brief.repo_rules fire from config; first and unless gate on the title line
 
 	const clean = ruledBrief("20261023_1500_clean.md", "Tighten a guard message", "");
 	expect(briefLint([clean], ruled)).toBe(0);
-	const cov = ruledBrief("20261023_1501_cov.md", "Tighten a guard message", "coverage batch for the queue");
-	expect(briefLint([cov], ruled)).toBe(1); // coverage rule fires; no witnessed probe in the brief
-	const refactor = ruledBrief("20261023_1502_refactor.md", "Refactor the parser", "legacy import path stays");
+	// P17 (plan 20261214_1745): the trigger is a task word on the title line or in Goal, so the
+	// fixtures carry it there; the required evidence stays free to live in the Notes body.
+	const cov = ruledBrief("20261023_1501_cov.md", "Tighten a guard message for the coverage batch", "");
+	expect(briefLint([cov], ruled)).toBe(1); // coverage rule fires from the title; no witnessed probe
+	const covOk = ruledBrief("20261023_1504_cov_ok.md", "Tighten a guard message for the coverage batch", "witnessed probe: 0/255 satisfied");
+	expect(briefLint([covOk], ruled)).toBe(0); // the required evidence may live in Notes
+	const refactor = ruledBrief("20261023_1502_refactor.md", "Refactor the parser for the legacy import path", "");
 	expect(briefLint([refactor], ruled)).toBe(1); // first: refactor matches, no regression test
 	const planOnly = ruledBrief("20261023_1503_planonly.md", "Plan only: legacy audit", "legacy import path stays");
 	expect(briefLint([planOnly], ruled)).toBe(0); // unless: plan only skips the legacy rule
@@ -155,6 +159,108 @@ test("brief.repo_rules fire from config; first and unless gate on the title line
 	expect(briefLint([cov], cfg)).toBe(0);
 	expect(briefLint([refactor], cfg)).toBe(0);
 	expect(briefLint([planOnly], cfg)).toBe(0);
+});
+
+// --- P17 (plan 20261214_1745): the PM/CP trigger is bounded task words on title+Goal, evidence anywhere ---
+// The original PM/CP trigger is the task-word alternation (tests/fixtures/originals/bin/brief-lint:45-49):
+// `rule.match` scans the title line plus Goal (minus `- map:` lines) word-bounded, `rule.require` the whole text.
+function taskBrief(name: string, goalLines: string[], notes: string[] = []): string {
+	const p = join(TMP, name);
+	writeFileSync(
+		p,
+		[
+			`# ${name.replace(/\.md$/, "")}`,
+			"",
+			"## Goal",
+			...goalLines,
+			"",
+			"## Phases",
+			"- [x] P1 thing — verify: `true`",
+			"",
+			"## Acceptance",
+			"- bun run typecheck && bun test exit 0",
+			"",
+			"## Forbidden",
+			"- never push, never open a PR",
+			"",
+			"## Notes",
+			"Stop and report within ~100 tool calls.",
+			...notes,
+			"",
+		].join("\n"),
+	);
+	return p;
+}
+
+const pmcp: Config = {
+	...cfg,
+	brief: {
+		...cfg.brief,
+		repo_rules: [
+			{
+				match: "test-map|obligation|gateforge check|coverage",
+				require: "gate before: \\d+ missing|before\\s*->\\s*after",
+				message: "PM/CP coverage brief without 'Gate before: <N> missing' from `gateforge check` and a before->after report",
+			},
+		],
+	},
+};
+
+test("P17: map-only filenames, enum_coverage and prose mentions are not task words", () => {
+	// a `- map:` line in Goal naming a coverage-ish filename never fires
+	expect(briefLint([taskBrief("20261214_1800_maponly.md", ["- map: src/views/ResponsibilityCoverageGapsView.jsx"])], pmcp)).toBe(0);
+	// enum_coverage: the only edge before `coverage` is an underscore, not a word boundary
+	expect(briefLint([taskBrief("20261214_1801_enumcov.md", ["Cover the enum_coverage helper."])], pmcp)).toBe(0);
+	// a prose mention outside title and Goal is not a task word
+	expect(briefLint([taskBrief("20261214_1802_prose.md", ["Ship the queue view."], ["coverage batch for the queue"])], pmcp)).toBe(0);
+});
+
+test("P17: a plan's Goal map line stays quiet through the same lint", () => {
+	const plan = join(TMP, "20261214_1810_planmap.md");
+	writeFileSync(
+		plan,
+		[
+			"# map line in a plan goal",
+			"",
+			"## Goal",
+			"- map: src/views/ResponsibilityCoverageGapsView.jsx",
+			"Tighten the guard message.",
+			"Stop and report within ~100 tool calls.",
+			"",
+			"## Phases",
+			"- [ ] P1 thing — verify: `true`",
+			"",
+			"## Acceptance",
+			"- bun test exit 0",
+			"",
+			"## Forbidden",
+			"- never push, never open a PR",
+			"",
+			"## Done check",
+			"- bun test exit 0",
+		].join("\n"),
+	);
+	expect(briefLint([plan], pmcp)).toBe(0);
+});
+
+test("P17: every standalone task word on the title or Goal refuses without gate evidence", () => {
+	["test-map", "obligation", "gateforge check", "coverage"].forEach((word, i) => {
+		expect(briefLint([taskBrief(`20261214_182${i}_t${i}.md`, [`Run ${word} on the guards.`])], pmcp)).toBe(1);
+	});
+});
+
+test("P17: the required Gate-before and before->after evidence may live outside Goal", () => {
+	expect(
+		briefLint(
+			[
+				taskBrief("20261214_1824_evidence.md", ["test-map the guard claims."], [
+					"Gate before: 42 missing",
+					"gate missing 42 before -> after 0",
+				]),
+			],
+			pmcp,
+		),
+	).toBe(0);
 });
 
 // Plans cite worktrees removed after their phases land: the whole-file path scan then fails on

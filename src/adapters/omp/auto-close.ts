@@ -8,7 +8,7 @@
 // (2026-10-21 OOMs, ~175 processes).
 
 import { spawn } from "node:child_process";
-import { appendFileSync, closeSync, mkdirSync, openSync } from "node:fs";
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Config } from "../../core/config.ts";
 import * as q from "../../core/queue/lib.ts";
@@ -76,8 +76,23 @@ export function spawnSweep(cfg: Config): boolean {
 	}
 }
 
-export function autoClose(cfg: Config): string[] {
+export const AUTO_CLOSE_BACKOFF_MS = 5 * 60_000;
+
+function lastAttemptAt(outFile: string): number | null {
+	try {
+		const line = readFileSync(outFile, "utf8").split("\n").findLast(l => /^--- \S+ auto-close attempt$/.test(l));
+		if (!line) return null;
+		const ms = Date.parse(line.slice(4, line.indexOf(" auto-close attempt")));
+		return Number.isFinite(ms) ? ms : null;
+	} catch {
+		return null;
+	}
+}
+
+export function autoClose(cfg: Config, opts?: { now?: number; backoffMs?: number }): string[] {
 	const started: string[] = [];
+	const now = opts?.now ?? Date.now();
+	const backoffMs = opts?.backoffMs ?? AUTO_CLOSE_BACKOFF_MS;
 	let plans: q.Plan[];
 	try {
 		// P4: landed open plans auto-close too (q.autoCloseCandidate) — the child runs queue-close
@@ -92,7 +107,9 @@ export function autoClose(cfg: Config): string[] {
 	for (const p of plans) {
 		try {
 			const outFile = q.closeLog(p.file, cfg.paths);
-			appendFileSync(outFile, `--- ${new Date().toISOString()} auto-close attempt\n`);
+			const prev = lastAttemptAt(outFile);
+			if (prev !== null && now - prev < backoffMs) continue;
+			appendFileSync(outFile, `--- ${new Date(now).toISOString()} auto-close attempt\n`);
 			const out = openSync(outFile, "a");
 			const [bin, args] = closeChildArgs(p.file, p.status === "open");
 			const childEnv: NodeJS.ProcessEnv = {

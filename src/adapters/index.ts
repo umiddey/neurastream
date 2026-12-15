@@ -6,6 +6,7 @@
 import type { CompleteRequest, CompleteResult, DumpRef, LaunchOptions, OwnerTurn, RelatedTrace, RunSource, TaskResult, TraceRun, TraceSource } from "../core/adapter.ts";
 import type { Config } from "../core/config.ts";
 import type { AgentRunner, RunnerAgentInfo, SpawnProfile } from "../core/runner.ts";
+import { resolveSpawnProfile } from "../core/runner.ts";
 import type { ProviderStatus } from "../core/provider-state.ts";
 import type { Episode } from "../core/episodes.ts";
 import type { DumpParts, DumpTokens } from "../core/trace-bloat.ts";
@@ -63,6 +64,8 @@ export interface HarnessAdapter {
 	handleHook?(event: string, stdinText: string, cfg: Config | undefined, env?: NodeJS.ProcessEnv): { code: number; stdout: string };
 	/** Returns true when visible pane text shows this harness's own background work still running. */
 	paneBusy?(paneText: string): boolean;
+	/** Whether this harness can deliver the post-tool edit hook needed to count review verdicts (P5). */
+	reviewHookStatus?(cfg: Config): { ok: boolean; reason?: string };
 }
 
 let adaptersCache: Record<string, HarnessAdapter> | null = null;
@@ -131,4 +134,47 @@ export function helperBusy(runner: AgentRunner): (row: Pick<RunnerAgentInfo, "ki
 			return true;
 		}
 	};
+}
+
+/**
+ * Resolves `agent`'s launch harness and optional fallback harness from `cfg.spawn.profiles`
+ * and returns the first missing-hook reason if either cannot deliver a counted review verdict (P5).
+ *
+ * Args:
+ *     agent (string): Agent/profile name from the spawn request
+ *     cfg (Config): Loaded configuration
+ *     opts (object): Optional adapter/runner overrides for test dependency injection
+ *
+ * Returns:
+ *     string | undefined: Missing-hook reason when a resolved harness cannot count reviews
+ */
+export function reviewHookProblemForAgent(
+	agent: string,
+	cfg: Config,
+	opts: {
+		getAdapter?: (cfg?: Pick<Config, "harness">) => HarnessAdapter;
+		allAdapters?: () => HarnessAdapter[];
+		knownRunners?: () => string[];
+		defaultHarness?: string;
+	} = {},
+): string | undefined {
+	if (!Object.hasOwn(cfg.spawn.profiles, agent)) return undefined;
+	const adapters = opts.allAdapters ? opts.allAdapters() : allAdapters();
+	const lookup = opts.getAdapter ?? getAdapter;
+	let profile: SpawnProfile;
+	try {
+		profile = resolveSpawnProfile(agent, cfg, {
+			knownRunners: opts.knownRunners ? opts.knownRunners() : [cfg.spawn.default_runner],
+			knownHarnesses: adapters.map((a) => a.name),
+			defaultHarness: opts.defaultHarness ?? process.env.NEURASTREAM_HARNESS,
+		});
+	} catch {
+		return undefined;
+	}
+	for (const harness of [profile.harness, profile.fallbackHarness]) {
+		if (!harness) continue;
+		const status = lookup({ harness }).reviewHookStatus?.(cfg);
+		if (status && !status.ok) return status.reason ?? `${harness}: missing PostToolUse hook`;
+	}
+	return undefined;
 }

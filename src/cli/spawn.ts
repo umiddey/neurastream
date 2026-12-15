@@ -3,18 +3,18 @@
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { allAdapters, getAdapter, helperBusy, type HarnessAdapter } from "../adapters/index.ts";
+import { allAdapters, getAdapter, helperBusy, reviewHookProblemForAgent, type HarnessAdapter } from "../adapters/index.ts";
 import { MultiRunSource } from "../core/adapter.ts";
 import { nowSec } from "../core/clock.ts";
 import { ConfigError, loadConfig, type Config } from "../core/config.ts";
 import { appendRunRow, endRunRow } from "../core/oc-run.ts";
 import { checkSpawn, reviewSpawnEnd } from "../core/guards.ts";
 import { defaultRunner } from "../core/mr-sweep.ts";
-import { agentProvider, agentRole, reachableAgentsForRole, recordOut, resetEpochFromText } from "../core/provider-state.ts";
+import { agentProvider, agentRole, isKeySpentText, reachableAgentsForRole, recordOut, resetEpochFromText, SPENT_UNTIL } from "../core/provider-state.ts";
 import { readIndex } from "../core/queue/lib.ts";
 import { rateLimited } from "../core/rate-limit.ts";
 import { recordSweepPane, sweepDoneSpawns } from "../core/spawn-panes.ts";
-import { buildSubagentEnv, resolveSpawnProfile, type AgentLifecycleState, type AgentRunner, type SpawnHandle, type SpawnProfile, type SpawnReadOptions } from "../core/runner.ts";
+import { buildSubagentEnv, resolveSpawnProfile, type AgentLifecycleState, type AgentRunner, type SpawnHandle, type SpawnProfile, type SpawnReadOptions, type SpawnSendResult } from "../core/runner.ts";
 import { getRunner, knownRunners } from "../runners/index.ts";
 
 export const SPAWN_USAGE = [
@@ -372,6 +372,23 @@ async function confirmPickUp(runner: AgentRunner, handle: SpawnHandle): Promise<
 }
 
 /**
+ * Sends the brief and waits for the helper's turn to end. herdr's `agent prompt --wait` returns
+ * agent_prompt_stalled when it sees no working state within its fixed 5000 ms, but the brief was
+ * accepted: a harness still loading a large repo picks it up later (four false stalls in one
+ * worktree on 2026-12-15, each closing a healthy pane). On that error the pick-up is confirmed the
+ * `--no-wait` way and the turn's end is waited for; a helper that never picks up keeps the error.
+ */
+async function sendAndWait(runner: AgentRunner, handle: SpawnHandle, brief: string, timeoutMs: number | undefined): Promise<SpawnSendResult> {
+	try {
+		return await runner.send(handle, brief, { wait: true, timeoutMs });
+	} catch (err) {
+		if (!(err instanceof Error && err.message.includes("agent_prompt_stalled"))) throw err;
+		if (!(await confirmPickUp(runner, handle))) throw err;
+		return await runner.wait(handle, timeoutMs === undefined ? {} : { timeoutMs });
+	}
+}
+
+/**
  * Finishes a `--no-wait` spawn: confirms pick-up (one Enter on the unsent-brief path), records the
  * pane for the sweep, and prints the result. `runSpawn` returns this promise
  * straight out of its launch loop — no new `await` may sit in that loop body (lint). All failures
@@ -458,9 +475,14 @@ function inferPlanPath(parsed: ParsedLaunchArgs, brief: string, cfg: Config): st
  *     boolean: True when a rate limit was detected in `text`
  */
 function maybeRecordSpawnRateLimit(cfg: Config, agent: string, text: string, now: number = nowSec()): boolean {
-	if (!rateLimited("error", text, cfg.guards.rate_limit)) return false;
+	const spent = isKeySpentText(text);
+	if (!spent && !rateLimited("error", text, cfg.guards.rate_limit)) return false;
 	const provider = agentProvider(cfg, agent);
 	if (provider) {
+		if (spent) {
+			recordOut(cfg, provider, SPENT_UNTIL, "spawn-key-spent", Math.floor(now), true);
+			return true;
+		}
 		const parsedEpoch = resetEpochFromText(
 			text,
 			{
@@ -576,8 +598,20 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 			runningJobs = undefined;
 		}
 	}
+	const reviewHookProblem = reviewHookProblemForAgent(parsed.agent, cfg, {
+		getAdapter: deps.getAdapter,
+		allAdapters: deps.allAdapters,
+		knownRunners: deps.knownRunners,
+	});
 	const decision = checkSpawn(
-		{ agent: parsed.agent, invocationKind: "task", brief, name: initialAgentId, runningJobs },
+		{
+			agent: parsed.agent,
+			invocationKind: "task",
+			brief,
+			name: initialAgentId,
+			runningJobs,
+			...(reviewHookProblem === undefined ? {} : { reviewHookProblem }),
+		},
 		cfg,
 		defaultRunner,
 		runSource,
@@ -705,7 +739,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 			}
 
 			waitingOnHelper = true;
-			const sent = await activeRunner.send(handle, brief, { wait: true, timeoutMs: resolvedProfile.timeoutMs });
+			const sent = await sendAndWait(activeRunner, handle, brief, resolvedProfile.timeoutMs);
 			waitingOnHelper = false;
 			const output = await activeRunner.read(handle, { source: "recent-unwrapped" });
 			const eventNow = nowSec();

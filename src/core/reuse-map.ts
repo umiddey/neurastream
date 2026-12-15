@@ -135,13 +135,32 @@ export interface CitedQuote {
 	quote: string;
 }
 
+const CITE_HEAD = /checked:\s*`?([^`\s—"]+):(\d+)`?\s+"/g;
+const REUSE_SUFFIX = /\s+—\s*reuse:/g;
+
 /** Every `checked: <path>:<n> "<quote>"` citation on a line, in order. */
 export function citedQuotes(line: string): CitedQuote[] {
-	return [...line.matchAll(/checked:\s*`?([^`\s—"]+):(\d+)`?\s+"([^"]*)"/g)].map((m) => ({
-		file: m[1] ?? "",
-		n: Number(m[2]),
-		quote: m[3] ?? "",
-	}));
+	const out: CitedQuote[] = [];
+	CITE_HEAD.lastIndex = 0;
+	let m: RegExpExecArray | null;
+	while ((m = CITE_HEAD.exec(line)) !== null) {
+		const file = m[1] ?? "";
+		const n = Number(m[2]);
+		const quoteStart = m.index + m[0].length;
+		let cut = line.length;
+		REUSE_SUFFIX.lastIndex = quoteStart;
+		const reuseMatch = REUSE_SUFFIX.exec(line);
+		if (reuseMatch && reuseMatch.index < cut) cut = reuseMatch.index;
+		const nextHeadRe = new RegExp(CITE_HEAD.source, "g");
+		nextHeadRe.lastIndex = quoteStart;
+		const nextHead = nextHeadRe.exec(line);
+		if (nextHead && nextHead.index < cut) cut = nextHead.index;
+		const quoteEnd = line.lastIndexOf('"', cut - 1);
+		if (quoteEnd < quoteStart) continue;
+		out.push({ file, n, quote: line.slice(quoteStart, quoteEnd) });
+		CITE_HEAD.lastIndex = quoteEnd + 1;
+	}
+	return out;
 }
 
 /** A `checked:` citation on the line without a `"<quote>"` part — the map gate requires the quote. */

@@ -16,7 +16,7 @@ import { PLACEHOLDER } from "../secret-redact.ts";
 import { actionsRules, globMatch } from "../trace-actions.ts";
 import { checkWrite } from "../write-check.ts";
 import { checkPlanEdit } from "./plan-edit.ts";
-import { editWindowEndMs, freeExt, helperPlan, type HelperPlan, isProjectPath, log, MAIN_PLAN_FILE, mainEditLimit, mainStateDir, projectSpaces, readStaffingEntries, ruleOf, subCallCap, tuned, unlockUntilMs, updateWindow } from "./state.ts";
+import { editWindowEndMs, freeExt, helperPlan, type HelperPlan, isProjectPath, log, MAIN_PLAN_FILE, mainEditLimit, mainStateDir, ownInputText, projectSpaces, readStaffingEntries, restoreKeepingForeign, ruleOf, subCallCap, tuned, unlockUntilMs, updateWindow } from "./state.ts";
 
 /** Per file: a larger file keeps its stat key only ("not restorable"). */
 export const CAP_FILE = 1 << 20;
@@ -576,11 +576,24 @@ function removeStep(c: Change): Step {
 }
 
 /** Checks one refused change without writing: null when it cannot be restored or is outside the re-derived roots and named entries. */
-function prepare(c: Change, snap: Taken, bases: string[], entries: Set<string>): Step | null {
+function prepare(c: Change, snap: Taken, bases: string[], entries: Set<string>, own?: string): Step | null {
 	if (!safePath(c.path, bases, entries)) return null;
 	if (c.before.t === "absent") return removeStep(c);
 	const r = restoreOf(c.before, c.path, snap);
 	if (!r) return null;
+	// P1 (plan 20261214_1745): a refused plan edit's restore does not remove Progress entries the
+	// caller's edit did not contain — a concurrent writer's verdict keeps its place on disk.
+	if (own !== undefined && MAIN_PLAN_FILE.test(c.path)) {
+		const now = textOf(c.path);
+		if (now !== null) {
+			const bytes = restoreKeepingForeign(r.bytes.toString("utf8"), now, own);
+			return () => {
+				if (lstatSync(c.path, { throwIfNoEntry: false })?.isSymbolicLink()) rmSync(c.path);
+				writeAtomicSync(c.path, bytes, r.mode);
+				return "restored";
+			};
+		}
+	}
 	return () => {
 		if (lstatSync(c.path, { throwIfNoEntry: false })?.isSymbolicLink()) rmSync(c.path);
 		writeAtomicSync(c.path, r.bytes, r.mode);
@@ -589,7 +602,7 @@ function prepare(c: Change, snap: Taken, bases: string[], entries: Set<string>):
 }
 
 /** Applies the refused changes of a call. Validates the snapshot first (if invalid, nothing is written); a change that cannot be prepared is `not restored` and the others still apply. Blob bytes come from `snap.bytes` (verified by takeSaved). */
-export function applyChangeDecision(snap: Taken, scope: Scope, refused: Change[]): Applied[] {
+export function applyChangeDecision(snap: Taken, scope: Scope, refused: Change[], own?: string): Applied[] {
 	const scan = scanRoots(scope);
 	const entries = new Set([...scope.copy, ...scope.stat]);
 	const dirs = [...entries].filter((e) => e.endsWith("/"));
@@ -599,12 +612,21 @@ export function applyChangeDecision(snap: Taken, scope: Scope, refused: Change[]
 	const lexical = (p: string): boolean => isAbsolute(p) && !p.split(sep).includes("..") && (entries.has(p) || prefixes.some((x) => p.startsWith(x)));
 	const valid = snap.roots.every((r) => tops.has(r.top)) && snap.named.every((n) => entries.has(n)) && Object.keys(snap.files).every(lexical);
 	if (!valid) return refused.map((c) => ({ path: c.path, action: "not restored" }));
-	const steps = refused.map((c) => ({ path: c.path, step: lexical(c.path) ? prepare(c, snap, bases, entries) : null }));
+	const steps = refused.map((c) => ({ path: c.path, step: lexical(c.path) ? prepare(c, snap, bases, entries, own) : null }));
 	return steps.map(({ path, step }) => ({ path, action: step ? step() : "not restored" }));
 }
 
-/** After a call: each untaken entry of the same agent that holds a changed file starts from that file's after state (its blob written first). Dir changes are not rebased. */
-export function rebasePending(stateDir: string, agent: string, allowed: Change[]): void {
+function sameFact(a: Fact | undefined, b: Fact): boolean {
+	if (!a || a.t !== b.t) return false;
+	if (a.t === "absent") return true;
+	if (a.t === "head" && b.t === "head") return a.head === b.head;
+	if (a.t === "blob" && b.t === "blob") return a.id === b.id;
+	if (a.t === "stat" && b.t === "stat") return a.key === b.key;
+	return false;
+}
+
+/** After a call: each untaken entry of the same agent (and any other agent's pending entry whose plan baseline still matches `c.before` for a verified plan edit) starts from that file's after state (its blob written first). Dir changes are not rebased. */
+export function rebasePending(stateDir: string, agent: string, allowed: Change[], foreignPlanPaths?: ReadonlySet<string>): void {
 	const moves = allowed.filter((c) => !c.path.endsWith("/"));
 	if (moves.length === 0) return;
 	locked(stateDir, () => {
@@ -618,9 +640,16 @@ export function rebasePending(stateDir: string, agent: string, allowed: Change[]
 			const list = readCall(file);
 			let touched = false;
 			for (const e of list) {
-				if (e.taken || e.agent !== agent) continue;
+				if (e.taken) continue;
+				const same = e.agent === agent;
 				for (const c of moves) {
-					if (!(c.path in e.files)) continue;
+					if (!same && !MAIN_PLAN_FILE.test(c.path) && !foreignPlanPaths?.has(c.path)) continue;
+					const cur = e.files[c.path];
+					if (same) {
+						if (!(c.path in e.files)) continue;
+					} else {
+						if (cur ? !sameFact(cur, c.before) : c.before.t !== "absent") continue;
+					}
 					e.files[c.path] = c.after;
 					touched = true;
 				}
@@ -695,11 +724,11 @@ export function postTool(stateDir: string, who: Who, callId: string | undefined,
 	for (const u of unjudged) log(cfg.paths.guard_log, u.why === "git failed" ? `BLOCK tool=${tool} unjudged: ${u.top} git failed rule=tool.unjudged` : `unjudged: ${u.top} ${u.why}`);
 	const { refused, out } = judge(changes, snap, cfg, who, { tool, input, cwd }, failed);
 	for (const u of unjudged) if (u.why === "git failed") out.reasons.push(`post-tool: git could not list ${u.top}; this call's changes there were not judged and nothing there was put back. Run git status in ${u.top}. [rule tool.unjudged]`);
-	const applied = applyChangeDecision(snap, scope, refused);
+	const applied = applyChangeDecision(snap, scope, refused, ownInputText(input));
 	for (const a of applied) if (a.action === "not restored") out.reasons.push(`${a.path} could not be put back; the change stays`);
 	dropSaved(stateDir, who.agentId, key, snap.id);
 	const allowed = changes.filter((c) => !refused.includes(c));
-	rebasePending(stateDir, who.agentId, allowed);
+	rebasePending(stateDir, who.agentId, allowed, new Set(out.planEdits.map((p) => p.path)));
 	return { ...out, allowed };
 }
 
@@ -785,7 +814,7 @@ function judge(changes: Change[], snap: Taken, cfg: Config, who: Who, call: Pick
 		if (before === undefined && isPlan) return refuse(c, `cannot restore ${path}: its before state is not in the snapshot; the call is refused`);
 		if (before === undefined && !lint) return;
 		if (isPlan) {
-			const d = checkPlanEdit({ path, before: was ?? "", after: after ?? "", agent: who.agent, agentId: who.agentId }, cfg);
+			const d = checkPlanEdit({ path, before: was ?? "", after: after ?? "", agent: who.agent, agentId: who.agentId, own: ownInputText(call.input) }, cfg);
 			if (!d.allow) return refuse(c, d.reason);
 			if (d.rewrite) out.rewrites.push(d.rewrite);
 			if (d.note) out.notes.push(d.note);

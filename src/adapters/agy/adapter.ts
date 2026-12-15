@@ -41,6 +41,7 @@ import {
 	num,
 	parseIsoSec,
 	parseJsonlRecords,
+	postToolHookStatus,
 	readJsonConfigObject,
 	runAdapterDoctorCli,
 	runAdapterInstallCli,
@@ -689,6 +690,7 @@ export const agyAdapter: HarnessAdapter = {
 	},
 	install: runAgyInstall,
 	doctor: runAgyDoctor,
+	reviewHookStatus: (cfg) => postToolHookStatus({ name: "agy", hooksFile: agyHooksFile(cfg.paths.home), postToolCmd: AGY_POST_TOOL_CMD, hasHook: hasAgyHook }),
 	subagentLaunchSpec: (profile: SpawnProfile) =>
 		subagentLaunchSpecFrom("agy", profile, true, skipPermissionsArgs(profile.args)),
 	prepareSubagentCwd: ensureAgyTrustedWorkspace,

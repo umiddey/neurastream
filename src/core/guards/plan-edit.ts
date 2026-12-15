@@ -38,16 +38,16 @@ import { plannerBody, spawnNames } from "./planner.ts";
 import { codeReviewProblem, recordReviews, REVIEW_LINE, REVIEW_LOOKALIKE } from "./review.ts";
 import {
 	ALLOW,
-	findingsValue,
 	helperPlan,
 	heldProblem,
 	log,
 	MAIN_PLAN_FILE,
 	mainId,
 	newlyTicked,
-	newProgressEntries,
+	ownNewEntries,
 	readMainReads,
 	readStaffingEntries,
+	restoreKeepingForeign,
 	type PlanEditDecision,
 } from "./state.ts";
 
@@ -91,7 +91,7 @@ function mainOnlyLines(text: string): string {
 // (`date '+%F %H:%M'` is the only source); the `~` approximate marker does not exempt it.
 function aheadStampProblem(e: PlanEditEvent, cfg: Config): PlanEditDecision | null {
 	const now = strftime(nowSec(), "%Y-%m-%d %H:%M");
-	for (const b of newProgressEntries(e.before, e.after)) {
+	for (const b of ownNewEntries(e.before, e.after, e.own)) {
 		const m = /^- (\d{4}-\d{2}-\d{2}) ~?(\d{2}:\d{2})/.exec(b);
 		const stamp = m ? `${m[1]} ${m[2]}` : "";
 		if (!stamp || stamp <= now) continue;
@@ -99,7 +99,7 @@ function aheadStampProblem(e: PlanEditEvent, cfg: Config): PlanEditDecision | nu
 		return {
 			allow: false,
 			reason: `plan-guard: Progress stamp ${stamp} is ahead of the clock (${now}) — run \`date '+%F %H:%M'\` and use its output. The file was restored.`,
-			restore: { path: e.path, text: e.before || null },
+			restore: { path: e.path, text: e.before ? restoreKeepingForeign(e.before, e.after, e.own) : null },
 		};
 	}
 	return null;
@@ -122,13 +122,14 @@ export function checkPlanEdit(e: PlanEditEvent, cfg: Config, graph: ReuseGraph =
 	// line) is the planner agent's to write — body freedom, but never the Main-only lines, and the
 	// header names its agent. Only while delegated: in main mode the spawn gate refused the
 	// Planner-role brief, and the plain Progress-only rule holds.
+	let stamped: Pick<PlanEditDecision, "rewrite" | "note"> | undefined;
 	if (currentPlanner(cfg) === "delegated" && bound?.role === "planner" && bound.plans[0] === e.path) {
 		if (mainOnlyLines(e.after) !== mainOnlyLines(e.before)) {
 			log(cfg.paths.plan_guard_log, `RESTORE ${e.path} (planner wrote a Main-only line)`);
 			return {
 				allow: false,
 				reason: `plan-guard: the Main-only lines ("Status:", "WAITING on owner:", "Waits on:", "Cancelled by owner:", "False positive:") of ${e.path} are never a planner agent's. The file was restored.`,
-				restore: { path: e.path, text: e.before || null },
+				restore: { path: e.path, text: e.before ? restoreKeepingForeign(e.before, e.after, e.own) : null },
 			};
 		}
 		const name = e.agentId ?? "";
@@ -137,12 +138,14 @@ export function checkPlanEdit(e: PlanEditEvent, cfg: Config, graph: ReuseGraph =
 		const names = new Set(spawnNames(name));
 		const head = e.after.split(/^## /m)[0] ?? "";
 		if (!head.split("\n").some((l) => l.trim().startsWith("Planner: ") && names.has(l.trim().slice("Planner: ".length).trim()))) {
-			log(cfg.paths.plan_guard_log, `RESTORE ${e.path} (no Planner header)`);
-			return {
-				allow: false,
-				reason: `plan-guard: ${e.path} carries no "Planner: ${name}" header — a planner agent's plan names its agent above the first section. The file was restored.`,
-				restore: { path: e.path, text: e.before || null },
-			};
+			// The header is a record, not a test of the planner: stamp it instead of throwing the edit away.
+			const lines = head.split("\n");
+			const at = lines.findIndex((l) => l.trim().startsWith("Planner: "));
+			if (at >= 0) lines[at] = `Planner: ${name}`;
+			else lines.splice(1, 0, `Planner: ${name}`);
+			const text = lines.join("\n") + e.after.slice(head.length);
+			log(cfg.paths.plan_guard_log, `STAMP ${e.path} (Planner: ${name})`);
+			stamped = { rewrite: { path: e.path, text }, note: `plan-guard: set "Planner: ${name}" in ${e.path}` };
 		}
 		// Reuse map (plan 20261122_1828_reuse_map P2): the planner's plan body carries the map
 		// line or none line too — the same write-time check Main's plan text faces. Judged only when
@@ -154,7 +157,7 @@ export function checkPlanEdit(e: PlanEditEvent, cfg: Config, graph: ReuseGraph =
 			return {
 				allow: false,
 				reason: `plan-guard: ${e.path} fails the reuse map gate:\n- ${reuse.join("\n- ")}\nThe file was restored.`,
-				restore: { path: e.path, text: e.before || null },
+				restore: { path: e.path, text: e.before ? restoreKeepingForeign(e.before, e.after, e.own) : null },
 			};
 		}
 	} else if (q.outsideProgress(e.after) !== q.outsideProgress(e.before) || mainOnlyLines(e.after) !== mainOnlyLines(e.before)) {
@@ -162,33 +165,33 @@ export function checkPlanEdit(e: PlanEditEvent, cfg: Config, graph: ReuseGraph =
 		return {
 			allow: false,
 			reason: `plan-guard: you changed ${e.path} outside your progress entries (only "## Progress" entries are yours; the "Status:", "WAITING on owner:", "Waits on:", "Cancelled by owner:" and "False positive:" lines are Main's, it marks a plan complete after reviewing your work). The file was restored.`,
-			restore: { path: e.path, text: e.before },
+			restore: { path: e.path, text: restoreKeepingForeign(e.before, e.after, e.own) },
 		};
 	}
-	const missing = newProgressEntries(e.before, e.after).filter(b => !findingsValue(b));
+	const missing = ownNewEntries(e.before, e.after, e.own).filter(b => !q.findingsValue(b));
 	if (missing.length) {
 		log(cfg.paths.plan_guard_log, `RESTORE ${e.path} (no Findings line)`);
 		return {
 			allow: false,
 			reason: `plan-guard: ${missing.length === 1 ? "your new entry in" : `${missing.length} of your new entries in`} ${e.path} ${missing.length === 1 ? "has" : "have"} no "Findings:" line. End every new "## Progress" entry with "Findings: none", or "Findings: <one item per finding (bug, workaround, improvement — any repo), each with file:line evidence>", items separated by ";". The file was restored.`,
-			restore: { path: e.path, text: e.before },
+			restore: { path: e.path, text: restoreKeepingForeign(e.before, e.after, e.own) },
 		};
 	}
-	const loose = newProgressEntries(e.before, e.after).filter(b => REVIEW_LOOKALIKE.test(b) && !REVIEW_LINE.test(b));
+	const loose = ownNewEntries(e.before, e.after, e.own).filter(b => REVIEW_LOOKALIKE.test(b) && !REVIEW_LINE.test(b));
 	if (loose.length) {
 		log(cfg.paths.plan_guard_log, `RESTORE ${e.path} (review line)`);
 		return {
 			allow: false,
 			reason: `plan-guard: a PLAN REVIEW or CODE REVIEW line in ${e.path} does not match "- [<date> <time> <name>: ]PLAN REVIEW|CODE REVIEW: PASS|FAIL — …". The file was restored.`,
-			restore: { path: e.path, text: e.before },
+			restore: { path: e.path, text: restoreKeepingForeign(e.before, e.after, e.own) },
 		};
 	}
-	if (e.agent === "sub" && newProgressEntries(e.before, e.after).some(b => REVIEW_LINE.test(b)) && !(bound?.role === "review" && bound.plans[0] === e.path)) {
+	if (e.agent === "sub" && ownNewEntries(e.before, e.after, e.own).some(b => REVIEW_LINE.test(b)) && !(bound?.role === "review" && bound.plans[0] === e.path)) {
 		log(cfg.paths.plan_guard_log, `RESTORE ${e.path} review line from a spawn that is not its named review spawn`);
-		return { allow: false, reason: `plan-guard: a PLAN REVIEW or CODE REVIEW line counts only from the named review spawn of ${e.path}; the file was restored.`, restore: { path: e.path, text: e.before } };
+		return { allow: false, reason: `plan-guard: a PLAN REVIEW or CODE REVIEW line counts only from the named review spawn of ${e.path}; the file was restored.`, restore: { path: e.path, text: restoreKeepingForeign(e.before, e.after, e.own) } };
 	}
 	recordReviews(e, cfg, bound);
-	return ALLOW;
+	return stamped ? { ...ALLOW, ...stamped } : ALLOW;
 }
 
 // Main's plan text outside "## Progress" must rest on files Main read itself (planReadProblems).
@@ -203,7 +206,7 @@ function checkMainPlan(e: PlanEditEvent, cfg: Config, graph: ReuseGraph): PlanEd
 		return {
 			allow: false,
 			reason: `plan-guard: planner is delegated — route the ask to the planner agent. ${e.before ? "The file was restored." : "The new file was removed."}`,
-			restore: { path: e.path, text: e.before || null },
+			restore: { path: e.path, text: e.before ? restoreKeepingForeign(e.before, e.after, e.own) : null },
 		};
 	}
 	// P3 (plan 20261027_1300): another Main's live claim on this plan refuses the edit, restored
@@ -216,7 +219,7 @@ function checkMainPlan(e: PlanEditEvent, cfg: Config, graph: ReuseGraph): PlanEd
 		return {
 			allow: false,
 			reason: `plan-guard: ${heldProblem(e.path, holder)}; the file was restored.`,
-			restore: { path: e.path, text: e.before || null },
+			restore: { path: e.path, text: e.before ? restoreKeepingForeign(e.before, e.after, e.own) : null },
 		};
 	}
 	if (holder && heldByOther(holder, mainId())) {
@@ -224,16 +227,18 @@ function checkMainPlan(e: PlanEditEvent, cfg: Config, graph: ReuseGraph): PlanEd
 		return {
 			allow: false,
 			reason: `plan-guard: ${heldProblem(e.path, holder)}; the file was restored.`,
-			restore: { path: e.path, text: e.before || null },
+			restore: { path: e.path, text: e.before ? restoreKeepingForeign(e.before, e.after, e.own) : null },
 		};
 	}
 	// A PLAN REVIEW or CODE REVIEW line (P6) is a review spawn's verdict (P4k): Main writes none, so its edit is restored.
-	if (newProgressEntries(e.before, e.after).some(b => REVIEW_LINE.test(b))) {
+	// P1 (plan 20261214_1745): judged on the caller's own entries only — a verdict a concurrent
+	// writer added between the snapshot and the judge keeps its author (and its place on disk).
+	if (ownNewEntries(e.before, e.after, e.own).some(b => REVIEW_LINE.test(b))) {
 		log(cfg.paths.plan_guard_log, `RESTORE ${e.path} (Main wrote a review line)`);
 		return {
 			allow: false,
 			reason: `plan-guard: a PLAN REVIEW or CODE REVIEW line is written only by the named review spawn of ${e.path}, never by Main. The file was restored.`,
-			restore: { path: e.path, text: e.before || null },
+			restore: { path: e.path, text: e.before ? restoreKeepingForeign(e.before, e.after, e.own) : null },
 		};
 	}
 	// P6 (plan 20261028_1600): with review.code on, ticking a phase needs a named review spawn's CODE REVIEW: PASS behind it — the recorded verdict counts, never Main's own line.
@@ -279,7 +284,7 @@ function checkMainPlan(e: PlanEditEvent, cfg: Config, graph: ReuseGraph): PlanEd
 	return {
 		allow: false,
 		reason: `plan-guard: ${e.path} cites code Main has not read for this plan:\n- ${problems.join("\n- ")}\nRead each file (read or grep it), list it under "## Code read by Main", then edit again. ${e.before ? "The file was restored." : "The new file was removed."}`,
-		restore: { path: e.path, text: e.before || null },
+		restore: { path: e.path, text: e.before ? restoreKeepingForeign(e.before, e.after, e.own) : null },
 	};
 }
 

@@ -26,7 +26,7 @@ import { fileClaimStore, type ClaimStore } from "../../core/claims.ts";
 import { nowSec } from "../../core/clock.ts";
 import { configFile, loadConfig, reloadingConfig, type Config } from "../../core/config.ts";
 import { tryLock, type HeldLock } from "../../core/file-lock.ts";
-import { checkInject, checkStop, checkTool, findingsValue, liveSubagents, mainId, mainStateDir, newProgressEntries, planReadNote, recordMainResult, rekeySpawnFile, resetMainCalls, reviewSpawnEnd, STOP_PLAN_OFFER_REFUSAL } from "../../core/guards.ts";
+import { checkInject, checkStop, checkTool, liveSubagents, mainId, mainStateDir, newProgressEntries, planReadNote, recordMainResult, rekeySpawnFile, resetMainCalls, reviewSpawnEnd, STOP_PLAN_OFFER_REFUSAL } from "../../core/guards.ts";
 import { runDetectors, type DetectorInput } from "../../core/incident-detectors.ts";
 import { appendOwnerAnswer } from "../../core/incidents.ts";
 import { mainDetectors } from "../../core/main-start.ts";
@@ -45,7 +45,7 @@ import { remoteStoreFor } from "../../core/team-client.ts";
 import { actionsRules, ownedRepoOf, suspiciousActions, unreportedFindings } from "../../core/trace-actions.ts";
 import { deferSteer } from "../../core/write-check.ts";
 import { liveHerdrSubagents } from "../shared.ts";
-import { autoClose, blockedRecordedHelpers, spawnSweep, wakeStuckHelpers } from "./auto-close.ts";
+import { autoClose, AUTO_CLOSE_BACKOFF_MS, blockedRecordedHelpers, spawnSweep, wakeStuckHelpers } from "./auto-close.ts";
 import { registerChatCommands } from "./chat-commands.ts";
 import { CLAIM_BEAT_MS, deliverOwnerInbox, OWNER_INBOX_POLL_MS, ownerInboxCursorPath, ownerInboxMessage, pendingInboxRecords, pressureTick, seedInboxFloor } from "./inbox.ts";
 import { MAIN_ENV } from "./launch.ts";
@@ -54,13 +54,13 @@ import { postTool, saveCall } from "../../core/guards/changes.ts";
 // Registers the plugin-command matcher into core's shellWriteTargets (side effect).
 import { createLimitWake } from "./limit-wake.ts";
 import "./package-ops.ts";
-import { createRateLimitController, limitProbeSpawn, recordProviderOutFromRateLimit, recordProviderOutFromTask } from "./rate-limit-controller.ts";
+import { createRateLimitController, limitProbeSpawn, recordProviderOutFromKeySpent, recordProviderOutFromRateLimit, recordProviderOutFromTask } from "./rate-limit-controller.ts";
 import { createRolloverController } from "./rollover-controller.ts";
 import { defaultCompletedResults, defaultRunSource, runIdOf, SPAWN_NAME_ENTRY } from "./sessions.ts";
 import { parseTraceFile } from "./traces.ts";
 import { asCtx, asRecord, asRolloverCtx, asString, call, isMain, lastAssistantIn, toExtensionResult, type EventReply, type ExtensionHost, type HostCtx, type RolloverCtx } from "./types.ts";
 
-export { autoClose, CLAIM_BEAT_MS, deliverOwnerInbox, limitProbeSpawn, OWNER_INBOX_POLL_MS, ownerInboxCursorPath, ownerInboxMessage, pendingInboxRecords, pressureTick, recordProviderOutFromRateLimit, spawnSweep, toExtensionResult, type ExtensionHost };
+export { autoClose, AUTO_CLOSE_BACKOFF_MS, CLAIM_BEAT_MS, deliverOwnerInbox, limitProbeSpawn, OWNER_INBOX_POLL_MS, ownerInboxCursorPath, ownerInboxMessage, pendingInboxRecords, pressureTick, recordProviderOutFromRateLimit, spawnSweep, toExtensionResult, type ExtensionHost };
 
 /**
  * Re-reads the config, then holds the planner mode facts to the owner's baseline (P2 d): a
@@ -127,7 +127,7 @@ function subActionDetectors(cfg: Config, ctx: unknown, planFile: string, before:
 		const events = parseTraceFile(sessionFile, runIdOf(sessionFile));
 		const rules = actionsRules(cfg);
 		const input: DetectorInput = { actions: suspiciousActions(events, rules) };
-		if (/^none\.?$/i.test(findingsValue(entries[0]!) ?? "")) {
+		if (/^none\.?$/i.test(q.findingsValue(entries[0]!) ?? "")) {
 			// The plan's repo spelled like its owned_repos entry: a checkout named "pm-mr196" is "pm",
 			// so the run's reads of its own repo never count as another product's.
 			const repoDir = q.planRepo(planFile);
@@ -642,7 +642,7 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 
 	// Main ticked a phase: keep the newest Progress entries in the plan and move older ones to its archive.
 	const trimProgress = (file: string): string | undefined => {
-		const t = q.trimPlanProgress(file, cfg.queue.progress_keep);
+		const t = q.trimPlanProgress(file, cfg.queue.progress_keep, cfg.paths);
 		if (!t) return undefined;
 		rekeySpawnFile(file, t.before, t.after, cfg.paths);
 		return `plan-guard: moved ${t.count} older Progress entries to ${t.archive}; re-read the plan before editing it again.`;
@@ -676,7 +676,14 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 		const judged = postTool(cfg.paths.queue_state, { agent: c.kind === "sub" ? "sub" : "main", agentId: c.id ?? "main" }, id || undefined, asString(e.toolName), asRecord(e.input), c.cwd ?? process.cwd(), cfg, e.isError === true);
 		if (judged) {
 			if (judged.reasons.length > 0) {
-				return { isError: true, content: [{ type: "text", text: judged.reasons.join("\n\n") }] };
+				const refusal = `post-tool refusal (original tool result preserved):\n${judged.reasons.join("\n\n")}`;
+				return {
+					isError: true,
+					content:
+						e.isError !== true && content.length > 0
+							? [...content, { type: "text", text: refusal }]
+							: [{ type: "text", text: judged.reasons.join("\n\n") }],
+				};
 			}
 			for (const r of judged.rewrites) {
 				try {
@@ -760,6 +767,14 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 			}
 			rateLimit.onRateLimitedStop(c, named, reply?.errorMessage ?? "", reply?.model ?? "");
 			return undefined;
+		}
+		try {
+			if (recordProviderOutFromKeySpent(reply, cfg)) {
+				rateLimit.disarmEpisode();
+				return undefined;
+			}
+		} catch (err) {
+			log(cfg.paths.guard_log, `PROVIDER-OUT record failed: ${err instanceof Error ? err.message : String(err)}`);
 		}
 		// Any turn that ends without a rate limit ends the episode and disarms its resume timer.
 		rateLimit.disarmEpisode();
@@ -849,6 +864,11 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 			}
 			rateLimit.onRateLimitedStop(asCtx(ctx), named, reply?.errorMessage ?? "", reply?.model ?? "");
 			return;
+		}
+		try {
+			if (recordProviderOutFromKeySpent(reply, cfg)) return;
+		} catch (err) {
+			log(cfg.paths.guard_log, `PROVIDER-OUT record failed: ${err instanceof Error ? err.message : String(err)}`);
 		}
 		const jobCount = asRolloverCtx(ctx)?.runningJobs().length ?? 0;
 		if (jobCount === 0) {

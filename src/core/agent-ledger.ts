@@ -5,7 +5,7 @@ import { nowSec, strftime } from "./clock.ts";
 import { exitText } from "./help.ts";
 import { formatG, pyFixed, pyFixedWidth } from "./pyfmt.ts";
 import { pyDictInt } from "./pyjson.ts";
-import { providersLine } from "./provider-state.ts";
+import { outUntil, providersLine } from "./provider-state.ts";
 import { cmd } from "./proc.ts";
 
 function opt(args: string[], name: string): string | undefined {
@@ -112,7 +112,7 @@ export function agentLedger(args: string[], cfg: Config, source: RunSource): num
 		if (!cfg.ledger.providers.includes(provider) || !(1 <= slots && slots <= cfg.ledger.max_slots)) {
 			return exitText("Invalid provider or slot count");
 		}
-		full = (live[provider]?.length ?? 0) + slots > cfg.ledger.max_running_per_provider ? [provider] : [];
+		full = outUntil(cfg, provider) !== null || (live[provider]?.length ?? 0) + slots > cfg.ledger.max_running_per_provider ? [provider] : [];
 		process.stdout.write(`planned provider: ${provider}, current=${live[provider]?.length ?? 0}, slots=${slots}, allowed=${full.length ? "False" : "True"}\n`);
 	}
 	const qc = cmd([join(cfg.paths.home, ".local", "bin", "queue-check"), "--priority-ids"]);
