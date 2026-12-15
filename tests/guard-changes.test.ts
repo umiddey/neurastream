@@ -997,16 +997,19 @@ traces:
 		expect(jEvalB?.reasons).toEqual([]);
 		expect(readFileSync(plan, "utf8")).toBe(withPlanner + progLine);
 
-		// Order C: Paired actual Main body rewrite still refuses, while retaining planner body and Main Progress
+		// Order C (20261215_1355): the pending eval is untargeted, so the body rewrite under it is
+		// a concurrent writer's change — rebased, never refused-and-restored as the eval's. The
+		// delegated gate fires where it belongs: on the edit call that targets the plan.
 		saveCall(state, main, "p18-eval-c", "eval", evalInput, repo, cfg, 0);
 		const withPlanner2 = withPlanner.replace("- [ ] P2 planner added\n", "- [ ] P2 planner added\n- [ ] P3 planner added\n");
 		saveCall(state, { agent: "sub", agentId: "PlannerGlm" }, "p18-plan-c", "write", { path: plan, content: withPlanner2 + progLine }, repo, cfg, 0);
 		writeFileSync(plan, withPlanner2 + progLine);
 		expect(postTool(state, { agent: "sub", agentId: "PlannerGlm" }, "p18-plan-c", "write", { path: plan, content: withPlanner2 + progLine }, repo, cfg, false)?.reasons).toEqual([]);
 
-		writeFileSync(plan, `${withPlanner2 + progLine}`.replace("- [ ] P1 do the thing", "- [ ] P1 main hijacked"));
+		const hijacked = `${withPlanner2 + progLine}`.replace("- [ ] P1 do the thing", "- [ ] P1 main hijacked");
+		writeFileSync(plan, hijacked);
 		const jEvalC = postTool(state, main, "p18-eval-c", "eval", evalInput, repo, cfg, false);
-		expect(jEvalC?.reasons.join("\n")).toContain("planner is delegated");
-		expect(readFileSync(plan, "utf8")).toBe(withPlanner2 + progLine);
+		expect(jEvalC?.reasons).toEqual([]);
+		expect(readFileSync(plan, "utf8")).toBe(hijacked);
 	});
 });

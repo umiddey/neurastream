@@ -8,8 +8,10 @@ import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { plannerFile } from "../src/core/autonomy";
 import { loadConfig, type Config } from "../src/core/config.ts";
 import { notifySecretReadHit } from "../src/core/notify.ts";
+import { postTool, saveCall } from "../src/core/guards.ts";
 
 const REPO = dirname(dirname(import.meta.path));
 // realpath: macOS /tmp is a symlink to /private/tmp, and git reports worktrees by real path.
@@ -262,4 +264,68 @@ test("P5g: a bare `$` template tag imported from bun (static and dynamic) starts
 	// Prose stays allowed: a backticked mention with no preceding `$` is not shell text.
 	expect(checkTool(toolEvent("eval", { code: 'edit(plan, { old: "x", new: "the card runs `neurastream workspace` to serve the page" })' }, "sub"), cfg).allow).toBe(true);
 	expect(checkTool(toolEvent("eval", { code: "const forbidden = `\nneurastream workspace stays the owner's move\n`;" }, "sub"), cfg).allow).toBe(true);
+});
+
+// --- Post-judge misattribution (plan 20261215_1355): a call is judged on the changes it could
+// have made; a concurrent writer's change on a named entry (an indexed plan of another repo,
+// guard code) is rebased onto the caller's stored baseline, never refused and restored as the
+// caller's — Main's ticks and Status flips used to be undone by the next sub tool_result.
+
+// PLAN_B as the tests judge it: the "Code read by Main" section the plan-edit gate wants before
+// it rules on a Main body edit.
+const RICH_B = PLAN_B_TEXT.replace("## Progress", "## Code read by Main\n- `src/a.ts`\n\n## Progress");
+
+test("P2 (20261215_1355): an untargeted sub call never refuses a concurrent writer's indexed-plan change, and the plan keeps it", () => {
+	fresh();
+	writeFileSync(PLAN_B, RICH_B);
+	writeFileSync(join(STATE, "staffing.json"), JSON.stringify({ [PLAN_A]: ["s1"] }));
+	const cfg = loadConfig({ home: HOME });
+	writeFileSync(plannerFile(cfg.paths), "delegated\n");
+	const sub = { agent: "sub" as const, agentId: "s1" };
+	const input = { code: "ls src" };
+	saveCall(STATE, sub, "s1-eval", "eval", input, WT_A, cfg, 0);
+	// A concurrent writer (Main's queue-close) flips PLAN_B's status while the call is in flight.
+	const closed = RICH_B.replace("Status: open", "Status: complete");
+	writeFileSync(PLAN_B, closed);
+	const j = postTool(STATE, sub, "s1-eval", "eval", input, WT_A, cfg, false);
+	expect(j?.reasons ?? []).toEqual([]);
+	expect(readFileSync(PLAN_B, "utf8")).toBe(closed);
+});
+
+test("P2 (20261215_1355): a sub's own targeted plan write is still refused and restored (the sub gate survives)", () => {
+	fresh();
+	writeFileSync(join(STATE, "staffing.json"), JSON.stringify({ [PLAN_A]: ["s1"] }));
+	const cfg = loadConfig({ home: HOME });
+	writeFileSync(plannerFile(cfg.paths), "delegated\n");
+	const sub = { agent: "sub" as const, agentId: "s1" };
+	const input = { path: PLAN_B, content: RICH_B.replace("- [ ] P1 do the thing", "- [x] P1 do the thing") };
+	saveCall(STATE, sub, "s1-planb", "write", input, WT_A, cfg, 0);
+	writeFileSync(PLAN_B, input.content);
+	const j = postTool(STATE, sub, "s1-planb", "write", input, WT_A, cfg, false);
+	expect(j?.reasons.join("\n")).toContain("planner is delegated");
+	expect(readFileSync(PLAN_B, "utf8")).toBe(PLAN_B_TEXT);
+});
+
+test("P2 (20261215_1355): a Main call targeting the same plan is still judged by the plan rules", () => {
+	fresh();
+	writeFileSync(PLAN_B, RICH_B);
+	const cfg = loadConfig({ home: HOME });
+	const main = { agent: "main" as const, agentId: "main" };
+	writeFileSync(plannerFile(cfg.paths), "delegated\n");
+	// A body rewrite while the planner is delegated is refused and restored, as before.
+	const body = { path: PLAN_B, oldText: "- [ ] P1 do the thing", newText: "- [ ] P1 main hijacked" };
+	saveCall(STATE, main, "main-planb-body", "edit", body, TOY, cfg, 0);
+	const hijacked = RICH_B.replace("- [ ] P1 do the thing", "- [ ] P1 main hijacked");
+	writeFileSync(PLAN_B, hijacked);
+	const jBody = postTool(STATE, main, "main-planb-body", "edit", body, TOY, cfg, false);
+	expect(jBody?.reasons.join("\n")).toContain("route the ask to the planner agent");
+	expect(readFileSync(PLAN_B, "utf8")).toBe(RICH_B);
+	// Main's own Progress tick on the same plan stays allowed and keeps its write.
+	const tick = { path: PLAN_B, oldText: "## Progress\n", newText: "## Progress\n- 2026-12-15 09:00 Main: tick\n  Findings: none\n" };
+	saveCall(STATE, main, "main-planb-tick", "edit", tick, TOY, cfg, 0);
+	const ticked = RICH_B.replace("## Progress\n", "## Progress\n- 2026-12-15 09:00 Main: tick\n  Findings: none\n");
+	writeFileSync(PLAN_B, ticked);
+	const jTick = postTool(STATE, main, "main-planb-tick", "edit", tick, TOY, cfg, false);
+	expect(jTick?.reasons ?? []).toEqual([]);
+	expect(readFileSync(PLAN_B, "utf8")).toBe(ticked);
 });

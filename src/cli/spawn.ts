@@ -14,7 +14,7 @@ import { defaultRunner } from "../core/mr-sweep.ts";
 import { agentProvider, agentRole, isKeySpentText, reachableAgentsForRole, recordOut, resetEpochFromText, SPENT_UNTIL } from "../core/provider-state.ts";
 import { readIndex } from "../core/queue/lib.ts";
 import { rateLimited } from "../core/rate-limit.ts";
-import { recordSweepPane, sweepDoneSpawns } from "../core/spawn-panes.ts";
+import { recordSweepPane, removeSweepPane, sweepDoneSpawns } from "../core/spawn-panes.ts";
 import { buildSubagentEnv, resolveSpawnProfile, type AgentLifecycleState, type AgentRunner, type SpawnHandle, type SpawnProfile, type SpawnReadOptions, type SpawnSendResult } from "../core/runner.ts";
 import { getRunner, knownRunners } from "../runners/index.ts";
 
@@ -351,8 +351,8 @@ async function runSweep(args: string[], cfg: Config, deps: Required<SpawnDeps>):
  * for a long paste that never submitted (the unsent-brief bug — the paste sits in the input as an
  * attachment), so a non-pickup gets exactly one Enter and one more wait. Each wait sits in its own
  * try/catch because herdr's timeout semantics are unverified: a throw reads as not picked up and
- * must not fail the spawn. Returns whether a pick-up state was ever seen; a pane that never picked
- * up is never recorded for the sweep, so the sweep can never close it.
+ * must not fail the spawn. Returns whether a pick-up state was ever seen; a pane that never
+ * picked up has its sweep record removed again, so the sweep can never close it.
  */
 async function confirmPickUp(runner: AgentRunner, handle: SpawnHandle): Promise<boolean> {
 	const pickUpStates: AgentLifecycleState[] = ["working", "done", "blocked"];
@@ -395,8 +395,8 @@ async function sendAndWait(runner: AgentRunner, handle: SpawnHandle, brief: stri
 }
 
 /**
- * Finishes a `--no-wait` spawn: confirms pick-up (one Enter on the unsent-brief path), records the
- * pane for the sweep, and prints the result. `runSpawn` returns this promise
+ * Finishes a `--no-wait` spawn: confirms pick-up (one Enter on the unsent-brief path), takes the
+ * sweep record back out when the helper never picked up, and prints the result. `runSpawn` returns this promise
  * straight out of its launch loop — no new `await` may sit in that loop body (lint). All failures
  * here are caught: the spawn must not fail because a wait, a wake or a record did.
  */
@@ -413,18 +413,21 @@ async function finishNoWait(opts: {
 	run?: number;
 }): Promise<number> {
 	const pickedUp = await confirmPickUp(opts.runner, opts.handle);
-	if (pickedUp) {
+	if (!pickedUp) {
+		// the record was made at pane creation: a never-picking-up pane is not the sweep's to
+		// close, so take the entry back out
 		try {
-			recordSweepPane(opts.cfg, opts.handle.paneId, opts.handle.name, Date.now(), opts.run);
+			removeSweepPane(opts.cfg, opts.handle.paneId);
 		} catch {
-			// a failed record just leaves the pane hand-stoppable; never fail the spawn
+			// a failed removal leaves a stale entry the sweep prunes when the pane goes; never fail the spawn
 		}
-	} else if (opts.run !== undefined) {
-		// never picked up: no sweep entry will ever close this pane, so end the open row now
-		try {
-			endRunRow(opts.cfg, opts.handle.name, opts.run, { exit: 1, final: false });
-		} catch {
-			// a failed ledger write must never fail the spawn
+		if (opts.run !== undefined) {
+			// no sweep entry will ever close this pane, so end the open row now
+			try {
+				endRunRow(opts.cfg, opts.handle.name, opts.run, { exit: 1, final: false });
+			} catch {
+				// a failed ledger write must never fail the spawn
+			}
 		}
 	}
 	if (opts.json) {
@@ -735,10 +738,18 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 			}
 
 			if (parsed.noWait) {
+				// The pane exists (start succeeded, run row appended): record it for the sweep
+				// before the brief goes out, so a spawner killed during pick-up confirm still
+				// leaves a record the sweep can close.
+				try {
+					recordSweepPane(cfg, handle.paneId, handle.name, Date.now(), run);
+				} catch {
+					// a failed record just leaves the pane hand-stoppable; never fail the spawn
+				}
 				await activeRunner.send(handle, brief, { wait: false });
 				keepPane = true;
 				// The pane stays open (the finally above skips stop); finishNoWait carries the
-				// pick-up wait, the one Enter on the unsent-brief path, and the sweep record.
+				// pick-up wait, the one Enter on the unsent-brief path, and the no-pickup removal.
 				sweepOwnsPane = true;
 				return finishNoWait({
 					runner: activeRunner,
