@@ -88,6 +88,7 @@ test("an unborn-HEAD repo: snapshot exits 0 with no FAILED line and the uncommit
 		const log = readFileSync(cfg.wip.status_log, "utf8");
 		expect(log).not.toContain("FAILED");
 		expect(log).toContain("0 new, 0 unchanged since last, 0 failed");
+		expect(log).toContain("```\nok\n```"); // the sandbox wip-check ran, not the live one
 		expect(existsSync(join(repo, "wip.md"))).toBe(true);
 	} finally {
 		restore();
@@ -114,6 +115,7 @@ test("a bare repo with a worktree: snapshot exits 0, saves the worktree change, 
 		const log = readFileSync(cfg.wip.status_log, "utf8");
 		expect(log).not.toContain("FAILED");
 		expect(log).not.toContain(bare);
+		expect(log).toContain("```\nok\n```");
 		const refs = gitAt(wt, ["for-each-ref", "--format=%(refname)", "refs/wip/Work_wt-main/"]).split("\n").filter(Boolean);
 		expect(refs).toHaveLength(1);
 		expect(refs[0]).toMatch(/^refs\/wip\/Work_wt-main\/\d{8}-\d{4}$/);
