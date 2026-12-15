@@ -89,7 +89,7 @@ brief:
   method_read: ""   # method file a brief must read (empty = none)
   heavy_path: "heavy-run"   # path of the heavy-run bin in a brief
   repo_rules: []   # optional repo-specific lint rules; each fires when `match` (regex, bounded task words on the title line or in ## Goal) hits and the body lacks `require`:
-  # - match: 'test-map|obligation|gateforge check|coverage'  # task words, word-bounded, on the title line or in Goal; a `- map:` line in Goal never fires
+  # - match: 'test-map|obligation|coverage-check|coverage'  # task words, word-bounded, on the title line or in Goal; a `- map:` line in Goal never fires
   #   first: 'Refactor'              # optional: also require this on the title line
   #   unless: 'plan only|read-only'  # optional: skip when the title matches this
   #   require: 'regression test'     # the brief must contain this anywhere when the rule fires

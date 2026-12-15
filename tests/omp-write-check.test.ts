@@ -118,8 +118,9 @@ test("a subagent write that adds a lint finding is refused and the file is put b
 	const results = await run(host, SUB, "write", { path: file }, "ok\nlint:no-eval\n");
 	const refused = results.filter(isRefusal);
 	expect(refused.length).toBe(1);
-	expect(refused[0]?.content[0]?.text).toContain("write-check: this edit adds lint problems to");
-	expect(refused[0]?.content[0]?.text).toContain("no-eval");
+	const refusalText = refused[0]?.content.map(c => c.text).join("\n") ?? "";
+	expect(refusalText).toContain("write-check: this edit adds lint problems to");
+	expect(refusalText).toContain("no-eval");
 	expect(readFileSync(file, "utf8")).toBe("ok\n");
 });
 
@@ -141,7 +142,7 @@ test("a subagent edit that adds a suppression comment is refused", async () => {
 	const results = await run(host, SUB, "write", { path: file }, "ok\nnoqa\n");
 	const refused = results.filter(isRefusal);
 	expect(refused.length).toBe(1);
-	expect(refused[0]?.content[0]?.text).toContain("suppression");
+	expect(refused[0]?.content.map(c => c.text).join("\n")).toContain("suppression");
 	expect(readFileSync(file, "utf8")).toBe("ok\n");
 });
 

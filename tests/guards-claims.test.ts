@@ -338,7 +338,7 @@ ledger:
 	fresh();
 	as("a");
 	refresh();
-	const d = checkSpawn({ ...spawnEv(), agent: "glm" }, cfg);
+	const d = checkSpawn({ ...spawnEv(), agent: "glm", brief: `Work ${PLAN} on P1.\nNever push.\nStop and report within ~100 calls.\nAcceptance: test passes.` }, cfg);
 	expect(d.allow).toBe(false);
 	expect(d.reason).toBe(
 		`main-guard: glm: 1 problem:\n1. glm: ahead is ahead of glm in ledger.prefer and free (under its provider cap) — spawn ahead, or add "Pick note: <why>" to the brief. [rule spawn.verdict]`,
