@@ -94,7 +94,8 @@ function raw(
 	if (opts.origin) headers.origin = opts.origin;
 	if (opts.body) headers["content-type"] = "application/json";
 	const { promise, resolve, reject } = Promise.withResolvers<Response>();
-	const req = request({ host: LOOPBACK, port: svc.port, method, path, headers }, res => {
+	// agent: false = a fresh socket per request, so a refused body left unread on one socket never reaches the next request.
+	const req = request({ host: LOOPBACK, port: svc.port, method, path, headers, agent: false }, res => {
 		const chunks: Buffer[] = [];
 		res.on("data", (c: Buffer) => chunks.push(c));
 		res.on("end", () => resolve(new Response(Buffer.concat(chunks), { status: res.statusCode })));
