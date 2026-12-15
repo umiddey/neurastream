@@ -203,7 +203,8 @@ export function wipSnapshot(args: string[], cfg: Config): number {
 	// Only repos this run already resolved: a corrupt one was reported once and keeps that line.
 	pruneWip(cfg, failed, [...seen.values()]);
 
-	const wc = cmd(["wip-check"]).stdout;
+	// Explicit env: bun's spawnSync without one uses the startup env, not a HOME/PATH changed since.
+	const wc = cmd(["wip-check"], { env: process.env }).stdout;
 	const lines = [
 		`# WIP status ${strftime(nowSec(), "%Y-%m-%d %H:%M")}`,
 		"",
