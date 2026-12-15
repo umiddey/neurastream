@@ -133,12 +133,20 @@ test("sub discovery scans marker-free N/2N files with fixed read buffers", () =>
 		const original = fs.readSync;
 		let bytes = 0;
 		let largest = 0;
-		const read = spyOn(fs, "readSync").mockImplementation((...args: Parameters<typeof fs.readSync>) => {
-			largest = Math.max(largest, args[1].byteLength);
-			const count = original(...args);
+		const read = spyOn(fs, "readSync").mockImplementation(((
+			fd: number,
+			buffer: NodeJS.ArrayBufferView,
+			offsetOrOpts?: number | fs.ReadOptions,
+			length?: number,
+			position?: fs.ReadPosition | null,
+		): number => {
+			largest = Math.max(largest, buffer.byteLength);
+			const count = typeof offsetOrOpts === "number"
+				? original(fd, buffer, offsetOrOpts, length!, position ?? null)
+				: original(fd, buffer, offsetOrOpts);
 			bytes += count;
 			return count;
-		});
+		}) as typeof fs.readSync);
 		try {
 			expect(ompRunSource(root, cfg).listRuns(0, { subOnly: true })).toEqual([]);
 		} finally { read.mockRestore(); }

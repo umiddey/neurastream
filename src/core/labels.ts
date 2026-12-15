@@ -23,37 +23,59 @@ export function labelEpisodes(episodes: Episode[], events: EpisodeScoreEvent[], 
 	const attempts = episodes.map(episode => ({
 		id: episode.runId, launchStart: episode.launchStart, plan: episode.plan, phase: episode.phase,
 	}));
+	const eventsById = new Map<string, Array<{ event: EpisodeScoreEvent; launchStart?: number }>>();
+	for (const event of events) {
+		const match = matchRunEvidence(attempts, event);
+		if (!match) continue;
+		const list = eventsById.get(match.id) ?? [];
+		list.push({ event, launchStart: match.launchStart });
+		eventsById.set(match.id, list);
+	}
+	const runsById = new Map<string, Run[]>();
+	for (const run of runs) {
+		const list = runsById.get(run.id) ?? [];
+		list.push(run);
+		runsById.set(run.id, list);
+	}
+	const repoLogs = new Map<string, string[] | null>();
 	return episodes.map(episode => {
-		const relevant = events.filter(event => {
-			const match = matchRunEvidence(attempts, event);
-			return match?.id === episode.runId && match.launchStart === episode.launchStart
-				&& (!event.plan || canonicalPlan(String(event.plan)) === canonicalPlan(episode.plan))
-				&& (!event.phase || event.phase === episode.phase);
-		});
+		const planCanon = canonicalPlan(episode.plan);
+		const relevant = (eventsById.get(episode.runId) ?? [])
+			.filter(({ event, launchStart }) => launchStart === episode.launchStart
+				&& (!event.plan || canonicalPlan(String(event.plan)) === planCanon)
+				&& (!event.phase || event.phase === episode.phase))
+			.map(({ event }) => event);
 		const acceptance = relevant.find(event => event.type === "accept" || event.type === "validate");
 		const penalty = relevant.find(event => event.type === "penalty");
 		if (penalty) return { ts, episode: episode.id, label: "bad", reason: "penalty", party: "none", evidence: `penalty event: ${String(penalty.kind ?? penalty.note ?? "recorded")}` };
-		const reverted = revertedCommit(episode);
+		const reverted = revertedCommit(episode, repoLogs);
 		if (reverted) return { ts, episode: episode.id, label: "bad", reason: "episode commit later reverted", party: "none", evidence: `revert commit ${reverted.revert} reverts ${reverted.commit}`, found_by: reverted.revert };
 		if (acceptance && episode.rework) return { ts, episode: episode.id, label: "bad", reason: "accepted with rework", party: "implementer", evidence: `accept event for ${episode.agent} recorded rework` };
 		if (acceptance) return { ts, episode: episode.id, label: "good", reason: "accepted without rework", party: "none", evidence: `accept event for ${episode.agent} without rework` };
-		const run = matchRunEvidence(runs, { agent: episode.runId, launchStart: episode.launchStart, plan: episode.plan, phase: episode.phase });
+		const run = matchRunEvidence(runsById.get(episode.runId) ?? [], { agent: episode.runId, launchStart: episode.launchStart, plan: episode.plan, phase: episode.phase });
 		if (run?.status === "died") return { ts, episode: episode.id, label: "bad", reason: "run died without accept", party: "implementer", evidence: `run status: ${run.statusDetail}` };
 		if (run && /OVER-BUDGET\(/i.test(run.statusDetail)) return { ts, episode: episode.id, label: "bad", reason: "run over budget without accept", party: "implementer", evidence: `run status: ${run.statusDetail}` };
 		return { ts, episode: episode.id, label: "unknown", reason: "no recorded outcome", party: "none", evidence: "no qualifying score event, failed run, or revert found" };
 	});
 }
-function revertedCommit(episode: Episode): { commit: string; revert: string } | null {
+function revertedCommit(episode: Episode, repoLogs: Map<string, string[] | null>): { commit: string; revert: string } | null {
 	if (!episode.repo || episode.commits.length === 0) return null;
-	try {
-		const log = execFileSync("git", ["-C", episode.repo, "log", "--all", "--format=%H%x00%B%x00"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-		const rows = log.split("\0");
-		for (let i = 0; i + 1 < rows.length; i += 2) {
-			const sha = rows[i]!;
-			const message = rows[i + 1]!;
-			for (const commit of episode.commits) if (message.includes(`This reverts commit ${commit}.`)) return { commit, revert: sha };
+	let rows = repoLogs.get(episode.repo);
+	if (rows === undefined) {
+		try {
+			const log = execFileSync("git", ["-C", episode.repo, "log", "--all", "--format=%H%x00%B%x00"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+			rows = log.split("\0");
+		} catch {
+			rows = null;
 		}
-	} catch { /* An unavailable/non-git repository provides no revert evidence. */ }
+		repoLogs.set(episode.repo, rows);
+	}
+	if (!rows) return null;
+	for (let i = 0; i + 1 < rows.length; i += 2) {
+		const sha = rows[i]!;
+		const message = rows[i + 1]!;
+		for (const commit of episode.commits) if (message.includes(`This reverts commit ${commit}.`)) return { commit, revert: sha };
+	}
 	return null;
 }
 

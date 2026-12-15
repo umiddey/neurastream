@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -270,4 +271,57 @@ describe("traces briefs CLI", () => {
 		expect(rc).toBe(0);
 		expect(logs.join("\n")).toContain("n too small");
 	});
+});
+
+test("spawnBriefsIn skips markerless files with bounded reads and keeps last-toolResult-wins and escaped Spawned parity", () => {
+	const H = mkdtempSync(join(tmpdir(), "ns-briefs-prefilter-"));
+	TMP.push(H);
+	const markerless = join(H, "2026-10-25T14-00-00-000Z_no-spawn.jsonl");
+	writeFileSync(markerless, JSON.stringify({
+		type: "message",
+		timestamp: "2026-10-25T14:00:00.000Z",
+		message: { role: "assistant", content: [{ type: "text", text: "x".repeat(200000) }] },
+	}) + "\n");
+
+	const originalReadSync = fs.readSync;
+	let largest = 0;
+	let bytes = 0;
+	const readFileSpy = spyOn(fs, "readFileSync");
+	const readSyncSpy = spyOn(fs, "readSync").mockImplementation(((
+		fd: number,
+		buffer: NodeJS.ArrayBufferView,
+		offsetOrOpts?: number | fs.ReadOptions,
+		length?: number,
+		position?: fs.ReadPosition | null,
+	): number => {
+		largest = Math.max(largest, buffer.byteLength);
+		const count = typeof offsetOrOpts === "number"
+			? originalReadSync(fd, buffer, offsetOrOpts, length!, position ?? null)
+			: originalReadSync(fd, buffer, offsetOrOpts);
+		bytes += count;
+		return count;
+	}) as typeof fs.readSync);
+	try {
+		expect(spawnBriefsIn(markerless, "MAIN 14-00-00")).toEqual([]);
+		expect(readFileSpy).not.toHaveBeenCalled();
+		expect(largest).toBeLessThanOrEqual(65536);
+		expect(bytes).toBeGreaterThanOrEqual(200000);
+	} finally {
+		readFileSpy.mockRestore();
+		readSyncSpy.mockRestore();
+	}
+
+	const complex = join(H, "2026-10-25T14-01-00-000Z_complex.jsonl");
+	const lines = [
+		JSON.stringify({ type: "session", timestamp: "2026-10-25T14:01:00.000Z", id: "complex" }),
+		JSON.stringify({ type: "message", timestamp: "2026-10-25T14:01:01.000Z", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "task", arguments: { context: "ctx", tasks: [{ name: "SubEscaped", task: "do escaped" }] } }] } }),
+		JSON.stringify({ type: "message", timestamp: "2026-10-25T14:01:02.000Z", message: { role: "toolResult", toolCallId: "c1", toolName: "task", isError: false, content: [{ type: "text", text: "Spawned agent `SubEscaped`." }] } }).replace("Spawned", "\\u0053pawned"),
+		JSON.stringify({ type: "message", timestamp: "2026-10-25T14:01:03.000Z", message: { role: "assistant", content: [{ type: "toolCall", id: "c2", name: "task", arguments: { context: "", tasks: [{ name: "SubOverwritten", task: "should drop" }] } }] } }),
+		JSON.stringify({ type: "message", timestamp: "2026-10-25T14:01:04.000Z", message: { role: "toolResult", toolCallId: "c2", toolName: "task", isError: false, content: [{ type: "text", text: "Spawned agent `SubOverwritten`." }] } }),
+		JSON.stringify({ type: "message", timestamp: "2026-10-25T14:01:05.000Z", message: { role: "toolResult", toolCallId: "c2", toolName: "task", isError: true, content: [{ type: "text", text: "cancelled" }] } }),
+	];
+	writeFileSync(complex, lines.join("\n") + "\n");
+	expect(spawnBriefsIn(complex, "MAIN 14-01-00")).toEqual([
+		{ agent: "SubEscaped", brief: "ctx\n\ndo escaped", ts: Date.parse("2026-10-25T14:01:01.000Z") / 1000 },
+	]);
 });
