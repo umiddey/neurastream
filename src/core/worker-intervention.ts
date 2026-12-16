@@ -11,6 +11,7 @@ import type { Config } from "./config.ts";
 import { efficiencyRules, runEfficiency, type EfficiencyRules, type WasteRule } from "./trace-efficiency.ts";
 import { nowSec } from "./clock.ts";
 import { helperPlan, readStaffingEntries, subCallCap } from "./guards/state.ts";
+import { agentProvider, pinModel, providerOfModel, reachableAgentsForRole } from "./provider-state.ts";
 
 /** What Main should do about a stalled worker (P2 words these for the watch post). */
 export type StallAdvice = "missing-context" | "too-broad" | "diagnostic-review" | "reassignment";
@@ -156,4 +157,59 @@ export function activeWorkerStalls(cfg: Config, source: RunSource, traces: Trace
 		inputs.push({ agent: run.id, attempt: attemptKeyOf(run.id, run.launchStart ?? run.startedAt), plan, calls: run.calls, cap: subCallCap(run.id, cfg), events });
 	}
 	return assessWorkerStalls(inputs, efficiencyRules(cfg), stallThresholds(cfg));
+}
+
+export interface WorkerHandoff {
+	agent: string | null;
+	provider: string | null;
+	text: string;
+}
+
+/**
+ * The next eligible worker for a stalled run (P3), through the existing checks only:
+ * reachableAgentsForRole (provider out-state, prefer order), the ledger provider cap over
+ * live runs, and rankedWorkerModels when a score ranking is available. Ownership and
+ * progress are rechecked at handoff time: a worker no longer bound as this plan's
+ * implementer, or no longer stalled in `current`, gets no offer. No candidate reads as
+ * the documented fallback in `text` — Main intervenes manually; retries stay with 4D.
+ */
+export function nextEligibleWorker(cfg: Config, stall: WorkerStall, opts: { runs: Run[]; now: number; ranked?: string[]; current?: WorkerStall[] }): WorkerHandoff {
+	const { runs, now, ranked, current } = opts;
+	if (current && !current.some(s => s.attempt === stall.attempt)) {
+		return { agent: null, provider: null, text: `${stall.agent} recovered or exited before handoff — no reassignment` };
+	}
+	const bound = helperPlan(stall.agent, readStaffingEntries(cfg.paths));
+	if (bound && bound.role !== "implementer") {
+		return { agent: null, provider: null, text: `${stall.agent} is bound as ${bound.role}, not an implementer — no handoff` };
+	}
+	if (bound && stall.plan && !bound.plans.includes(stall.plan)) {
+		return { agent: null, provider: null, text: `${stall.agent} ownership moved off ${stall.plan} — no handoff` };
+	}
+	const liveByProvider: { [p: string]: number } = {};
+	for (const r of runs) {
+		if (r.status !== "running" && r.status !== "waiting") continue;
+		if (now - r.lastWriteAt > cfg.ledger.idle_not_live_min * 60) continue;
+		const p = providerOfModel(r.model) ?? agentProvider(cfg, r.id);
+		if (p) liveByProvider[p] = (liveByProvider[p] ?? 0) + 1;
+	}
+	const usable = reachableAgentsForRole(cfg, "implementer", now).filter(name => {
+		if (name === stall.agent) return false;
+		const p = agentProvider(cfg, name);
+		return !(p !== null && (liveByProvider[p] ?? 0) >= cfg.ledger.max_running_per_provider);
+	});
+	if (ranked && ranked.length > 0) {
+		const rankOf = (name: string): number => {
+			const model = cfg.spawn.profiles[name]?.model ?? pinModel(cfg, name);
+			if (!model) return ranked.length;
+			const i = ranked.findIndex(m => m === model || m.includes(model) || model.includes(m));
+			return i >= 0 ? i : ranked.length;
+		};
+		usable.sort((a, b) => rankOf(a) - rankOf(b));
+	}
+	const pick = usable[0];
+	if (!pick) {
+		return { agent: null, provider: null, text: "no eligible worker: every reachable implementer is out or at its provider cap — Main intervenes manually (no auto-retry)" };
+	}
+	const provider = agentProvider(cfg, pick);
+	return { agent: pick, provider, text: `next eligible: ${pick}${provider ? ` (provider ${provider} free, under cap)` : ""}` };
 }

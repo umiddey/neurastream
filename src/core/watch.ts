@@ -16,8 +16,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Glob } from "bun";
 import type { Config } from "./config.ts";
-import type { RunSource } from "./adapter.ts";
-import { readEvents } from "./agent-score.ts";
+import type { Run, RunSource } from "./adapter.ts";
+import { rankedWorkerModels, readEvents } from "./agent-score.ts";
 import { strftime } from "./clock.ts";
 import { readBeats, type Heartbeat } from "./heartbeat.ts";
 import { runDetectorsGated, suppressedByLevel, type GatedInputs } from "./incident-detectors.ts";
@@ -34,7 +34,7 @@ import type { CommandRunner } from "./mr-sweep.ts";
 import type { ReleaseTag } from "./results.ts";
 import { levelFor, readLevels, writeLevels, type Level, type RuleLevels } from "./rule-levels.ts";
 import { decideStep, nextBar, scoreGuards, scoreKinds, TUNER } from "./rule-tuning.ts";
-import type { StallAdvice, WorkerStall } from "./worker-intervention.ts";
+import { nextEligibleWorker, type StallAdvice, type WorkerStall } from "./worker-intervention.ts";
 
 /** One failed user unit, as the lister reports it. */
 export interface FailedUnit {
@@ -352,19 +352,20 @@ function stallAdviceText(advice: StallAdvice): string {
 }
 
 /** (d) stalled workers (worker-intervention P1/P2): one watch problem per stalled attempt; absent from a later pass (progress or exit) closes it via recovery. Counts only, never raw tool content. */
-function stallProblems(stalls: WorkerStall[], now: number): WatchProblem[] {
+function stallProblems(stalls: WorkerStall[], now: number, handoff: (s: WorkerStall) => string): WatchProblem[] {
 	const at = new Date(now * 1000).toISOString();
 	return stalls.map(s => {
 		const counts = `${s.bad} bad calls in last ${s.windowCalls}, ${s.failures} failures, ${s.refusals} refusals, ${s.calls}/${s.cap} calls (${s.remaining} left)`;
 		const advice = `${s.advice}: ${stallAdviceText(s.advice)}`;
+		const extra = handoff(s);
 		return {
 			fingerprint: `watch:worker-stall:${s.attempt}`,
 			kind: "worker-stall",
 			job: s.agent,
 			at,
-			line: `${counts}; ${advice}`,
-			summary: `${s.agent} stalled (${s.advice}): ${counts} — ${stallAdviceText(s.advice)}`,
-			evidence: `${counts}; ${advice}; attempt ${s.attempt}${s.plan ? `; plan ${s.plan}` : ""}`,
+			line: `${counts}; ${advice}${extra ? `; ${extra}` : ""}`,
+			summary: `${s.agent} stalled (${s.advice}): ${counts} — ${stallAdviceText(s.advice)}${extra ? `; ${extra}` : ""}`,
+			evidence: `${counts}; ${advice}${extra ? `; ${extra}` : ""}; attempt ${s.attempt}${s.plan ? `; plan ${s.plan}` : ""}`,
 		};
 	});
 }
@@ -397,7 +398,13 @@ export function watchOnce(cfg: Config, deps: WatchDeps): WatchReport {
 	for (const s of ci.skipped) log(cfg.paths.guard_log, `ci: skipped ${s}`);
 	if (ci.recorded) log(cfg.paths.guard_log, `ci: recorded M3 for ${ci.recorded} merged MR(s)`);
 	if (ci.flaky) log(cfg.paths.guard_log, `ci: recorded ${ci.flaky} flaky commit(s)`);
-	const problems = [...beatProblems(cfg, readBeats(cfg), now), ...unitProblems(cfg, deps.listUnits, now), ...stallProblems(deps.stalls?.() ?? [], now), ...ci.problems];
+	const stalls = deps.stalls?.() ?? [];
+	let stallRuns: Run[] = [];
+	try { stallRuns = deps.source ? deps.source.listRuns(now - 172800) : []; } catch { stallRuns = []; }
+	let ranked: string[] | undefined;
+	try { ranked = deps.source ? rankedWorkerModels(cfg, deps.source) : undefined; } catch { ranked = undefined; }
+	const handoff = (s: WorkerStall): string => s.advice === "reassignment" ? nextEligibleWorker(cfg, s, { runs: stallRuns, now, ranked, current: stalls }).text : "";
+	const problems = [...beatProblems(cfg, readBeats(cfg), now), ...unitProblems(cfg, deps.listUnits, now), ...stallProblems(stalls, now, handoff), ...ci.problems];
 	// A ci-red-mr a staffed plan held back is still red: it stays open, it is not dismissed as recovered.
 	const current = new Set([...problems.map(p => p.fingerprint), ...ci.held]);
 

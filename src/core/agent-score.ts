@@ -628,6 +628,11 @@ function table(days: number, cfg: Config, source: RunSource): {
 	return { rows: finalize(rows), plannerRows: finalize(plannerRows), byAgent, plannerAgents };
 }
 
+/** Ranked worker models (best first) from the same table the gate reads; models with no accepted work drop out. For the worker-intervention handoff (P3): the score check behind the pick. */
+export function rankedWorkerModels(cfg: Config, source: RunSource): string[] {
+	return table(cfg.score.gate_days, cfg, source).rows.filter(r => r.acc > 0).map(r => r.model);
+}
+
 /**
  * ppd as the ranking uses it: with score.waste_weight > 0 a row's wasted-call fraction scales it
  * down, clamped at 0 (weight 0 keeps every ppd — and so the ranking — exactly as before). The
