@@ -178,6 +178,16 @@ export function addIncident(cfg: Config, input: IncidentInput, now = nowSec()): 
 			writeIncidentLines(file, lines);
 			return { incident: { ...open, resolution: null, proposal: null }, deduped: true };
 		}
+		// A resolved incident re-reported with the same non-empty evidence is the same sighting
+		// (e.g. a block-loop over an unchanged window), not a recurrence: return it, open nothing.
+		const evidence = input.evidence ?? "";
+		const seen = evidence
+			? store.incidents.find(i => i.fingerprint === fingerprint && i.evidence === evidence)
+			: undefined;
+		if (seen) {
+			const resolution = store.resolutions.findLast(r => r.id === seen.id) ?? null;
+			return { incident: { ...seen, resolution, proposal: null }, deduped: true };
+		}
 		const day = strftime(now, "%Y%m%d");
 		const prefix = `I-${day}-`;
 		const used = store.incidents.filter(i => i.id.startsWith(prefix)).map(i => Number(i.id.slice(prefix.length)) || 0);
