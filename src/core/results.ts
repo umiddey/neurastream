@@ -778,7 +778,7 @@ export function chainTimeline(chain: Chain, plans: PlanNode[], inputs: TimelineI
 			if (undated > 0) unknown(`${undated} undated progress entr${undated === 1 ? "y" : "ies"} in ${node.stem}`);
 		}
 	}
-	const runs = inputs.runs ?? [];
+	const runs = new MultiRunSource([{ listRuns: () => inputs.runs ?? [], mainSession: () => null }]).listRuns(0);
 	for (const ep of buildEpisodes(runs, inputs.scoreEvents ?? [], [], 0, true)) {
 		const stem = stemOfPlan(ep.plan);
 		if (!chain.stems.includes(stem)) continue;
@@ -840,14 +840,24 @@ export function chainTimeline(chain: Chain, plans: PlanNode[], inputs: TimelineI
 		} else unlinkedCi += 1;
 	}
 	if (unlinkedCi > 0) unknown(`${unlinkedCi} CI merge(s) in this repo have no recorded plan link`);
-	const ordered = events.toSorted((a, b) => {
+	// Dedup by source + stable event identity: a duplicated input row/record repeats the
+	// same id and is dropped; retries keep distinct ids (run id + launchStart in the
+	// episode id), so a failed attempt and its later repair both survive.
+	const byId = new Map();
+	for (const e of events) if (!byId.has(e.id)) byId.set(e.id, e);
+	const rank = { plan: 0, progress: 1, run: 2, review: 3, accept: 4, correction: 5, ci: 6, incident: 7, fix: 8 } as const;
+	const ordered = [...byId.values()].toSorted((a, b) => {
 		if (a.ts === null && b.ts !== null) return 1;
 		if (a.ts !== null && b.ts === null) return -1;
 		if (a.ts !== null && b.ts !== null && a.ts !== b.ts) return a.ts - b.ts;
+		if (rank[a.source] !== rank[b.source]) return rank[a.source] - rank[b.source];
 		return a.id === b.id ? 0 : a.id > b.id ? 1 : -1;
 	});
-	const total = inputs.ledger
-		? chain.stems.reduce((sum, s) => sum + (attributeWindow(inputs.ledger!.costs, -Infinity, inputs.until ?? Infinity).byPlan.get(`${chain.repo}/${s}`) ?? 0), 0)
-		: null;
+	// Charge once through 3B: one attribution over the ledger, summed over chain stems.
+	let total: number | null = null;
+	if (inputs.ledger) {
+		const att = attributeWindow(inputs.ledger.costs, -Infinity, inputs.until ?? Infinity);
+		total = chain.stems.reduce((sum, s) => sum + (att.byPlan.get(`${chain.repo}/${s}`) ?? 0), 0);
+	}
 	return { stem: chain.stem, repo: chain.repo, kind: chain.kind, plans: [...chain.stems], closed: chain.closed, closedAt: chain.closedAt, total, events: ordered, unknowns };
 }

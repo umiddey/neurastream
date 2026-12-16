@@ -782,3 +782,35 @@ test("P1 timeline: loadPlans carries dated and undated progress entries", () => 
 	const gamma = loadPlans(CFG).find(p => p.stem === GAMMA)!;
 	expect(gamma.progress).toEqual([{ ts: null, text: "- still going" }]);
 });
+test("P2 timeline: dedup by stable id, deterministic ties, retries and later repair preserved, charge counted once", () => {
+	const repo = "/tmp/tl-p2";
+	const S = "20261213_0302_feature";
+	const planPath = `${repo}/docs/plans/${S}.md`;
+	const nodes = [tlNode(S, repo, [{ ts: 100, text: "- 2026-12-13 Main: started" }])];
+	const chain = chains(nodes, null).find(c => c.stem === S)!;
+	const failed = { ...fakeRun("reuse", "sub", 2, [msg("user", 0, 103, "attempt one")]), plan: planPath, phase: "P2", launchStart: 80, startedAt: 103, status: "died" as const, statusDetail: "DIED", model: "m1" };
+	const accepted = { ...fakeRun("reuse", "sub", 3, [msg("user", 0, 197, "retry")]), plan: planPath, phase: "P2", launchStart: 180, startedAt: 197, lastWriteAt: 290, model: "m2" };
+	const acceptEv = { type: "accept", agent: "reuse", runId: "reuse", launchStart: 180, plan: planPath, phase: "P2", ts: 300, commits: ["deadbeefcafe"], reviewedCommit: "deadbeefcafe", fixes: [planPath] };
+	const events = [acceptEv, { ...acceptEv }, { type: "penalty", agent: "reuse", runId: "reuse", launchStart: 80, plan: planPath, phase: "P2", ts: 160 }];
+	const runs = [failed, accepted, { ...accepted }];
+	const ciRow: Ev = { type: "ci", mr: "9", repo, stem: S, tries: 1, ts: 300 };
+	const ledger = prepareLedger(runs, nodes, null, events as never[]);
+	const tl = chainTimeline(chain, nodes, { runs, scoreEvents: events as never[], metricEvents: [ciRow, { ...ciRow }], ledger, until: 400 });
+	const ids = tl.events.map(e => e.id);
+	expect(new Set(ids).size).toBe(ids.length);
+	const runEvents = tl.events.filter(e => e.source === "run");
+	expect(runEvents.map(e => e.outcome)).toEqual(["died", "done"]);
+	expect(runEvents.map(e => e.model)).toEqual(["m1", "m2"]);
+	expect(tl.events.filter(e => e.source === "ci")).toHaveLength(1);
+	expect(tl.events.filter(e => e.source === "accept")).toHaveLength(1);
+	// Same-ts ties order by kind rank, then id: review, accept, correction, ci all at ts 300.
+	const at300 = tl.events.filter(e => e.ts === 300).map(e => e.source);
+	expect(at300).toEqual(["review", "accept", "correction", "ci"]);
+	expect(tl.events.find(e => e.source === "correction")?.ts).toBe(300);
+	// Charge once through 3B and reconcile with a direct attribution over the same inputs.
+	const att = attributeCosts(runs, [`${repo}/${S}`], -Infinity, 400, events as never[]);
+	expect(tl.total).toBeCloseTo(att.byPlan.get(`${repo}/${S}`) ?? 0);
+	expect(tl.total).toBeCloseTo(5);
+	const again = chainTimeline(chain, nodes, { runs, scoreEvents: events as never[], metricEvents: [ciRow], ledger, until: 400 });
+	expect(again.events.map(e => e.id)).toEqual(ids.filter(id => id !== "ci:undefined"));
+});
