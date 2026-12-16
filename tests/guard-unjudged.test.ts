@@ -8,6 +8,7 @@ import type { Config } from "../src/core/config.ts";
 import { loadConfig } from "../src/core/config.ts";
 import { PLACEHOLDER } from "../src/core/secret-redact.ts";
 import { writeLevels, type RuleLevels } from "../src/core/rule-levels.ts";
+import { runRules } from "../src/cli/rules.ts";
 
 const roots: string[] = [];
 afterAll(() => {
@@ -87,6 +88,50 @@ function overEditLimit(id: string, use: Config) {
 	writeFileSync(file, "export const a = 2;\n");
 	return { file, j: postTool(state, main, id, "write", { path: file }, repo, use, false) };
 }
+
+function explainOut(): string[] {
+	const lines: string[] = [];
+	const orig = console.log;
+	console.log = (...a: unknown[]) => { lines.push(a.map(String).join(" ")); };
+	try {
+		runRules(["explain", "tool.unjudged"], { home: root });
+	} finally {
+		console.log = orig;
+	}
+	return lines;
+}
+
+// The post-side git-failure fixture with guard tuning on and tool.unjudged stored at `level`:
+// postTool adds the refusal after judgment, bypassing tuned, so both files must stay put.
+function unjudgedGitFail(level: "tell" | "off", callId: string) {
+	const u = join(repo, "u");
+	mkdirSync(u);
+	writeFileSync(join(u, "a.txt"), "a\n");
+	writeLevels(cfg, { rules: { "tool.unjudged": levelOf(level) } });
+	const cfgFile = join(root, ".config/neurastream/config.yml");
+	writeFileSync(cfgFile, `${readFileSync(cfgFile, "utf8")}tuning:\n  guards: true\n`);
+	saveCall(state, main, callId, "bash", input, repo, on(), 0);
+	writeFileSync(join(u, "b.txt"), "b\n");
+	writeFileSync(join(repo, ".git/index"), "garbage");
+	const j = postTool(state, main, callId, "bash", input, repo, on(), false);
+	return { j, a: join(u, "a.txt"), b: join(u, "b.txt") };
+}
+
+test("tool.unjudged at tell with tuning on: postTool still refuses, both files stay, explain agrees", () => {
+	const { j, a, b } = unjudgedGitFail("tell", "u-tell");
+	expect(j?.reasons.join("\n")).toContain("[rule tool.unjudged]");
+	expect(readFileSync(a, "utf8")).toBe("a\n");
+	expect(readFileSync(b, "utf8")).toBe("b\n");
+	expect(explainOut()).toEqual(["tool.unjudged configured=- effective=block cause=tuning does not apply (unconditional refusal)"]);
+});
+
+test("tool.unjudged at off with tuning on: postTool still refuses, both files stay, explain agrees", () => {
+	const { j, a, b } = unjudgedGitFail("off", "u-off");
+	expect(j?.reasons.join("\n")).toContain("[rule tool.unjudged]");
+	expect(readFileSync(a, "utf8")).toBe("a\n");
+	expect(readFileSync(b, "utf8")).toBe("b\n");
+	expect(explainOut()).toEqual(["tool.unjudged configured=- effective=block cause=tuning does not apply (unconditional refusal)"]);
+});
 
 test("sub.rule at block (unset): the placeholder write is restored and the refusal carries its rule", () => {
 	const { file, j } = placeholderWrite("c-block", on());
