@@ -654,7 +654,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 		const tailText = typeof gathered.rootRow?.["tail"] === "string" ? gathered.rootRow["tail"] : "";
 		if (!verdict.eligible) {
 			if (gathered.evidence.ownership !== "confirmed") escalateRecovery(cfg, "ambiguous", key, verdict.reason);
-			if (/ci|pipeline/i.test(tailText)) escalateRecovery(cfg, "ci", key, verdict.reason);
+			if (/\bci\b|pipeline/i.test(tailText)) escalateRecovery(cfg, "ci", key, verdict.reason);
 			const reason = "bounded recovery refused: " + verdict.reason;
 			if (parsed.json) deps.out(JSON.stringify({ ok: false, allow: false, reason }));
 			else deps.err(reason);
@@ -667,7 +667,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 		const reserved = reserveRecovery(cfg, { agent: initialAgentId, rootRun: rootStart, plan: gathered.plan, phase: gathered.phase, claimMain: gathered.claimMain, revision: gathered.evidence.expectedRevision ?? "", remainingCalls: carriedCalls, remainingMs: carriedMs });
 		if (!reserved.ok) {
 			escalateRecovery(cfg, "exhausted", key, reserved.reason);
-			if (/ci|pipeline/i.test(tailText)) escalateRecovery(cfg, "ci", key, reserved.reason);
+			if (/\bci\b|pipeline/i.test(tailText)) escalateRecovery(cfg, "ci", key, reserved.reason);
 			const reason = "bounded recovery refused: " + reserved.reason;
 			if (parsed.json) deps.out(JSON.stringify({ ok: false, allow: false, reason }));
 			else deps.err(reason);
