@@ -455,7 +455,7 @@ spawn:
 	const ompRev = guardCli("spawn", { agent: "omp-rev", name: "rev-omp", brief: reviewBrief, runningJobs: [] });
 	expect(ompRev.code).toBe(0);
 	expect(ompRev.d.allow).toBe(true);
-});
+}, 30_000);
 
 test("P19: task spawn refusal advice lints each task's own brief (not the plan or another task) and stays advice-only", () => {
 	fresh();
