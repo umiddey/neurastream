@@ -3,11 +3,11 @@
 // at off is allowed silently, and pinned, unset, or corrupt stays blocked.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { ToolEvent } from "../src/core/adapter.ts";
+import type { SpawnEvent, ToolEvent } from "../src/core/adapter.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
-import { checkTool } from "../src/core/guards.ts";
+import { checkSpawn, checkTool } from "../src/core/guards.ts";
 import { writeLevels, type RuleLevels } from "../src/core/rule-levels.ts";
 
 const REPO = dirname(dirname(import.meta.path));
@@ -91,6 +91,74 @@ test("tuning.guards on, pinned id at tell: still blocked", () => {
 	levelsWith({ "tool.protected": entry("tell") });
 	const d = checkTool(protectedWrite(), on);
 	expect(d.allow).toBe(false);
+});
+
+test("tuning.guards on, id at explicit block: still blocked, with its rule suffix", () => {
+	levelsWith({ [RELATIVE]: entry("block") });
+	const d = checkTool(shellPlanWrite(), on);
+	expect(d.allow).toBe(false);
+	expect(d.reason.endsWith(` [rule ${RELATIVE}]`)).toBe(true);
+});
+
+// Logged is not effective (P1 trace, policy_decisions): shellPlanRefusal writes its BLOCK line
+// before tuned() applies the level, so at tell/off the call is allowed yet the raw BLOCK line is
+// in the log and parseBlocks/scoreGuards would count it as a fire. Explain must compute the
+// outcome from level+cause, never from the log.
+test("tool at tell/off: allowed, but the raw BLOCK line is still logged (logged block, no effective refusal)", () => {
+	mkdirSync(dirname(cfg.paths.plan_guard_log), { recursive: true });
+	for (const level of ["tell", "off"] as const) {
+		writeFileSync(cfg.paths.plan_guard_log, "");
+		levelsWith({ [RELATIVE]: entry(level) });
+		const d = checkTool(shellPlanWrite(), on);
+		expect(d.allow).toBe(true);
+		expect(readFileSync(cfg.paths.plan_guard_log, "utf8")).toContain(`rule=${RELATIVE}`);
+	}
+});
+
+// Spawn parity (P1): checkSpawn goes through the same tuned() mapping. spawn.agent-allowed is a
+// non-pinned early deny that logs nothing, so even a blocked spawn leaves no BLOCK line.
+function disallowedSpawn(): SpawnEvent {
+	return { agent: "nobody", invocationKind: "task", brief: "Work P1" };
+}
+
+const SPAWN_RULE = "spawn.agent-allowed";
+
+test("spawn: disabled tuning leaves the refusal intact even at tell", () => {
+	levelsWith({ [SPAWN_RULE]: entry("tell") });
+	const d = checkSpawn(disallowedSpawn(), cfg);
+	expect(d.allow).toBe(false);
+	expect(d.reason.endsWith(` [rule ${SPAWN_RULE}]`)).toBe(true);
+});
+
+test("spawn: tell keeps the reason, off drops it, explicit block and missing block", () => {
+	levelsWith({ [SPAWN_RULE]: entry("tell") });
+	const tell = checkSpawn(disallowedSpawn(), on);
+	expect(tell.allow).toBe(true);
+	expect(tell.reason).toContain("is not in");
+	levelsWith({ [SPAWN_RULE]: entry("off") });
+	const off = checkSpawn(disallowedSpawn(), on);
+	expect(off.allow).toBe(true);
+	expect(off.reason).toBe("");
+	levelsWith({ [SPAWN_RULE]: entry("block") });
+	expect(checkSpawn(disallowedSpawn(), on).allow).toBe(false);
+	levelsWith({});
+	expect(checkSpawn(disallowedSpawn(), on).allow).toBe(false);
+});
+
+test("spawn: corrupt levels file blocks, and a blocked spawn writes no BLOCK line for the early deny", () => {
+	mkdirSync(cfg.paths.queue_state, { recursive: true });
+	writeFileSync(join(cfg.paths.queue_state, "rule-levels.json"), "{ not json");
+	for (const p of [cfg.paths.guard_log, cfg.paths.plan_guard_log]) {
+		mkdirSync(dirname(p), { recursive: true });
+		writeFileSync(p, "");
+	}
+	const d = checkSpawn(disallowedSpawn(), on);
+	expect(d.allow).toBe(false);
+	const logged = [cfg.paths.guard_log, cfg.paths.plan_guard_log]
+		.filter(p => existsSync(p))
+		.map(p => readFileSync(p, "utf8"))
+		.join("\n");
+	expect(logged).not.toContain(`rule=${SPAWN_RULE}`);
 });
 
 test("tuning.guards on, corrupt levels file: every id blocks", () => {

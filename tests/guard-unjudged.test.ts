@@ -111,6 +111,34 @@ test("sub.rule at off: the placeholder write is kept silently", () => {
 	expect(j?.notes).toEqual([]);
 });
 
+test("sub.rule at explicit block: the placeholder write is restored, and the BLOCK line is logged", () => {
+	writeLevels(cfg, { rules: { "sub.rule": levelOf("block") } });
+	writeFileSync(join(root, "plan-guard.log"), "");
+	const { file, j } = placeholderWrite("c-explicit-block", on());
+	expect(readFileSync(file, "utf8")).toBe("export const a = 1;\n");
+	expect(j?.reasons).toEqual([PLACEHOLDER_REASON]);
+	expect(readFileSync(join(root, "plan-guard.log"), "utf8")).toContain("rule=sub.rule");
+});
+
+// Changes log after tuned() (unlike tool's pre-tuned BLOCK): at tell the change is kept, noted,
+// and no BLOCK line for the rule is written. Logged blocks and effective refusals coincide here.
+test("sub.rule at tell: the placeholder write is kept and noted, with no BLOCK line logged", () => {
+	writeLevels(cfg, { rules: { "sub.rule": levelOf("tell") } });
+	writeFileSync(join(root, "plan-guard.log"), "");
+	const { file, j } = placeholderWrite("c-tell-nolog", on());
+	expect(readFileSync(file, "utf8")).toContain(PLACEHOLDER);
+	expect(j?.notes).toEqual([PLACEHOLDER_REASON]);
+	const logged = existsSync(join(root, "plan-guard.log")) ? readFileSync(join(root, "plan-guard.log"), "utf8") : "";
+	expect(logged).not.toContain("rule=sub.rule");
+});
+
+test("sub.rule with a corrupt levels file: the placeholder write is restored and refused", () => {
+	writeFileSync(join(state, "rule-levels.json"), "{ not json");
+	const { file, j } = placeholderWrite("c-corrupt", on());
+	expect(readFileSync(file, "utf8")).toBe("export const a = 1;\n");
+	expect(j?.reasons).toEqual([PLACEHOLDER_REASON]);
+});
+
 test("tuning.guards off: a sub.rule at tell still restores the write", () => {
 	writeLevels(cfg, { rules: { "sub.rule": levelOf("tell") } });
 	const { file, j } = placeholderWrite("c-off-tuning", quiet());
