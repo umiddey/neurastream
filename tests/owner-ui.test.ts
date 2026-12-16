@@ -429,9 +429,9 @@ test("workspace.allow_this_machine on: this machine's own tailnet address and lo
 test("workspace.allow_this_machine on: this machine can POST an answer; other peers keep today's treatment", async () => {
 	const on = { ...CFG, workspace: { ...CFG.workspace, allow_this_machine: true } };
 	const svc = ui({ cfg: on, peerOf: () => OWN_IP });
-	const res = await post(svc, "/answer", { plan: PLAN_W, answer: "yes" });
+	const res = await post(svc, "/answer", { plan: PLAN_W, question: QUESTION, answer: "yes" });
 	expect(res.status).toBe(303);
-	expect(inboxRecords()[0]).toMatchObject({ plan: PLAN_W, answer: "yes", login: OWNER });
+	expect(inboxRecords()[0]).toMatchObject({ plan: PLAN_W, question: QUESTION, answer: "yes", login: OWNER });
 	// a foreign tailnet login still gets 403 and the owner's phone still gets the page
 	expect((await get(ui({ cfg: on, peerOf: () => "100.95.10.7" }))).status).toBe(403);
 	expect((await get(ui({ cfg: on, peerOf: () => PEER }))).status).toBe(200);
@@ -441,14 +441,14 @@ test("workspace.allow_this_machine on: this machine can POST an answer; other pe
 
 test("a POST with a foreign Origin gets 403 and appends nothing", async () => {
 	const svc = ui();
-	const res = await post(svc, "/answer", { plan: PLAN_W, answer: "yes" }, "http://evil.example");
+	const res = await post(svc, "/answer", { plan: PLAN_W, question: QUESTION, answer: "yes" }, "http://evil.example");
 	expect(res.status).toBe(403);
 	expect(inboxRecords()).toEqual([]);
 });
 
 test("a POST with no Origin gets 403", async () => {
 	const svc = ui();
-	const res = await post(svc, "/answer", { plan: PLAN_W, answer: "yes" }, null);
+	const res = await post(svc, "/answer", { plan: PLAN_W, question: QUESTION, answer: "yes" }, null);
 	expect(res.status).toBe(403);
 	expect(inboxRecords()).toEqual([]);
 });
@@ -457,7 +457,7 @@ test("a POST with no Origin gets 403", async () => {
 
 test("a rebinding POST (Host and Origin evil.example) from the owner's phone gets 403 and appends nothing", async () => {
 	const svc = ui();
-	const res = await post(svc, "/answer", { plan: PLAN_W, answer: "yes" }, `http://evil.example:${svc.port}`, `evil.example:${svc.port}`);
+	const res = await post(svc, "/answer", { plan: PLAN_W, question: QUESTION, answer: "yes" }, `http://evil.example:${svc.port}`, `evil.example:${svc.port}`);
 	expect(res.status).toBe(403);
 	expect(inboxRecords()).toEqual([]);
 });
@@ -475,7 +475,7 @@ test("a Host without the page's port gets 403", async () => {
 test("the MagicDNS Host serves the owner; an Origin naming the other allowed host is refused", async () => {
 	const svc = ui();
 	expect((await get(svc, "/", `${DNS_NAME}:${svc.port}`)).status).toBe(200);
-	const res = await post(svc, "/answer", { plan: PLAN_W, answer: "yes" }, `http://${OWN_IP}:${svc.port}`, `${DNS_NAME}:${svc.port}`);
+	const res = await post(svc, "/answer", { plan: PLAN_W, question: QUESTION, answer: "yes" }, `http://${OWN_IP}:${svc.port}`, `${DNS_NAME}:${svc.port}`);
 	expect(res.status).toBe(403);
 	expect(inboxRecords()).toEqual([]);
 });
@@ -484,7 +484,7 @@ test("the MagicDNS Host serves the owner; an Origin naming the other allowed hos
 
 test("POST /answer appends one record with ts, plan, question, answer and login", async () => {
 	const svc = ui();
-	const res = await post(svc, "/answer", { plan: PLAN_W, answer: "yes" });
+	const res = await post(svc, "/answer", { plan: PLAN_W, question: QUESTION, answer: "yes" });
 	expect(res.status).toBe(303);
 	const recs = inboxRecords();
 	expect(recs.length).toBe(1);
@@ -500,7 +500,7 @@ test("POST /answer appends one record with ts, plan, question, answer and login"
 
 test("a free-text answer lands in the record", async () => {
 	const svc = ui();
-	const res = await post(svc, "/answer", { plan: PLAN_W, answer_text: "do it after lunch" });
+	const res = await post(svc, "/answer", { plan: PLAN_W, question: QUESTION, answer_text: "do it after lunch" });
 	expect(res.status).toBe(303);
 	const recs = inboxRecords();
 	expect(recs.length).toBe(1);
@@ -509,7 +509,7 @@ test("a free-text answer lands in the record", async () => {
 
 test("an answer longer than 2000 chars is refused", async () => {
 	const svc = ui();
-	const res = await post(svc, "/answer", { plan: PLAN_W, answer: "x".repeat(2001) });
+	const res = await post(svc, "/answer", { plan: PLAN_W, question: QUESTION, answer: "x".repeat(2001) });
 	expect(res.status).toBe(400);
 	expect(inboxRecords()).toEqual([]);
 });
@@ -520,11 +520,83 @@ test("an answer to an unknown plan is refused", async () => {
 	expect(inboxRecords()).toEqual([]);
 });
 
+for (const json of [false, true]) {
+	test(`local answer identity rejects replaced, missing and padded questions without changing dedupe (${json ? "JSON" : "HTML"})`, async () => {
+		const svc = ui();
+		const send = (fields: Record<string, string>) => raw(svc, "POST", "/answer", {
+			origin: `http://${OWN_IP}:${svc.port}`, accept: json ? "application/json" : "text/html", body: fields,
+		});
+		try {
+			expect((await send({ plan: PLAN_W, question: QUESTION, answer: "yes" })).status).toBe(json ? 200 : 303);
+			const replacement = "approve the replacement?";
+			writeFileSync(PLAN_W, PLAN_TEXT("open", true).replace(QUESTION, replacement));
+			const before = readFileSync(inboxPath(CFG.paths), "utf8");
+			await Promise.all([QUESTION, undefined, ` ${replacement} `].map(async question => {
+				const response = await send({ plan: PLAN_W, answer: "yes", ...(question === undefined ? {} : { question }) });
+				expect(response.status).toBe(409);
+				expect(await response.text()).toContain("Reload");
+				expect(readFileSync(inboxPath(CFG.paths), "utf8")).toBe(before);
+				expect(questionRows(CFG)[0]!.answered).toBeNull();
+			}));
+			expect((await send({ plan: PLAN_W, question: replacement, answer: "yes" })).status).toBe(json ? 200 : 303);
+			expect(inboxRecords().map(r => r.question)).toEqual([QUESTION, replacement]);
+			expect(questionRows(CFG)[0]!.answered?.answer).toBe("yes");
+		} finally {
+			writeFileSync(PLAN_W, PLAN_TEXT("open", true));
+		}
+	});
+
+	test(`empty local plan or answer is refused (${json ? "JSON" : "HTML"})`, async () => {
+		const svc = ui();
+		await Promise.all([{ plan: PLAN_W, question: QUESTION, answer: " " }, { plan: "", question: QUESTION, answer: "yes" }].map(async body => {
+			expect((await raw(svc, "POST", "/answer", {
+				origin: `http://${OWN_IP}:${svc.port}`, accept: json ? "application/json" : "text/html", body,
+			})).status).toBe(400);
+			expect(inboxRecords()).toEqual([]);
+		}));
+	});
+}
+
+test("questionRows uses only the newest valid answer and exact current question", () => {
+	try {
+		appendFileSync(inboxPath(CFG.paths), `${rec("yes")}\nnot json\n`);
+		expect(questionRows(CFG)[0]!.answered?.answer).toBe("yes");
+		writeFileSync(PLAN_W, PLAN_TEXT("open", true).replace(QUESTION, "a new ask?"));
+		expect(questionRows(CFG)[0]!.answered).toBeNull();
+		writeFileSync(PLAN_W, PLAN_TEXT("open", true));
+		for (const question of ["(already cleared)", undefined, "a different ask"]) {
+			writeFileSync(inboxPath(CFG.paths), `${rec("yes")}\n${JSON.stringify({ plan: PLAN_W, question, answer: "newest", ts: nowSec() })}\n`);
+			expect(questionRows(CFG)[0]!.answered).toBeNull();
+		}
+	} finally {
+		writeFileSync(PLAN_W, PLAN_TEXT("open", true));
+	}
+});
+
+test("questionRows ranks unanswered then direct file impact, keeps duplicate titles and stable ties", () => {
+	const files = ["small", "large", "tie", "one", "two", "three", "four", "five"].map(name => join(TOY, `docs/plans/impact-${name}.md`));
+	const [small, large, tie, one, two, three, four, five] = files as [string, string, string, string, string, string, string, string];
+	try {
+		for (const f of [small, large, tie]) writeFileSync(f, PLAN_TEXT("open", true));
+		for (const [file, target] of [[one, small], [two, large], [three, large], [four, tie], [five, tie]] as const) {
+			writeFileSync(file, PLAN_TEXT("open", false, target) + `\nWaits on: ${target}\n`);
+		}
+		writeFileSync(INDEX, files.join("\n") + "\n");
+		expect(questionRows(CFG).map(r => [r.plan, r.unblocks.length])).toEqual([[large, 2], [tie, 2], [small, 1]]);
+		expect(questionRows(CFG)[0]!.unblocks).toEqual(["Toy plan", "Toy plan"]);
+		appendFileSync(inboxPath(CFG.paths), `${JSON.stringify({ plan: large, question: QUESTION, answer: "yes", ts: nowSec() })}\n`);
+		expect(questionRows(CFG).map(r => r.plan)).toEqual([tie, small, large]);
+	} finally {
+		writeFileSync(INDEX, `${PLAN_W}\n${PLAN_D}\n`);
+		for (const file of files) rmSync(file, { force: true });
+	}
+});
+
 test("an answer to a plan whose WAITING Main cleared still reaches Main, marked already cleared (P8b)", async () => {
 	const svc = ui();
 	try {
 		writeFileSync(PLAN_W, PLAN_TEXT("open", false)); // Main removed the WAITING line after the page was rendered
-		const res = await post(svc, "/answer", { plan: PLAN_W, answer: "yes" });
+		const res = await post(svc, "/answer", { plan: PLAN_W, question: QUESTION, answer: "yes" });
 		expect(res.status).toBe(200);
 		expect(res.headers.get("content-type")).toContain("text/html");
 		expect(await res.text()).toContain("Already handled — Main cleared this question before your answer; your answer was still passed on.");
@@ -552,9 +624,9 @@ test("a second press of the same answer within 10 s appends nothing (P8c)", asyn
 	try {
 		process.env.NEURASTREAM_NOW = String(now);
 		const svc = ui();
-		expect((await post(svc, "/answer", { plan: PLAN_W, answer: "yes" })).status).toBe(303);
+		expect((await post(svc, "/answer", { plan: PLAN_W, question: QUESTION, answer: "yes" })).status).toBe(303);
 		process.env.NEURASTREAM_NOW = String(now + 2);
-		const again = await post(svc, "/answer", { plan: PLAN_W, answer: " yes " });
+		const again = await post(svc, "/answer", { plan: PLAN_W, question: QUESTION, answer: " yes " });
 		expect(again.status).toBe(303);
 		expect(again.headers.get("location")).toBe("/?sent=answer");
 		expect(inboxRecords().length).toBe(1);
@@ -570,9 +642,9 @@ test("the same answer after 10 s is appended again (P8c)", async () => {
 	try {
 		process.env.NEURASTREAM_NOW = String(now);
 		const svc = ui();
-		await post(svc, "/answer", { plan: PLAN_W, answer: "yes" });
+		await post(svc, "/answer", { plan: PLAN_W, question: QUESTION, answer: "yes" });
 		process.env.NEURASTREAM_NOW = String(now + 11);
-		expect((await post(svc, "/answer", { plan: PLAN_W, answer: "yes" })).status).toBe(303);
+		expect((await post(svc, "/answer", { plan: PLAN_W, question: QUESTION, answer: "yes" })).status).toBe(303);
 		expect(inboxRecords().length).toBe(2);
 	} finally {
 		if (saved === undefined) delete process.env.NEURASTREAM_NOW;
@@ -586,7 +658,7 @@ test("the same text for another plan is appended (P8c)", async () => {
 	try {
 		process.env.NEURASTREAM_NOW = String(now);
 		const svc = ui();
-		await post(svc, "/answer", { plan: PLAN_W, answer: "yes" });
+		await post(svc, "/answer", { plan: PLAN_W, question: QUESTION, answer: "yes" });
 		process.env.NEURASTREAM_NOW = String(now + 2);
 		expect((await post(svc, "/answer", { plan: PLAN_D, answer: "yes" })).status).toBe(200);
 		const recs = inboxRecords();
@@ -604,9 +676,9 @@ test("a different text for the same plan is appended (P8c)", async () => {
 	try {
 		process.env.NEURASTREAM_NOW = String(now);
 		const svc = ui();
-		await post(svc, "/answer", { plan: PLAN_W, answer: "yes" });
+		await post(svc, "/answer", { plan: PLAN_W, question: QUESTION, answer: "yes" });
 		process.env.NEURASTREAM_NOW = String(now + 2);
-		expect((await post(svc, "/answer", { plan: PLAN_W, answer: "no" })).status).toBe(303);
+		expect((await post(svc, "/answer", { plan: PLAN_W, question: QUESTION, answer: "no" })).status).toBe(303);
 		const recs = inboxRecords();
 		expect(recs.length).toBe(2);
 		expect(recs.map(r => r.answer)).toEqual(["yes", "no"]);
@@ -1097,7 +1169,7 @@ test("the CSP header nonce equals the inline script nonce, and there is no meta 
 
 test("POST /answer redirects to the one-time receipt", async () => {
 	const svc = ui();
-	const res = await post(svc, "/answer", { plan: PLAN_W, answer: "yes" });
+	const res = await post(svc, "/answer", { plan: PLAN_W, question: QUESTION, answer: "yes" });
 	expect(res.status).toBe(303);
 	expect(res.headers.get("location")).toBe("/?sent=answer");
 });
@@ -1683,7 +1755,7 @@ test("a plain form /reorder still answers 303 and its location keeps the posted 
 
 test("answer, unlock and lock redirects keep the posted tab; an unknown tab falls back to now (P11)", async () => {
 	const svc = ui();
-	const answer = await post(svc, "/answer", { plan: PLAN_W, answer: "yes", tab: "queue" });
+	const answer = await post(svc, "/answer", { plan: PLAN_W, question: QUESTION, answer: "yes", tab: "queue" });
 	expect(answer.status).toBe(303);
 	expect(answer.headers.get("location")).toBe("/?tab=queue&sent=answer");
 	const unlock = await post(svc, "/unlock", { minutes: "15", tab: "agents" });
@@ -1692,7 +1764,7 @@ test("answer, unlock and lock redirects keep the posted tab; an unknown tab fall
 	expect(lock.headers.get("location")).toBe("/?tab=spend&sent=lock");
 	const tier = await post(svc, "/tier", { tier: "full", tab: "queue" });
 	expect(tier.headers.get("location")).toBe("/?tab=queue&sent=tier&tier=full");
-	const unknown = await post(svc, "/answer", { plan: PLAN_W, answer: "no", tab: "bogus" });
+	const unknown = await post(svc, "/answer", { plan: PLAN_W, question: QUESTION, answer: "no", tab: "bogus" });
 	expect(unknown.headers.get("location")).toBe("/?sent=answer");
 });
 
@@ -1837,7 +1909,7 @@ test("a 13 h old message is swept by a GET; an 11 h old one stays and shows (P13
 
 test("POST /answer JSON: ok, stale and error replies (P11b)", async () => {
 	const svc = ui();
-	const ok = await raw(svc, "POST", "/answer", { accept: "application/json", origin: `http://${OWN_IP}:${svc.port}`, body: { plan: PLAN_W, answer: "yes" } });
+	const ok = await raw(svc, "POST", "/answer", { accept: "application/json", origin: `http://${OWN_IP}:${svc.port}`, body: { plan: PLAN_W, question: QUESTION, answer: "yes" } });
 	expect(ok.status).toBe(200);
 	const okBody = (await ok.json()) as Record<string, unknown>;
 	expect(okBody).toMatchObject({ ok: true, sent: "answer" });
@@ -1846,7 +1918,7 @@ test("POST /answer JSON: ok, stale and error replies (P11b)", async () => {
 	// a stale answer (P8b) shows its text in place
 	try {
 		writeFileSync(PLAN_W, PLAN_TEXT("open", false));
-		const stale = await raw(svc, "POST", "/answer", { accept: "application/json", origin: `http://${OWN_IP}:${svc.port}`, body: { plan: PLAN_W, answer_text: "do it now" } });
+		const stale = await raw(svc, "POST", "/answer", { accept: "application/json", origin: `http://${OWN_IP}:${svc.port}`, body: { plan: PLAN_W, question: QUESTION, answer_text: "do it now" } });
 		expect(stale.status).toBe(200);
 		const staleBody = (await stale.json()) as Record<string, unknown>;
 		expect(staleBody).toMatchObject({ ok: true, sent: "stale" });
