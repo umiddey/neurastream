@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.80
+
+### Added
+
+- Guard decisions (#159): tuned rule outcomes are traced, every refusal maps through one table, and `neurastream rules explain` says why a rule fired.
+- Routine compliance (#160): `main-start` runs the machine and WIP checks itself, and a spawn reads the incident store once.
+- Quota economics (#161): provider capacity observations; usage, charges and fees are kept apart; the tightest quota window is shown as advice.
+
+### Fixed
+
+- Incidents (#162): a resolved incident reported again with the same evidence no longer opens a new id. Example: a block-loop over an unchanged 60-minute window was re-raised as a fresh incident after every dismiss, blocking every spawn.
+
 ## 0.3.79
 
 ### Fixed
