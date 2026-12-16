@@ -34,7 +34,7 @@ import type { CommandRunner } from "./mr-sweep.ts";
 import type { ReleaseTag } from "./results.ts";
 import { levelFor, readLevels, writeLevels, type Level, type RuleLevels } from "./rule-levels.ts";
 import { decideStep, nextBar, scoreGuards, scoreKinds, TUNER } from "./rule-tuning.ts";
-import type { WorkerStall } from "./worker-intervention.ts";
+import type { StallAdvice, WorkerStall } from "./worker-intervention.ts";
 
 /** One failed user unit, as the lister reports it. */
 export interface FailedUnit {
@@ -343,19 +343,28 @@ function beatProblems(cfg: Config, beats: Record<string, Heartbeat>, now: number
 	return out;
 }
 
+/** The one recommendation text per advice kind (P2): what Main should do, with no raw tool content. */
+function stallAdviceText(advice: StallAdvice): string {
+	if (advice === "missing-context") return "give it the missing context or files, then let it continue";
+	if (advice === "too-broad") return "split the phase smaller or point it at the exact files";
+	if (advice === "diagnostic-review") return "stop and diagnose the repeated failure before more calls";
+	return "reassign the phase to another worker";
+}
+
 /** (d) stalled workers (worker-intervention P1/P2): one watch problem per stalled attempt; absent from a later pass (progress or exit) closes it via recovery. Counts only, never raw tool content. */
 function stallProblems(stalls: WorkerStall[], now: number): WatchProblem[] {
 	const at = new Date(now * 1000).toISOString();
 	return stalls.map(s => {
 		const counts = `${s.bad} bad calls in last ${s.windowCalls}, ${s.failures} failures, ${s.refusals} refusals, ${s.calls}/${s.cap} calls (${s.remaining} left)`;
+		const advice = `${s.advice}: ${stallAdviceText(s.advice)}`;
 		return {
 			fingerprint: `watch:worker-stall:${s.attempt}`,
 			kind: "worker-stall",
 			job: s.agent,
 			at,
-			line: counts,
-			summary: `${s.agent} stalled: ${counts}`,
-			evidence: `${counts}; advice ${s.advice}; attempt ${s.attempt}${s.plan ? `; plan ${s.plan}` : ""}`,
+			line: `${counts}; ${advice}`,
+			summary: `${s.agent} stalled (${s.advice}): ${counts} — ${stallAdviceText(s.advice)}`,
+			evidence: `${counts}; ${advice}; attempt ${s.attempt}${s.plan ? `; plan ${s.plan}` : ""}`,
 		};
 	});
 }

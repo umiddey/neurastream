@@ -18,6 +18,7 @@ import { releaseVerdicts, watchDoctorLine, watchHealth, watchOnce, watchUnitPath
 import type { CommandRunner } from "../src/core/mr-sweep.ts";
 import { registryTags, type ReleaseTag } from "../src/core/results.ts";
 import { appendMetric, readMetricEvents } from "../src/core/metrics.ts";
+import type { StallAdvice, WorkerStall } from "../src/core/worker-intervention.ts";
 
 const DIRS: string[] = [];
 afterAll(() => { for (const d of DIRS) rmSync(d, { recursive: true, force: true }); });
@@ -156,6 +157,55 @@ test("a healthy system opens nothing", () => {
 	expect(report.closed).toHaveLength(0);
 	expect(report.detectors).toHaveLength(0);
 	expect(openIncidents(cfg)).toHaveLength(0);
+});
+
+function stallFixture(agent: string, attempt: string, advice: StallAdvice): WorkerStall {
+	return { agent, attempt, plan: "docs/plans/p.md", advice, calls: 40, cap: 100, remaining: 60, bad: 6, failures: 6, refusals: 0, byRule: { "repeat-read": 0, "repeat-fail": 5, "failed-edit": 0, "guard-repeat": 0, poll: 0 }, windowCalls: 40 };
+}
+function stallDeps(at: number, stalls: WorkerStall[]): WatchDeps {
+	return { ...deps(at), stalls: () => stalls };
+}
+
+test("worker stall (P2): one watch recommendation across repeated scans, cleared when progress returns", () => {
+	const cfg = tempCfg("stall");
+	healthy(cfg);
+	const stalls = [stallFixture("W1", "W1@1", "diagnostic-review")];
+	const first = watchOnce(cfg, stallDeps(nowSec(), stalls));
+	expect(first.opened).toHaveLength(1);
+	expect(first.opened[0]!.source).toBe("watch");
+	expect(first.opened[0]!.kind).toBe("worker-stall");
+	expect(first.opened[0]!.fingerprint).toBe("watch:worker-stall:W1@1");
+	expect(first.opened[0]!.summary).toContain("diagnostic-review");
+	expect(first.opened[0]!.summary).toContain("6 bad calls");
+	expect(first.opened[0]!.summary).toContain("diagnose the repeated failure");
+	const again = watchOnce(cfg, stallDeps(nowSec() + 60, stalls));
+	expect(again.opened).toHaveLength(0);
+	expect(again.deduped).toHaveLength(1);
+	expect(openIncidents(cfg)).toHaveLength(1);
+	expect(openIncidents(cfg)[0]!.count).toBe(2);
+	const cleared = watchOnce(cfg, stallDeps(nowSec() + 120, []));
+	expect(cleared.closed).toHaveLength(1);
+	expect(openIncidents(cfg)).toHaveLength(0);
+});
+
+test("worker stall (P2): a reused name's two attempts open two incidents", () => {
+	const cfg = tempCfg("stall-reused");
+	healthy(cfg);
+	const stalls = [stallFixture("W1", "W1@1", "missing-context"), stallFixture("W1", "W1@2", "too-broad")];
+	const report = watchOnce(cfg, stallDeps(nowSec(), stalls));
+	expect(report.opened).toHaveLength(2);
+	expect(new Set(openIncidents(cfg).map(i => i.fingerprint)).size).toBe(2);
+});
+
+test("worker stall (P2): two workers on one plan each get their own recommendation", () => {
+	const cfg = tempCfg("stall-two");
+	healthy(cfg);
+	const stalls = [stallFixture("W1", "W1@1", "reassignment"), stallFixture("W2", "W2@1", "missing-context")];
+	const report = watchOnce(cfg, stallDeps(nowSec(), stalls));
+	expect(report.opened).toHaveLength(2);
+	const byAgent = new Map(report.opened.map(i => [i.summary.split(" ")[0], i.summary]));
+	expect(byAgent.get("W1")).toContain("reassign the phase");
+	expect(byAgent.get("W2")).toContain("missing context");
 });
 
 // P4 (plan 20261027_1430): the doctor line. Not installed and never beaten: `watch: off, last run
