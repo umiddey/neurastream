@@ -9,6 +9,8 @@ import type { Config } from "../src/core/config.ts";
 import type { RunnerAgentInfo } from "../src/core/runner.ts";
 import { readPlanReviews, recordReviewSpawn } from "../src/core/guards/review.ts";
 import { readSweepPanes, recordSweepPane, removeSweepPane, SWEEP_ENDED_GRACE_MS, sweepDoneSpawns, sweepPanesFile, type SweepSeams } from "../src/core/spawn-panes.ts";
+import { appendRunRow } from "../src/core/oc-run.ts";
+import { markRecoveryDispatched, readRecoveryReservations, reconcileRecovery, reserveRecovery, recoveryKey } from "../src/core/recovery.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "ns-spawn-panes-"));
 afterAll(() => rmSync(TMP, { recursive: true, force: true }));
@@ -365,4 +367,66 @@ test("a review spawn whose pane vanishes traces wrote no verdict with plan path 
 	const closedLine = afterClosed.split("\n").find((l) => l.includes("rev-listed"));
 	expect(closedLine).toContain("closed with no Progress entry");
 	expect(closedLine).not.toContain("wrote no verdict");
+});
+
+function recoverySandbox(enabled: boolean) {
+	const s = sandbox();
+	Object.assign(s.cfg, { spawn: { recovery_enabled: enabled } });
+	return s;
+}
+const RES = { agent: "impl", rootRun: 100, plan: "/tmp/plan.md", phase: "P1", claimMain: "main-a", revision: "abc123", remainingCalls: 40, remainingMs: 600000, now: 1000 };
+test("recovery reserve: disabled refuses, unknown budget refuses", () => {
+	const off = recoverySandbox(false);
+	expect(reserveRecovery(off.cfg, RES).ok).toBe(false);
+	const on = recoverySandbox(true);
+	expect(reserveRecovery(on.cfg, { ...RES, remainingCalls: null }).ok).toBe(false);
+	expect(reserveRecovery(on.cfg, { ...RES, remainingMs: null }).ok).toBe(false);
+	expect(reserveRecovery(on.cfg, { ...RES, remainingCalls: 0 }).ok).toBe(false);
+	expect(reserveRecovery(on.cfg, { ...RES, revision: "" }).ok).toBe(false);
+});
+test("recovery reserve: binds root plan phase claim revision, one attempt charged", () => {
+	const { cfg } = recoverySandbox(true);
+	const r = reserveRecovery(cfg, RES);
+	expect(r.ok).toBe(true);
+	if (r.ok) {
+		expect(r.reservation).toMatchObject({ key: "impl@100", rootRun: 100, plan: "/tmp/plan.md", phase: "P1", claimMain: "main-a", revision: "abc123", remainingCalls: 40, remainingMs: 600000, attempts: 1, state: "reserved" });
+	}
+});
+test("recovery reserve: two Mains racing, second refused; duplicate wake same Main not recharged", () => {
+	const { cfg } = recoverySandbox(true);
+	expect(reserveRecovery(cfg, RES).ok).toBe(true);
+	const rival = reserveRecovery(cfg, { ...RES, claimMain: "main-b" });
+	expect(rival.ok).toBe(false);
+	const dup = reserveRecovery(cfg, RES);
+	expect(dup.ok).toBe(true);
+	if (dup.ok) {
+		expect(dup.duplicate).toBe(true);
+		expect(dup.reservation.attempts).toBe(1);
+	}
+	expect(readRecoveryReservations(cfg)[recoveryKey("impl", 100)]?.attempts).toBe(1);
+});
+test("recovery: failed launch spends allowance, dispatched cannot reserve again", () => {
+	const { cfg } = recoverySandbox(true);
+	expect(reserveRecovery(cfg, RES).ok).toBe(true);
+	expect(markRecoveryDispatched(cfg, recoveryKey("impl", 100), 200, "impl2", 1001)).toBe(true);
+	expect(reserveRecovery(cfg, RES).ok).toBe(false);
+});
+test("recovery reconcile: interruption before dispatch is ambiguous and not re-reservable", () => {
+	const { cfg } = recoverySandbox(true);
+	expect(reserveRecovery(cfg, RES).ok).toBe(true);
+	const rec = reconcileRecovery(cfg, 2000);
+	expect(rec.ambiguous).toEqual(["impl@100"]);
+	expect(readRecoveryReservations(cfg)["impl@100"]?.state).toBe("ambiguous");
+	expect(reserveRecovery(cfg, RES).ok).toBe(false);
+});
+test("recovery reconcile: interruption after dispatch binds from run row lineage", () => {
+	const { cfg } = recoverySandbox(true);
+	expect(reserveRecovery(cfg, RES).ok).toBe(true);
+	appendRunRow(cfg, { agent: "impl2", model: "m", plan: "/tmp/plan.md", cwd: "/tmp", start: 200, recoveryRoot: 100, attempt: 1 });
+	const rec = reconcileRecovery(cfg, 2000);
+	expect(rec.dispatched).toEqual(["impl@100"]);
+	const bound = readRecoveryReservations(cfg)["impl@100"];
+	expect(bound?.state).toBe("dispatched");
+	expect(bound?.replacementRun).toBe(200);
+	expect(bound?.replacementName).toBe("impl2");
 });

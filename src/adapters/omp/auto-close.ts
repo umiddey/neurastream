@@ -12,7 +12,8 @@ import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync } from "no
 import { join } from "node:path";
 import type { Config } from "../../core/config.ts";
 import * as q from "../../core/queue/lib.ts";
-import { readSweepPanes, stuckHelperWakes, type HelperBusyCheck, type PaneWakeState } from "../../core/spawn-panes.ts";
+import { readSweepPanes, recoveryDecision, stuckHelperWakes, type HelperBusyCheck, type PaneWakeState, type RecoveryDecision } from "../../core/spawn-panes.ts";
+import { gatherRecoveryEvidence, type GatheredRecovery } from "../../core/recovery.ts";
 import type { RunnerAgentInfo } from "../../core/runner.ts";
 import { getRunner } from "../../runners/index.ts";
 import { defaultListLivePanes, type LivePaneInfo } from "../hook-bridge.ts";
@@ -160,10 +161,26 @@ export async function wakeStuckHelpers(
 ): Promise<void> {
 	try {
 		const panes = readSweepPanes(cfg);
-		const { wakes, next } = await stuckHelperWakes(panes, Object.fromEntries(states), list, busy);
+		const gathered: { [k: string]: GatheredRecovery } = {};
+		const recovery = (wake: { paneId: string; name: string; state: PaneWakeState }): RecoveryDecision => {
+			try {
+				const entry = panes[wake.paneId];
+				if (!entry || entry.run === undefined) return recoveryDecision({ state: wake.state, terminalFailure: null, assignmentOpen: null, assignmentUnchanged: null, ownership: "unknown", briefIntact: null, worktreeClean: null });
+				const g = gatherRecoveryEvidence(cfg, wake.name, entry.run, { state: wake.state });
+				gathered[wake.paneId] = g;
+				return recoveryDecision(g.evidence);
+			} catch {
+				return recoveryDecision({ state: wake.state, terminalFailure: null, assignmentOpen: null, assignmentUnchanged: null, ownership: "unknown", briefIntact: null, worktreeClean: null });
+			}
+		};
+		const { wakes, next } = await stuckHelperWakes(panes, Object.fromEntries(states), list, busy, recovery);
 		states.clear();
 		for (const [paneId, state] of Object.entries(next)) states.set(paneId, state);
-		for (const w of wakes) pi.sendUserMessage(w.text);
+		for (const w of wakes) {
+			const g = gathered[w.paneId];
+			const extra = w.recovery?.eligible ? (g ? "; to retry, re-run your original spawn with the same brief plus --recover-root " + String(g.rootRow?.["start"]) + " (profile " + (g.profile || w.name) + ", plan " + (g.plan || "?") + (g.phase ? ", phase " + g.phase : "") + "); the spawn path rechecks eligibility and reserves before dispatch" : "") : "";
+			pi.sendUserMessage(w.text + extra);
+		}
 		if (wakes.length > 0) log(cfg.paths.guard_log, `wake: ${wakes.map((w) => `${w.name} is ${w.state}`).join("; ")}`);
 	} catch (err) {
 		log(cfg.paths.guard_log, `wake: failed: ${err}`);

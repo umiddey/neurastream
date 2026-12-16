@@ -15,7 +15,22 @@ function isIdent(s: string): boolean {
  * Appends an open run row under the log lock, retaining the caller's pre-launch start
  * as both the row key and explicit launch evidence. Returns that unchanged start for sweeps.
  */
-export function appendRunRow(cfg: Config, row: { agent: string; model: string; plan: string; cwd: string; start: number; phase?: string; role?: string }): number {
+export function ocRunsLog(cfg: Config): string {
+	return join(cfg.paths.score_state, "oc-runs.jsonl");
+}
+
+/** One parsed oc-runs row. */
+export interface OcRunRow { [k: string]: unknown }
+/** Every oc-runs row that parses, in file order. Recovery reconciliation reads these; no lock (callers that need one hold the log lock). */
+export function readRunRows(cfg: Config): OcRunRow[] {
+	try {
+		return readFileSync(ocRunsLog(cfg), "utf8").split("\n").filter(l => l.trim()).flatMap(l => {
+			try { return [JSON.parse(l) as OcRunRow]; } catch { return []; }
+		});
+	} catch { return []; }
+}
+
+export function appendRunRow(cfg: Config, row: { agent: string; model: string; plan: string; cwd: string; start: number; phase?: string; role?: string; recoveryRoot?: number; attempt?: number; profile?: string; briefHash?: string; revision?: string; callBudget?: number; timeoutMs?: number }): number {
 	const log = join(cfg.paths.score_state, "oc-runs.jsonl");
 	mkdirSync(dirname(log), { recursive: true });
 	return withFileLock(`${log}.lock`, () => {
@@ -29,6 +44,13 @@ export function appendRunRow(cfg: Config, row: { agent: string; model: string; p
 			launchStart: new PyFloat(start),
 			...(row.phase ? { phase: row.phase } : {}),
 			...(row.role ? { role: row.role } : {}),
+		...(row.recoveryRoot !== undefined ? { recoveryRoot: row.recoveryRoot } : {}),
+		...(row.attempt !== undefined ? { attempt: row.attempt } : {}),
+		...(row.profile ? { profile: row.profile } : {}),
+		...(row.briefHash ? { briefHash: row.briefHash } : {}),
+		...(row.revision ? { revision: row.revision } : {}),
+		...(row.callBudget !== undefined ? { callBudget: row.callBudget } : {}),
+		...(row.timeoutMs !== undefined ? { timeoutMs: row.timeoutMs } : {}),
 		};
 		appendFileSync(log, `${pyDumps(rec)}\n`);
 		return start;
@@ -108,17 +130,13 @@ export async function ocRun(args: string[], cfg: Config): Promise<number> {
 		const child = spawn(cmd[0]!, cmd.slice(1), { env, stdio: ["inherit", "pipe", "pipe"] });
 		const dec = new TextDecoder("utf-8", { fatal: false });
 		let pending = "";
-		const pushLine = (line: string) => {
-			tail.push(line);
-			while (tail.length > cfg.oc.tail_lines) tail.shift();
-		};
 		const pushText = (s: string) => {
 			if (!s) return;
 			process.stdout.write(s);
 			pending += s;
 			const parts = pending.split("\n");
 			pending = parts.pop() ?? "";
-			for (const part of parts) pushLine(`${part}\n`);
+			for (const part of parts) { tail.push(`${part}\n`); while (tail.length > cfg.oc.tail_lines) tail.shift(); }
 		};
 		const onData = (buf: Buffer) => pushText(dec.decode(buf, { stream: true }));
 		let exitCode = 1;
@@ -128,7 +146,7 @@ export async function ocRun(args: string[], cfg: Config): Promise<number> {
 		const finish = () => {
 			if (!closed || !outEnded || !errEnded) return;
 			pushText(dec.decode());
-			if (pending) pushLine(pending);
+			if (pending) { tail.push(pending); while (tail.length > cfg.oc.tail_lines) tail.shift(); }
 			resolve(exitCode);
 		};
 		child.stdout?.on("data", onData);

@@ -15,7 +15,7 @@ import { isOwnerProse, recordOwnerMessage } from "../src/core/guards/state.ts";
 import { ownerMessagesFile } from "../src/core/incidents.ts";
 import { ownerLogFile } from "../src/core/owner-log.ts";
 import { cancelPendingPath } from "../src/core/queue/lib.ts";
-import { stuckHelperWakes, type PaneWakeState, type SweepPaneEntry } from "../src/core/spawn-panes.ts";
+import { recoveryDecision, stuckHelperWakes, type PaneWakeState, type RecoveryEvidence, type SweepPaneEntry } from "../src/core/spawn-panes.ts";
 import { ownerText } from "../src/core/rollover.ts";
 import type { AgentLifecycleState, AgentRunner, RunnerAgentInfo } from "../src/core/runner.ts";
 
@@ -125,6 +125,39 @@ test("a failed list() propagates to the caller", async () => {
 	await expect(stuckHelperWakes({ p1: pane("impl") }, {}, boom)).rejects.toThrow("runner down");
 });
 
+const EV: RecoveryEvidence = { state: "gone", terminalFailure: true, assignmentOpen: true, assignmentUnchanged: true, ownership: "confirmed", briefIntact: true, worktreeClean: true, expectedRevision: "abc", actualRevision: "abc" };
+test("recovery: eligible base case", () => {
+	expect(recoveryDecision(EV)).toMatchObject({ eligible: true, disposition: "eligible" });
+});
+test("recovery: ambiguous completed blocked background suppress", () => {
+	expect(recoveryDecision({ ...EV, state: "unknown" }).eligible).toBe(false);
+	expect(recoveryDecision({ ...EV, state: "working" }).eligible).toBe(false);
+	expect(recoveryDecision({ ...EV, state: "blocked" }).eligible).toBe(false);
+	expect(recoveryDecision({ ...EV, terminalFailure: false }).eligible).toBe(false);
+	expect(recoveryDecision({ ...EV, terminalFailure: null }).eligible).toBe(false);
+	expect(recoveryDecision({ ...EV, backgroundBusy: true }).eligible).toBe(false);
+	expect(recoveryDecision({ ...EV, newProgress: true }).eligible).toBe(false);
+	expect(recoveryDecision({ ...EV, ownerInput: true }).eligible).toBe(false);
+	expect(recoveryDecision({ ...EV, liveReplacement: true }).eligible).toBe(false);
+});
+test("recovery: lost claim dirty revision changed suppress", () => {
+	expect(recoveryDecision({ ...EV, claimStale: true }).disposition).toBe("suppress");
+	expect(recoveryDecision({ ...EV, ownership: "unknown" }).eligible).toBe(false);
+	expect(recoveryDecision({ ...EV, worktreeClean: false }).eligible).toBe(false);
+	expect(recoveryDecision({ ...EV, actualRevision: "xyz" }).eligible).toBe(false);
+	expect(recoveryDecision({ ...EV, assignmentUnchanged: false }).eligible).toBe(false);
+	expect(recoveryDecision({ ...EV, briefIntact: false }).eligible).toBe(false);
+});
+test("recovery: rate limit defers", () => {
+	expect(recoveryDecision({ ...EV, rateLimited: true }).disposition).toBe("defer");
+	expect(recoveryDecision({ ...EV, resourcePressure: true }).disposition).toBe("defer");
+});
+test("recovery: eligible verdict appended to wake only via callback", async () => {
+	const r = await stuckHelperWakes({ p1: pane("impl") }, {}, list([row("p2", "x", "working")]), undefined, () => recoveryDecision(EV));
+	expect(r.wakes[0]?.text).toContain("bounded recovery eligible");
+	const plain = await stuckHelperWakes({ p1: pane("impl") }, {}, list([row("p2", "x", "working")]));
+	expect(plain.wakes[0]?.text).not.toContain("bounded recovery");
+});
 // ---- trust boundary: the wake text is a machine continuation, never owner prose ----
 
 /** A clean sandbox config: queue state and HOME under TMP, no live path reachable. */

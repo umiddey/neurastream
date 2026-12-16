@@ -33,6 +33,8 @@ export interface Config {
 		profiles: Record<string, SpawnProfileConfig>;
 		/** Minutes after a helper's last activity that Main's resume paths refuse it: past the window its prompt cache is cold and a resume re-bills the whole context. 0 refuses every measurable resume. */
 		cache_window_min: number;
+		/** Bounded recovery (plan 20261213_0404): true lets an eligible wake reserve one replacement; absent/false = advice only. */
+		recovery_enabled?: boolean;
 		/** Per-provider overrides of cache_window_min, keyed by provider slug (the provider half of a run's model pin). */
 		cache_window_by_provider: Record<string, number>;
 		/** Shell command prefixes that resume a harness session; Main may never run one. Defaults ship in templates/config.yml because they name harnesses. */
@@ -602,6 +604,9 @@ function checkSpawnConfig(spawn: Config["spawn"]): void {
 	if (typeof spawn.cache_window_min !== "number" || !Number.isInteger(spawn.cache_window_min) || spawn.cache_window_min < 0) {
 		throw new ConfigError("spawn.cache_window_min must be an integer >= 0");
 	}
+	if (spawn.recovery_enabled !== undefined) { if (typeof spawn.recovery_enabled !== "boolean") {
+		throw new ConfigError("spawn.recovery_enabled must be a boolean");
+	} }
 	if (!isObj(spawn.cache_window_by_provider)) {
 		throw new ConfigError("spawn.cache_window_by_provider must be an object");
 	}

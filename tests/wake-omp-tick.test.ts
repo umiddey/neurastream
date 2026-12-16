@@ -9,6 +9,7 @@
 // fake runner list without a live `herdr`.
 
 import { afterAll, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,6 +24,9 @@ import { ownerAnswerSteer } from "../src/core/notify.ts";
 import { ownerText } from "../src/core/rollover.ts";
 import type { AgentLifecycleState, RunnerAgentInfo } from "../src/core/runner.ts";
 import { recordSweepPane, type PaneWakeState } from "../src/core/spawn-panes.ts";
+import { appendRunRow, endRunRow } from "../src/core/oc-run.ts";
+import { briefHashOf } from "../src/core/recovery.ts";
+import { fileClaimStore } from "../src/core/claims.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "wake-omp-tick-"));
 const HOME = join(TMP, "home");
@@ -202,4 +206,25 @@ test("mainDetectors sees no prompt from a wake text, so no D4 owner-correction i
 	};
 	mainDetectors(cfg, seam, { prompt });
 	expect(openIncidentList(cfg)).toEqual([]);
+});
+
+test("bounded recovery: a failed helper on a claimed clean tree wakes with the retry pointer", async () => {
+	const cfg = freshSandbox();
+	const repo = join(TMP, "rec-repo");
+	mkdirSync(join(repo, "docs/plans"), { recursive: true });
+	const plan = join(repo, "docs/plans/p.md");
+	writeFileSync(plan, "# P\n\n## Progress\nStatus: open\n");
+	spawnSync("git", ["init", "-q"], { cwd: repo });
+	spawnSync("git", ["add", "-A"], { cwd: repo });
+	spawnSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"], { cwd: repo });
+	const head = spawnSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+	writeFileSync(join(QUEUE, "staffing.json"), JSON.stringify({ [plan]: { names: ["impl"], at: 1 } }));
+	fileClaimStore(QUEUE, () => nowSec(), cfg.queue.claim_ttl_min).claim(plan, "main-a");
+	const start = appendRunRow(cfg, { agent: "impl", model: "m", plan, cwd: repo, start: 555, profile: "worker", briefHash: briefHashOf("brief"), revision: head, callBudget: 40, timeoutMs: 600000 });
+	endRunRow(cfg, "impl", start, { exit: 1, final: false, tail: "boom" });
+	recordSweepPane(cfg, "p9", "impl", 1, start);
+	const sent: string[] = [];
+	await wakeStuckHelpers(fakePi(sent), cfg, list([row("p2", "other", "working")]), new Map());
+	expect(sent[0]).toContain("bounded recovery eligible");
+	expect(sent[0]).toContain("--recover-root 555");
 });

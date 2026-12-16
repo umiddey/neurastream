@@ -17,6 +17,7 @@ import {
 	planIncident,
 	readIncidents,
 } from "../src/core/incidents.ts";
+import { escalateRecovery } from "../src/core/recovery.ts";
 
 const REPO = dirname(dirname(import.meta.path));
 const TMP = mkdtempSync(join(tmpdir(), "nsar-incidents-"));
@@ -242,7 +243,8 @@ addIncident(cfg, { source: "main", kind: "race", summary: "concurrent-bug-${idx}
 `;
 		return Bun.spawn(["bun", "-e", script], { stdout: "pipe", stderr: "pipe" });
 	});
-	for (const p of procs) expect(await p.exited).toBe(0);
+	const exits = await Promise.all(procs.map(p => p.exited));
+	for (const e of exits) expect(e).toBe(0);
 
 	const raceIncidents = readIncidents(cfg).filter(i => i.kind === "race");
 	expect(raceIncidents).toHaveLength(8);
@@ -250,4 +252,13 @@ addIncident(cfg, { source: "main", kind: "race", summary: "concurrent-bug-${idx}
 	expect(uniqueIds.size).toBe(8);
 	const summaries = new Set(raceIncidents.map(i => i.summary));
 	for (let i = 0; i < 8; i++) expect(summaries.has(`concurrent-bug-${i}`)).toBe(true);
+});
+
+test("bounded recovery escalation dedupes by fingerprint", () => {
+	escalateRecovery(cfg, "exhausted", "impl@999", "attempt spent");
+	escalateRecovery(cfg, "exhausted", "impl@999", "attempt spent again");
+	const hits = openIncidents(cfg).filter(i => i.kind === "bounded-recovery-exhausted");
+	expect(hits).toHaveLength(1);
+	expect(hits[0]?.fingerprint).toBe("bounded-recovery:exhausted:impl@999");
+	expect(hits[0]?.count).toBe(2);
 });

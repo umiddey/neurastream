@@ -9,17 +9,18 @@ import { nowSec } from "../core/clock.ts";
 import { canonicalPlan } from "../core/episodes.ts";
 import { ConfigError, loadConfig, type Config } from "../core/config.ts";
 import { appendRunRow, endRunRow } from "../core/oc-run.ts";
-import { checkSpawn, reviewSpawnEnd } from "../core/guards.ts";
+import { briefHashOf, escalateRecovery, gatherRecoveryEvidence, gitRevisionClean, markRecoveryDispatched, recoveryKey, reserveRecovery } from "../core/recovery.ts";
+import { briefBudget, checkSpawn, reviewSpawnEnd } from "../core/guards.ts";
 import { defaultRunner } from "../core/mr-sweep.ts";
 import { agentProvider, agentRole, isKeySpentText, reachableAgentsForRole, recordOut, resetEpochFromText, SPENT_UNTIL } from "../core/provider-state.ts";
 import { readIndex } from "../core/queue/lib.ts";
 import { rateLimited } from "../core/rate-limit.ts";
-import { recordSweepPane, removeSweepPane, sweepDoneSpawns } from "../core/spawn-panes.ts";
+import { recoveryDecision, recordSweepPane, removeSweepPane, sweepDoneSpawns } from "../core/spawn-panes.ts";
 import { buildSubagentEnv, resolveSpawnProfile, type AgentLifecycleState, type AgentRunner, type SpawnHandle, type SpawnProfile, type SpawnReadOptions, type SpawnSendResult } from "../core/runner.ts";
 import { getRunner, knownRunners } from "../runners/index.ts";
 
 export const SPAWN_USAGE = [
-	"usage: neurastream spawn --agent <profile> [--name <id>] [--plan <path>] [--phase <phase>] [--cwd <dir>] (--brief <text> | --brief-file <path>) [--no-wait] [--json]",
+	"usage: neurastream spawn --agent <profile> [--name <id>] [--plan <path>] [--phase <phase>] [--cwd <dir>] (--brief <text> | --brief-file <path>) [--recover-root RUNSTART] [--no-wait] [--json]",
 	"       neurastream spawn list [--runner <name>] [--json]",
 	"       neurastream spawn read <target> [--source <visible|recent|recent-unwrapped|detection>] [--lines <N>] [--runner <name>] [--json]",
 	"       neurastream spawn stop <pane_id> [--runner <name>] [--json]",
@@ -44,6 +45,7 @@ export interface SpawnDeps {
 
 interface ParsedLaunchArgs {
 	agent: string;
+	recoverRoot?: number;
 	name?: string;
 	plan?: string;
 	phase?: string;
@@ -111,6 +113,7 @@ function parseLaunchArgs(args: string[]): ParsedLaunchArgs | { error: string } {
 	let brief: string | undefined;
 	let briefFile: string | undefined;
 	let noWait = false;
+	let recoverRoot: number | undefined;
 	let json = false;
 
 	for (let i = 0; i < args.length; i++) {
@@ -123,7 +126,7 @@ function parseLaunchArgs(args: string[]): ParsedLaunchArgs | { error: string } {
 			json = true;
 			continue;
 		}
-		const matched = ["--agent", "--name", "--plan", "--phase", "--cwd", "--brief", "--brief-file"].find(
+		const matched = ["--agent", "--name", "--plan", "--phase", "--cwd", "--brief", "--brief-file", "--recover-root"].find(
 			(f) => arg === f || arg.startsWith(`${f}=`),
 		);
 		if (!matched) return { error: `unknown argument: ${arg}` };
@@ -152,13 +155,20 @@ function parseLaunchArgs(args: string[]): ParsedLaunchArgs | { error: string } {
 			case "--brief-file":
 				briefFile = taken.value;
 				break;
+			case "--recover-root": {
+				const n = Number(taken.value);
+				if (!Number.isInteger(n)) return { error: "--recover-root must be a non-negative integer run start" };
+				if (Math.sign(n) === -1) return { error: "--recover-root must be a non-negative integer run start" };
+				recoverRoot = n;
+				break;
+			}
 		}
 	}
 
 	if (!agent.trim()) return { error: "--agent <profile> is required" };
 	if (brief !== undefined && briefFile !== undefined) return { error: "pass either --brief or --brief-file, not both" };
 	if (brief === undefined && briefFile === undefined) return { error: "--brief <text> or --brief-file <path> is required" };
-	return { agent: agent.trim(), name, plan, phase, cwd, brief, briefFile, noWait, json };
+	return { agent: agent.trim(), name, plan, phase, cwd, brief, briefFile, noWait, json, ...(recoverRoot !== undefined ? { recoverRoot } : {}) };
 }
 
 function resolveRunnerName(args: string[], cfg: Config): { runnerName: string; rest: string[]; json: boolean } | { error: string } {
@@ -634,6 +644,38 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 	if (decision.inject) deps.err(decision.inject);
 
 	const planPath = inferPlanPath(parsed, brief, cfg);
+	let recoveryKeyValue: string | undefined;
+	let recoveryAttempt = 1;
+	if (parsed.recoverRoot !== undefined) {
+		const rootStart = parsed.recoverRoot;
+		const gathered = gatherRecoveryEvidence(cfg, initialAgentId, rootStart, { briefHash: briefHashOf(brief), plan: planPath, phase: parsed.phase, cwd });
+		const verdict = recoveryDecision(gathered.evidence);
+		const key = recoveryKey(initialAgentId, rootStart);
+		const tailText = typeof gathered.rootRow?.["tail"] === "string" ? gathered.rootRow["tail"] : "";
+		if (!verdict.eligible) {
+			if (gathered.evidence.ownership !== "confirmed") escalateRecovery(cfg, "ambiguous", key, verdict.reason);
+			if (/\bci\b|pipeline/i.test(tailText)) escalateRecovery(cfg, "ci", key, verdict.reason);
+			const reason = "bounded recovery refused: " + verdict.reason;
+			if (parsed.json) deps.out(JSON.stringify({ ok: false, allow: false, reason }));
+			else deps.err(reason);
+			return 2;
+		}
+		const rowCallBudget = gathered.rootRow?.["callBudget"];
+		const carriedCalls = typeof rowCallBudget === "number" ? rowCallBudget : briefBudget(brief);
+		const rowTimeoutMs = gathered.rootRow?.["timeoutMs"];
+		const carriedMs = typeof rowTimeoutMs === "number" ? rowTimeoutMs : cfg.spawn.timeout_ms;
+		const reserved = reserveRecovery(cfg, { agent: initialAgentId, rootRun: rootStart, plan: gathered.plan, phase: gathered.phase, claimMain: gathered.claimMain, revision: gathered.evidence.expectedRevision ?? "", remainingCalls: carriedCalls, remainingMs: carriedMs });
+		if (!reserved.ok) {
+			escalateRecovery(cfg, "exhausted", key, reserved.reason);
+			if (/\bci\b|pipeline/i.test(tailText)) escalateRecovery(cfg, "ci", key, reserved.reason);
+			const reason = "bounded recovery refused: " + reserved.reason;
+			if (parsed.json) deps.out(JSON.stringify({ ok: false, allow: false, reason }));
+			else deps.err(reason);
+			return 2;
+		}
+		recoveryKeyValue = reserved.reservation.key;
+		recoveryAttempt = reserved.reservation.attempts;
+	}
 	let currentAgent = parsed.agent;
 	let failoverFrom: string | undefined;
 
@@ -733,11 +775,26 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 					role: resolvedProfile.role,
 					start: launchStart!,
 					cwd,
+					profile: resolvedProfile.agent,
+					briefHash: briefHashOf(brief),
+					revision: gitRevisionClean(cwd).revision ?? undefined,
+					callBudget: briefBudget(brief) ?? undefined,
+					timeoutMs: resolvedProfile.timeoutMs,
+					...(parsed.recoverRoot !== undefined ? { recoveryRoot: parsed.recoverRoot, attempt: recoveryAttempt } : {}),
 				});
 			} catch {
 				// a failed ledger write must never fail the spawn
 			}
 
+			if (run !== undefined) {
+				if (recoveryKeyValue !== undefined) {
+					try {
+						markRecoveryDispatched(cfg, recoveryKeyValue, run, agentId);
+					} catch {
+						// a failed ledger write must never fail the spawn
+					}
+				}
+			}
 			if (parsed.noWait) {
 				// The pane exists (start succeeded, run row appended): record it for the sweep
 				// before the brief goes out, so a spawner killed during pick-up confirm still
