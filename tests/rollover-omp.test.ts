@@ -535,6 +535,39 @@ test("main-start for a handoff: a child's stderr is appended right after its std
 	expect(text.indexOf("QC-OUT")).toBeLessThan(text.indexOf("QC-ERR"));
 }, 60_000);
 
+test("one generated handoff runs each helper once and needs zero explicit Main requests when all outcomes are ok", async () => {
+	resetState();
+	const bin = join(TMP, "home", ".local", "bin");
+	mkdirSync(bin, { recursive: true });
+	const countFile = join(TMP, "helper-counts.txt");
+	rmSync(countFile, { force: true });
+	const stub = (name: string, body: string) => {
+		writeFileSync(join(bin, name), body);
+		chmodSync(join(bin, name), 0o755);
+	};
+	stub("machine-guard", "#!/bin/sh\necho machine-guard >> \"$COUNT_FILE\"\necho OK\n");
+	stub("agent-ledger", "#!/bin/sh\nexit 0\n");
+	stub("main-health", "#!/bin/sh\necho main-health >> \"$COUNT_FILE\"\nwip-check >/dev/null\necho 'wip-evidence: ok'\n");
+	stub("wip-check", "#!/bin/sh\necho wip-check >> \"$COUNT_FILE\"\necho 'UNLANDED branches (commits on no remote): 0'\necho 'DIRTY worktrees (uncommitted tracked changes): 0'\n");
+	stub("queue-check", "#!/bin/sh\necho queue-check >> \"$COUNT_FILE\"\nexit 0\n");
+	const saved = { PATH: process.env.PATH, COUNT_FILE: process.env.COUNT_FILE };
+	process.env.PATH = `${bin}:${saved.PATH ?? ""}`;
+	process.env.COUNT_FILE = countFile;
+	try {
+		const text = await mainStartText([], graceCfg(), { inheritStdin: false }, { doctor: () => "doctor: ok\n" });
+		expect(text).toContain("check machine: ok\ncheck wip: ok\ncheck queue: ok\ncheck sweep: ok\n");
+	} finally {
+		if (saved.PATH === undefined) delete process.env.PATH;
+		else process.env.PATH = saved.PATH;
+		if (saved.COUNT_FILE === undefined) delete process.env.COUNT_FILE;
+		else process.env.COUNT_FILE = saved.COUNT_FILE;
+	}
+	const counts = readFileSync(countFile, "utf8").trim().split("\n");
+	for (const name of ["machine-guard", "main-health", "wip-check", "queue-check"]) {
+		expect(counts.filter(c => c === name)).toHaveLength(1);
+	}
+}, 60_000);
+
 test("a non-main session never relaunches", async () => {
 	resetState();
 	const host = fakeHost();

@@ -62,6 +62,17 @@ test("renderBlock fills in the agent dir and wraps the rules in the markers", ()
 	expect(block).not.toContain("{{AGENT_DIR}}");
 });
 
+// P2 (plan 20261213_0204, 2D): only the session-start conditions changed; a check main-start
+// already confirmed for this event is not repeated as a separate Main request.
+test("session-start rows discharge machine and wip via main-start and repeat only outstanding checks", () => {
+	expect(block).toContain("`main-start`|new session without generated state, after an abort, before every status report");
+	expect(block).toContain("repeat only a check named failed/unknown there");
+	expect(block).toContain("`wip-check`|before new work; a session-start main-start already runs it nested, so run it standalone only when that wip outcome is unknown or over limit|");
+	expect(block).toContain("`machine-guard`, `heavy-run`|machine-guard before launches (a session-start main-start already includes it)");
+	expect(block).not.toContain("machine-guard at session start and before launches");
+	expect(block).not.toContain("`wip-check`|session start, before new work|");
+});
+
 test("the template holds only the neurastream rules: no owner-personal, provider, project or edit-limit text", () => {
 	const tpl = readFileSync(join(REPO, "templates/AGENTS.md"), "utf8");
 	for (const word of [
