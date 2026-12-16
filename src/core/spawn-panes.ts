@@ -261,6 +261,8 @@ export interface HelperWake {
 	name: string;
 	state: WakeWorthyState;
 	text: string;
+	/** Bounded-recovery verdict when the caller supplied evidence; appended to `text` only when eligible. */
+	recovery?: RecoveryDecision;
 }
 
 /**
@@ -281,6 +283,7 @@ export async function stuckHelperWakes(
 	prev: Record<string, PaneWakeState>,
 	list: () => Promise<RunnerAgentInfo[]>,
 	busy?: HelperBusyCheck,
+	recovery?: (wake: { paneId: string; name: string; state: WakeWorthyState }) => RecoveryDecision,
 ): Promise<{ wakes: HelperWake[]; next: Record<string, PaneWakeState> }> {
 	const agents = await list();
 	if (agents.length === 0) return { wakes: [], next: prev };
@@ -299,13 +302,73 @@ export async function stuckHelperWakes(
 			(current === "blocked" || current === "idle" || current === "done" || current === "gone") &&
 			current !== prev[paneId]
 		) {
+			const verdict = recovery?.({ paneId, name: entry.name, state: current });
+			const base = `main-guard: helper ${entry.name} (pane ${paneId}) is ${current} — read it: neurastream spawn read ${entry.name}`;
 			wakes.push({
 				paneId,
 				name: entry.name,
 				state: current,
-				text: `main-guard: helper ${entry.name} (pane ${paneId}) is ${current} — read it: neurastream spawn read ${entry.name}`,
+				text: verdict?.eligible ? `${base}; bounded recovery eligible: ${verdict.nextAction} (${verdict.reason})` : base,
+				...(verdict ? { recovery: verdict } : {}),
 			});
 		}
 	}
 	return { wakes, next };
+}
+
+/** Evidence for one interrupted assignment, gathered by the caller (P3); null/unknown never proves failure. */
+export interface RecoveryEvidence {
+	state: PaneWakeState;
+	/** True only on terminal failure evidence (e.g. an ended run row with a failure exit); false = completed/no failure; null = unknown. */
+	terminalFailure: boolean | null;
+	backgroundBusy?: boolean;
+	assignmentOpen: boolean | null;
+	assignmentUnchanged: boolean | null;
+	ownership: "confirmed" | "other" | "unknown";
+	briefIntact: boolean | null;
+	worktreeClean: boolean | null;
+	expectedRevision?: string | null;
+	actualRevision?: string | null;
+	newProgress?: boolean;
+	ownerInput?: boolean;
+	claimStale?: boolean;
+	liveReplacement?: boolean;
+	rateLimited?: boolean;
+	resourcePressure?: boolean;
+}
+
+export interface RecoveryDecision {
+	eligible: boolean;
+	disposition: "eligible" | "suppress" | "defer";
+	reason: string;
+	nextAction: string;
+}
+
+const suppress = (reason: string): RecoveryDecision => ({ eligible: false, disposition: "suppress", reason, nextAction: "do not retry; read the helper and act by hand if needed" });
+const defer = (reason: string, nextAction: string): RecoveryDecision => ({ eligible: false, disposition: "defer", reason, nextAction });
+
+/**
+ * Pure bounded-recovery decision: eligible only on terminal failure evidence for an open,
+ * unchanged assignment the caller owns, with the original brief intact and a clean worktree
+ * at the expected revision. Idle/missing alone never proves failure. Rate limits and resource
+ * pressure defer to their existing handling; everything ambiguous suppresses with a reason.
+ */
+export function recoveryDecision(ev: RecoveryEvidence): RecoveryDecision {
+	if (ev.rateLimited) return defer("rate-limited", "defer to existing rate-limit reset handling; do not spend recovery budget");
+	if (ev.resourcePressure) return defer("resource pressure", "defer to existing resource gates; do not spend recovery budget");
+	if (ev.state === "working" || ev.state === "unknown") return suppress(`pane state ${ev.state} is not terminal`);
+	if (ev.state === "blocked") return suppress("pane is blocked awaiting input, not a terminal failure");
+	if (ev.backgroundBusy) return suppress("background work still running");
+	if (ev.newProgress) return suppress("new progress since the failure");
+	if (ev.ownerInput) return suppress("owner input pending");
+	if (ev.liveReplacement) return suppress("a live replacement already exists");
+	if (ev.terminalFailure !== true) return suppress(ev.terminalFailure === false ? "no terminal failure (completed)" : "terminal failure unknown; idle or missing alone is not evidence");
+	if (ev.assignmentOpen !== true) return suppress("assignment is not open");
+	if (ev.assignmentUnchanged !== true) return suppress("assignment changed since the failure");
+	if (ev.ownership !== "confirmed") return suppress(ev.ownership === "other" ? "assignment owned by another Main" : "ownership unconfirmed");
+	if (ev.claimStale) return suppress("claim stale or lost");
+	if (ev.briefIntact !== true) return suppress("original brief not intact");
+	if (ev.worktreeClean !== true) return suppress(ev.worktreeClean === false ? "worktree dirty" : "worktree cleanliness unknown");
+	if (!ev.expectedRevision || !ev.actualRevision || ev.expectedRevision !== ev.actualRevision) return suppress("worktree revision differs from expected (or unknown)");
+	return { eligible: true, disposition: "eligible", reason: "confirmed terminal failure of an unchanged assignment on a clean tree at the expected revision", nextAction: "Main may retry this assignment once via the guarded spawn path (bounded recovery)" };
 }
