@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, type Config } from "../src/core/config.ts";
-import { levelFor, PINNED, readLevels, writeLevels, type RuleLevels } from "../src/core/rule-levels.ts";
+import { levelFor, PINNED, readLevels, resolveLevel, writeLevels, type Level, type RuleLevels } from "../src/core/rule-levels.ts";
 
 const DIRS: string[] = [];
 afterAll(() => {
@@ -95,6 +95,31 @@ test("an inherited constructor or __proto__ is block, never the prototype value"
 	expect(levelFor(levels, "__proto__")).toBe("block");
 	const inherited = { rules: Object.create({ constructor: { level: "off", date: "2026-11-15" } }) } as RuleLevels;
 	expect(levelFor(inherited, "constructor")).toBe("block");
+});
+
+test("resolveLevel names the cause: configured, missing, pinned (stored level kept), corrupt, invalid", () => {
+	const c = cfg();
+	writeLevels(c, {
+		rules: {
+			"tool-crash": { level: "tell", date: "2026-11-15" },
+			"unit-failed": { level: "block", date: "2026-11-15" },
+			"tool.protected": { level: "off", date: "2026-11-15" },
+		},
+	});
+	const levels = readLevels(c);
+	expect(resolveLevel(levels, "tool-crash")).toEqual({ level: "tell", cause: "configured", configured: "tell" });
+	expect(resolveLevel(levels, "unit-failed")).toEqual({ level: "block", cause: "configured", configured: "block" });
+	expect(resolveLevel(levels, "beat-stale")).toEqual({ level: "block", cause: "pinned", configured: null });
+	expect(resolveLevel(levels, "tool.protected")).toEqual({ level: "block", cause: "pinned", configured: "off" });
+	expect(resolveLevel(levels, "ci-red-main")).toEqual({ level: "block", cause: "missing", configured: null });
+	writeFileSync(levelsFile(c), "{ not json");
+	const corrupt = readLevels(c);
+	expect(resolveLevel(corrupt, "tool-crash")).toEqual({ level: "block", cause: "corrupt", configured: null });
+	// pinned still wins over corrupt, as levelFor always has
+	expect(resolveLevel(corrupt, "tool.protected")).toEqual({ level: "block", cause: "pinned", configured: null });
+	const invalid = { rules: { "tool-crash": { level: "bogus" as Level, date: "2026-11-15" } } } as RuleLevels;
+	expect(resolveLevel(invalid, "tool-crash")).toEqual({ level: "block", cause: "invalid", configured: null });
+	expect(levelFor(invalid, "tool-crash")).toBe("block");
 });
 
 test("writeLevels creates missing parents, drops corrupt and leaves no tmp file", () => {

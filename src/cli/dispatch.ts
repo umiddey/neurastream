@@ -111,6 +111,7 @@ export function helpText(): string {
 		"  neurastream labels assign <episode> --party plan|implementer|both --why <text>",
 		"                                append a party override; the last ledger line wins",
 		"  neurastream rules             one line per rule: level, previous level, date, held_until when set; then the tuner bar",
+		"  neurastream rules explain ID  guard ids only (tool.*, spawn.*, main.*, sub.*): configured level, effective outcome, cause",
 		"  neurastream diff-check [--staged | <rev>]",
 		"                                the removal check (labels.removal_*): prints flagged",
 		"                                file:line: text, exit 1 on hits",
