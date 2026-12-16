@@ -318,6 +318,8 @@ export interface Config {
 	quota: {
 		reset_tz: string; reset_pattern: string; label: string;
 		nominal_currency: string;
+		advisory_enabled: boolean;
+		reserves: { [key: string]: number };
 		accounts: Record<string, { currency: string; fixed_fee: number; periods: { from: number; to: number }[] }>;
 	};
 	/** Chat notify (src/core/notify.ts): Main's final reply goes to these webhooks at session_stop.
@@ -782,6 +784,13 @@ function check(cfg: Config): void {
 		}
 	}
 	if (!(cfg.labels.episode_days >= 1)) throw new ConfigError("labels.episode_days must be >= 1");
+	if (typeof cfg.quota.advisory_enabled !== "boolean") throw new ConfigError("quota.advisory_enabled must be true or false");
+	if (!isObj(cfg.quota.reserves)) throw new ConfigError("quota.reserves must map account|window keys to reserve amounts");
+	for (const [key, v] of Object.entries(cfg.quota.reserves)) {
+		const parts = key.split("|");
+		if (parts.length !== 2 || !(parts[0] ?? "").trim() || !(parts[1] ?? "").trim() || !Number.isFinite(v) || 0 > v)
+			throw new ConfigError(`quota.reserves.${key}: expected "account|window" with a nonnegative finite reserve`);
+	}
 	if (!Array.isArray(cfg.labels.repos) || cfg.labels.repos.some(r => typeof r !== "string" || r === "")) throw new ConfigError("labels.repos must be a list of repo directories");
 	if (!(cfg.labels.flip_weight >= 0 && cfg.labels.flip_weight <= 1)) throw new ConfigError("labels.flip_weight must be >= 0 and <= 1");
 	// Structure only: a non-compiling pattern is skipped at scan time (diff-check.ts fail-open), never thrown here.

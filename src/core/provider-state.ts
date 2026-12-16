@@ -123,7 +123,10 @@ export function providersLine(cfg: Config, now: number = nowSec()): string | nul
 				? `${s.provider} out (spent)`
 				: `${s.provider} out until ${strftime(s.until, "%H:%M")}`,
 	);
-	return `providers: ${parts.join(" · ")}`;
+	const base = `providers: ${parts.join(" · ")}`;
+	const snap = readHarnessSnapshot(cfg);
+	const tightest = snap === null ? undefined : quotaAdvisories(cfg, snap.providers, now).find(a => a.fraction !== null);
+	return tightest === undefined ? base : `${base} · quota tightest: ${tightest.provider} ${tightest.window} headroom ${tightest.headroom} ${tightest.unit} resets ${fmtWhen(tightest.resetAt!, now)}`;
 }
 
 /** The provider half of a `provider/model` pin, or null when the model names no provider. */
@@ -593,6 +596,86 @@ export function capacityEvidence(status: ProviderStatus, now = nowSec(), maxAge 
 	});
 }
 
+/** Advisory headroom for one eligible profile: the tightest applicable window after its reserve, or explicit unknown. Display only, never routing, never a dollar value. A lockout (provider-out) is separate: locked providers are not eligible here. Exported for the project-capacity view (5D) to reuse. */
+export interface QuotaAdvisory {
+	agent: string;
+	provider: string;
+	window: string | null;
+	account: string | null;
+	scope: string | null;
+	unit: string | null;
+	remaining: number | null;
+	total: number | null;
+	reserve: number;
+	headroom: number | null;
+	fraction: number | null;
+	resetAt: number | null;
+	resetInSec: number | null;
+	source: string | null;
+	unknown: string | null;
+}
+
+export function quotaAdvisories(cfg: Config, list: ProviderStatus[], now: number = nowSec()): QuotaAdvisory[] {
+	if (!cfg.quota.advisory_enabled) return [];
+	const statusByProvider = new Map(list.map(s => [s.provider, s] as const));
+	const agents: string[] = [];
+	for (const role of SPAWN_ROLES) {
+		for (const a of reachableAgentsForRole(cfg, role, now)) if (!agents.includes(a)) agents.push(a);
+	}
+	const out: QuotaAdvisory[] = [];
+	for (const agent of agents) {
+		const provider = agentProvider(cfg, agent);
+		if (provider === null) continue;
+		const status = statusByProvider.get(provider);
+		const model = pinModel(cfg, agent);
+		const bare = model === null ? null : model.includes("/") ? model.slice(model.indexOf("/") + 1) : model;
+		const applicable = (status?.windows ?? []).filter(w => w.scope === "*" || (bare !== null && w.scope === `model:${bare}`));
+		const evidence = status === undefined ? [] : capacityEvidence({ ...status, windows: applicable }, now);
+		const valid = evidence.filter(e => e.remaining !== null);
+		if (valid.length === 0) {
+			const first = applicable[0];
+			out.push({
+				agent, provider, window: first?.window ?? null, account: first?.account ?? null, scope: first?.scope ?? null, unit: first?.unit ?? null,
+				remaining: null, total: null, reserve: first?.account && first?.window ? cfg.quota.reserves[`${first.account}|${first.window}`] ?? 0 : 0,
+				headroom: null, fraction: null, resetAt: null, resetInSec: null, source: first?.source ?? null,
+				unknown: status === undefined ? "no provider status" : applicable.length === 0 ? "no applicable window" : evidence.map(e => `${e.window.window}: ${e.reason}`).join(", "),
+			});
+			continue;
+		}
+		let chosen: { fraction: number; reserve: number; remaining: number; w: QuotaWindow } | null = null;
+		for (const e of valid) {
+			const w = e.window;
+			const reserve = cfg.quota.reserves[`${w.account}|${w.window}`] ?? 0;
+			const fraction = (e.remaining! - reserve) / w.total!;
+			if (chosen === null || chosen.fraction > fraction || (chosen.fraction === fraction && chosen.w.resetAt! > w.resetAt!)) {
+				chosen = { fraction, reserve, remaining: e.remaining!, w };
+			}
+		}
+		const w = chosen!.w;
+		out.push({
+			agent, provider, window: w.window, account: w.account ?? null, scope: w.scope ?? null, unit: w.unit ?? null,
+			remaining: chosen!.remaining, total: w.total ?? null, reserve: chosen!.reserve,
+			headroom: chosen!.remaining - chosen!.reserve, fraction: chosen!.fraction,
+			resetAt: w.resetAt ?? null, resetInSec: w.resetAt === undefined ? null : w.resetAt - now,
+			source: w.source ?? null, unknown: null,
+		});
+	}
+	return out.toSorted((a, b) => {
+		if (a.fraction === null || b.fraction === null) {
+			if (a.fraction === null && b.fraction === null) return a.agent.localeCompare(b.agent);
+			return a.fraction === null ? 1 : -1;
+		}
+		if (a.fraction === b.fraction) return a.agent.localeCompare(b.agent);
+		return a.fraction > b.fraction ? 1 : -1;
+	});
+}
+
+export function quotaAdvisoryLines(cfg: Config, list: ProviderStatus[], now: number = nowSec()): string[] {
+	return quotaAdvisories(cfg, list, now).map(a => a.fraction === null || a.window === null
+		? `quota advisory: ${a.agent} (${a.provider}) headroom unknown (${a.unknown}) - lockout state is separate`
+		: `quota advisory: ${a.agent} (${a.provider}) tightest ${a.window} (account ${a.account}, scope ${a.scope}): ${a.remaining}/${a.total} ${a.unit} left, reserve ${a.reserve}, headroom ${a.headroom} ${a.unit} (${Math.round(a.fraction * 100)}% of total), resets ${fmtWhen(a.resetAt!, now)} in ${a.resetInSec! >= 3600 ? `${Math.floor(a.resetInSec! / 3600)}h` : `${Math.floor(a.resetInSec! / 60)}m`} (source ${a.source})`);
+}
+
 /** What a harness reports for one provider. `partial` is display-only and never an out-until. */
 export interface ProviderStatus {
 	provider: string;
@@ -792,6 +875,7 @@ export function harnessProviderLines(cfg: Config, list: ProviderStatus[] | null,
 			const changes = changeLine(prev.providers, list, prev.at, now);
 			if (changes !== null) lines.push(changes);
 		}
+		for (const line of quotaAdvisoryLines(cfg, list, now)) lines.push(line);
 		return lines;
 	} catch {
 		return [];

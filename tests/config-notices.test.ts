@@ -34,6 +34,8 @@ test("a top-level glm: section loads as quota: with a rename notice", () => {
 		label: "GLM",
 		nominal_currency: "USD",
 		accounts: {},
+		advisory_enabled: false,
+		reserves: {},
 	});
 	expect(loaded.notices).toEqual([`config "glm:" is now "quota:"; rename it in ${file}`]);
 });

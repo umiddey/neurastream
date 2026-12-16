@@ -14,6 +14,9 @@ import {
 	readOut,
 	recordOut,
 	syncHarnessOut,
+	quotaAdvisories,
+	quotaAdvisoryLines,
+	reachableAgentsLine,
 	type ProviderStatus,
 	type QuotaWindow,
 } from "../src/core/provider-state.ts";
@@ -259,4 +262,70 @@ test("a null list prints unreadable and leaves the snapshot untouched", () => {
 	expect(harnessProviderLines(cfg, null, NOW + 60)).toEqual(["harness providers: unreadable — run neurastream doctor"]);
 	expect(readFileSync(snapPath(cfg), "utf8")).toBe(before);
 	expect(existsSync(snapPath(cfg))).toBe(true);
+});
+
+function advisoryCfg(enabled = true): Config {
+	const cfg = sandbox();
+	cfg.spawn.profiles = { a1: { provider: "alpha" }, a2: { provider: "bravo" } };
+	cfg.ledger.prefer = [];
+	cfg.quota.advisory_enabled = enabled;
+	return cfg;
+}
+
+function win(over: { window?: string; scope?: string; remaining?: number; total?: number; resetAt?: number; observedAt?: number }): QuotaWindow {
+	return { window: "short", account: "shared", scope: "*", remaining: 20, total: 100, unit: "requests", resetAt: NOW + 3600, source: "adapter", observedAt: NOW, ...over };
+}
+
+test("quota advisory picks the tightest applicable window after reserves, with evidence and no fabricated dollars", () => {
+	const cfg = advisoryCfg();
+	cfg.quota.reserves = { "shared|short": 5 };
+	const row = { ...status("alpha"), windows: [win({}), win({ window: "weekly", remaining: 500, total: 1000, resetAt: NOW + 86400 })] };
+	const advisories = quotaAdvisories(cfg, [row], NOW);
+	expect(advisories).toHaveLength(2);
+	expect(advisories[1]).toMatchObject({ agent: "a2", fraction: null });
+	expect(advisories[0]).toMatchObject({ agent: "a1", provider: "alpha", window: "short", remaining: 20, total: 100, reserve: 5, headroom: 15, fraction: 0.15, resetInSec: 3600, source: "adapter", unknown: null });
+	const lines = quotaAdvisoryLines(cfg, [row], NOW);
+	expect(lines[0]).toContain("a1 (alpha) tightest short (account shared, scope *)");
+	expect(lines[0]).toContain("headroom 15 requests (15% of total)");
+	expect(lines[0]).toContain("resets ");
+	expect(lines[0]).not.toMatch(/\$\d|\bUSD\b|\bEUR\b/);
+	cfg.quota.reserves = { "shared|weekly": 450 };
+	expect(quotaAdvisories(cfg, [row], NOW)[0]).toMatchObject({ window: "weekly", headroom: 50, fraction: 0.05 });
+});
+
+test("quota advisory is unknown for expired, stale, absent and non-applicable windows", () => {
+	const cfg = advisoryCfg();
+	const stale = { ...status("alpha"), windows: [win({ observedAt: NOW - 301 })] };
+	const legacy = status("bravo");
+	const byAgent = new Map(quotaAdvisories(cfg, [stale, legacy], NOW).map(a => [a.agent, a] as const));
+	expect(byAgent.get("a1")).toMatchObject({ fraction: null, unknown: "short: stale" });
+	expect(byAgent.get("a2")).toMatchObject({ fraction: null, unknown: "no applicable window" });
+	const lines = quotaAdvisoryLines(cfg, [stale, legacy], NOW);
+	expect(lines.some(l => l.includes("a1 (alpha) headroom unknown (short: stale)"))).toBe(true);
+	expect(lines.some(l => l.includes("lockout state is separate"))).toBe(true);
+	const expired = { ...status("alpha"), windows: [win({ resetAt: NOW + 10 })] };
+	expect(quotaAdvisories(cfg, [expired], NOW + 10)[0]).toMatchObject({ fraction: null, unknown: "short: stale" });
+	const scoped = { ...status("alpha"), windows: [win({ scope: "model:other" })] };
+	expect(quotaAdvisories(cfg, [scoped], NOW)[0]).toMatchObject({ fraction: null, unknown: "no applicable window" });
+});
+
+test("quota advisory defaults off and never changes routing or the harness picture", () => {
+	const cfg = advisoryCfg(false);
+	const row = { ...status("alpha"), windows: [win({})] };
+	expect(quotaAdvisories(cfg, [row], NOW)).toEqual([]);
+	expect(quotaAdvisoryLines(cfg, [row], NOW)).toEqual([]);
+	expect(harnessProviderLines(cfg, [row], NOW)).toEqual(["harness providers: ready 1: alpha"]);
+	const reachableOff = reachableAgentsLine(cfg, NOW);
+	cfg.quota.advisory_enabled = true;
+	expect(reachableAgentsLine(cfg, NOW)).toBe(reachableOff);
+	const lines = harnessProviderLines(cfg, [row], NOW);
+	expect(lines.some(l => l.startsWith("quota advisory: a1 (alpha)"))).toBe(true);
+});
+
+test("a provider lockout is not quota headroom: locked profiles get no advisory", () => {
+	const cfg = advisoryCfg();
+	const row = { ...status("alpha"), windows: [win({})] };
+	recordOut(cfg, "alpha", NOW + 3600, "test", NOW);
+	expect(quotaAdvisories(cfg, [row], NOW).map(a => a.agent)).not.toContain("a1");
+	expect(outUntil(cfg, "alpha", NOW)).toBe(NOW + 3600);
 });

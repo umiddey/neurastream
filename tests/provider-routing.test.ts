@@ -15,7 +15,7 @@ import { runSpawn } from "../src/cli/spawn.ts";
 import { strftime } from "../src/core/clock.ts";
 import { ConfigError, configFile, loadConfig, type Config } from "../src/core/config.ts";
 import { checkSpawn, preferProblem, providerOutProblem, spawnProblem, taskLaunch } from "../src/core/guards.ts";
-import { agentProvider, outUntil, providersLine, reachableAgentsLine, readOut, recordOut, resetEpochFromText } from "../src/core/provider-state.ts";
+import { agentProvider, outUntil, providersLine, quotaAdvisories, reachableAgentsLine, readOut, recordOut, resetEpochFromText } from "../src/core/provider-state.ts";
 import { quotaReset } from "../src/core/quota-reset.ts";
 import { wallToEpoch } from "../src/core/reset-time.ts";
 import { resolveSpawnProfile, type AgentRunner, type SpawnHandle, type SpawnLaunchSpec } from "../src/core/runner.ts";
@@ -647,4 +647,12 @@ test("runSpawn detects rate limits on idle/done and blocked/error outputs, close
 	const zaiRec = readOut(sb.cfg).findLast((r) => r.provider === "zai");
 	expect(zaiRec?.source).toBe("spawn-rate-limit");
 	expect(zaiRec?.until).toBe(Math.floor(NOW) + 1800);
+});
+
+test("quota advisory is display-only: toggling it never changes reachable routing", () => {
+	const { cfg } = createRoutingSandbox("advisory-routing");
+	const before = reachableAgentsLine(cfg, NOW);
+	expect(quotaAdvisories(cfg, [], NOW)).toEqual([]);
+	cfg.quota.advisory_enabled = true;
+	expect(reachableAgentsLine(cfg, NOW)).toBe(before);
 });

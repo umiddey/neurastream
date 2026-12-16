@@ -264,6 +264,12 @@ quota:
   reset_tz: "Asia/Shanghai"
   reset_pattern: 'reset at (\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?)\s*(Z|UTC|GMT|[+-]\d{2}:?\d{2}|[A-Z]{2,5}\b)?'
   label: "quota"
+  nominal_currency: "USD"
+  accounts: {}
+  advisory_enabled: false
+  reserves: {}
+
+Quota lockouts and the quota advisory are different things. A lockout is provider-out state (`outUntil`): the provider is recorded out until a time and spawns there are refused. The advisory is display-only capacity evidence from harness windows (`QuotaWindow`): for each reachable profile it shows the tightest applicable window after the configured reserve (`reserves` key "account|window", in that window's unit), time to reset, and the evidence source, without inventing a dollar value. Headroom is shown as unknown when observations are stale, absent, incomplete or inconsistent. Neutral defaults: `advisory_enabled: false` and `reserves: {}` (reserve 0), so output and routing are unchanged until configured; the advisory never changes routing even when enabled. The same view is exported as `quotaAdvisories` from `src/core/provider-state.ts` for the project-capacity allocator (5D).
 
 secrets:
   redact: true
