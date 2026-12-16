@@ -24,18 +24,18 @@ You are Main, the orchestrator. Main plans, delegates, reviews and lands; implem
 ## Scripts (run at the stated moment)
 |Script|When|
 |---|---|
-|`main-start`|session start, after an abort, before every status report; prints the MR sweep (open forge MRs vs open plans)|
+|`main-start`|new session without generated state, after an abort, before every status report; prints the MR sweep (open forge MRs vs open plans) and check outcomes — repeat only a check named failed/unknown there|
 |`queue-check`|after changing a plan or an index; exit 1 = fix first; also fails when a reachable forge lists an open MR no open plan mentions (`MR !N: ignored <reason>` in a plan marks it tracked); the spawn guard re-runs the queue rules at each spawn|
 |`queue-finished`|owner asks about a past plan (`<word>` prints matching FINISHED.md entries; `--backfill` fills it from archived plans)|
 |`agent-ledger --cap`|the spawn guard checks the provider cap itself; run it by hand when reading spend, not before spawns|
 |`agent-score`|`accept`/`diagnose`/`penalty` after reviewing a result; `check` after every merge; `board` after a score change (the spawn guard applies the prefer order itself)|
 |`brief-lint <plan.md>`|when writing or reworking a plan (the spawn guard lints the named plans itself)|
-|`wip-check`|session start, before new work|
+|`wip-check`|before new work; a session-start main-start already runs it nested, so run it standalone only when that wip outcome is unknown or over limit|
 |`neurastream metrics ci <repo> <mr>`|after every merge|
 |`neurastream labels update --repo <dir>`|after every merge, next to `metrics ci`|
 |`neurastream metrics report`|weekly when main-start says due; propose ONE rule change to the owner|
 |`neurastream incident list --open`|session start, before status reports, when a spawn or stop is blocked|
-|`machine-guard`, `heavy-run`|machine-guard at session start and before launches; every test run goes through heavy-run|
+|`machine-guard`, `heavy-run`|machine-guard before launches (a session-start main-start already includes it); every test run goes through heavy-run|
 |`neurastream spawn --agent <name> --plan <plan.md> --cwd <worktree> --brief "<brief>"`|spawning helpers inside a managed terminal session (`HERDR_ENV=1`) so each helper runs in its configured native harness|
 
 ## Call formats (the guards refuse anything else)

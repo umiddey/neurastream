@@ -30,6 +30,9 @@ export interface IncidentRec {
 	lastSeen: number;
 	/** The guard rule id a block-then-bypass finding refused; guard scoring reads it (P9a). */
 	rule?: string;
+	/** Explicit common link for attention grouping (plan 20261213_0502 P2); incidents sharing a
+	 *  group post together in the digest/budget, every incident id preserved. */
+	group?: string;
 }
 
 export type ResolutionRec =
@@ -62,6 +65,7 @@ export interface IncidentInput {
 	fingerprint?: string;
 	/** The guard rule id a block-then-bypass finding refused (P9a). */
 	rule?: string;
+	group?: string;
 }
 
 export function incidentsFile(cfg: Config): string {
@@ -112,6 +116,7 @@ function parseLine(line: string): IncidentRec | ResolutionRec | ProposalRec | nu
 		count: typeof rec.count === "number" && rec.count >= 1 ? rec.count : 1,
 		lastSeen: typeof rec.lastSeen === "number" ? rec.lastSeen : rec.ts,
 		rule: typeof rec.rule === "string" ? rec.rule : undefined,
+		group: typeof rec.group === "string" ? rec.group : undefined,
 	};
 }
 
@@ -171,6 +176,7 @@ export function addIncident(cfg: Config, input: IncidentInput, now = nowSec()): 
 		if (open) {
 			open.count += 1;
 			open.lastSeen = now;
+			if (input.group !== undefined) open.group = input.group;
 			const lines = store.lines.map(line => {
 				const rec = parseLine(line);
 				return rec && !("type" in rec) && rec.id === open.id ? JSON.stringify(open) : line;
@@ -192,6 +198,7 @@ export function addIncident(cfg: Config, input: IncidentInput, now = nowSec()): 
 			count: 1,
 			lastSeen: now,
 			rule: input.rule,
+			group: input.group,
 		};
 		writeIncidentLines(file, [...store.lines, JSON.stringify(rec)]);
 		return { incident: { ...rec, resolution: null, proposal: null }, deduped: false };

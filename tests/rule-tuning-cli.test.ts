@@ -13,6 +13,17 @@ afterAll(() => {
 	for (const d of DIRS) rmSync(d, { recursive: true, force: true });
 });
 
+function captureRun(args: string[], dir: string): { code: number; out: string[] } {
+	const lines: string[] = [];
+	const orig = console.log;
+	console.log = (...a: unknown[]) => { lines.push(a.map(String).join(" ")); };
+	try {
+		return { code: runRules(args, { home: dir }), out: lines };
+	} finally {
+		console.log = orig;
+	}
+}
+
 function home(): { dir: string; c: Config } {
 	const dir = mkdtempSync(join(tmpdir(), "rule-tuning-cli-"));
 	DIRS.push(dir);
@@ -64,6 +75,64 @@ test("a corrupt levels file reads as block, and the run logs exactly one guard l
 	}
 	const logged = readFileSync(c.paths.guard_log, "utf8").split("\n").filter(l => l.includes("rule-levels"));
 	expect(logged).toHaveLength(1);
+});
+
+function tuningOn(dir: string): void {
+	mkdirSync(join(dir, ".config/neurastream"), { recursive: true });
+	writeFileSync(join(dir, ".config/neurastream/config.yml"), "tuning:\n  guards: true\n");
+}
+
+test("explain shows configured level, effective outcome and cause for a tunable guard", () => {
+	const { dir, c } = home();
+	tuningOn(dir);
+	writeLevels(c, { rules: { "tool.shell-plan": { level: "tell", date: "2026-11-01" } } });
+	const { code, out } = captureRun(["explain", "tool.shell-plan"], dir);
+	expect(code).toBe(0);
+	expect(out).toEqual(["tool.shell-plan configured=tell effective=tell cause=configured"]);
+});
+
+test("explain: missing guard blocks as no configured level; pinned blocks whatever is stored", () => {
+	const { dir, c } = home();
+	tuningOn(dir);
+	writeLevels(c, { rules: { "tool.protected": { level: "off", date: "2026-11-01" } } });
+	expect(captureRun(["explain", "spawn.agent-allowed"], dir).out).toEqual(["spawn.agent-allowed configured=- effective=block cause=no configured level"]);
+	expect(captureRun(["explain", "tool.protected"], dir).out).toEqual(["tool.protected configured=off effective=block cause=pinned"]);
+});
+
+test("explain with guard tuning disabled: the refusal stands whatever is stored", () => {
+	const { dir, c } = home();
+	writeLevels(c, { rules: { "tool.shell-plan": { level: "tell", date: "2026-11-01" } } });
+	const { code, out } = captureRun(["explain", "tool.shell-plan"], dir);
+	expect(code).toBe(0);
+	expect(out).toEqual(["tool.shell-plan configured=tell effective=block cause=guard tuning disabled"]);
+});
+
+test("explain rejects detector kinds and malformed usage with exit 2, even at tell", () => {
+	const { dir, c } = home();
+	writeLevels(c, { rules: { "tool-crash": { level: "tell", date: "2026-11-01" } } });
+	expect(captureRun(["explain", "tool-crash"], dir)).toEqual({ code: 2, out: [] });
+	for (const args of [["explain"], ["explain", "beat-failed"], ["explain", "custom-kind"], ["explain", "tool.shell-plan", "extra"], ["bogus"]]) {
+		expect(runRules(args, { home: dir })).toBe(2);
+	}
+});
+
+test("explain tool.unjudged: unconditional refusal, tuning does not apply, at any stored level", () => {
+	const { dir, c } = home();
+	tuningOn(dir);
+	writeLevels(c, { rules: { "tool.unjudged": { level: "off", date: "2026-11-01" } } });
+	const { code, out } = captureRun(["explain", "tool.unjudged"], dir);
+	expect(code).toBe(0);
+	expect(out).toEqual(["tool.unjudged configured=- effective=block cause=tuning does not apply (unconditional refusal)"]);
+});
+
+test("explain on a corrupt levels file reports the corrupt cause", () => {
+	const { dir, c } = home();
+	tuningOn(dir);
+	mkdirSync(c.paths.queue_state, { recursive: true });
+	writeFileSync(join(c.paths.queue_state, "rule-levels.json"), "{");
+	const { code, out } = captureRun(["explain", "tool.shell-plan"], dir);
+	expect(code).toBe(0);
+	expect(out).toEqual(["tool.shell-plan configured=- effective=block cause=corrupt levels file"]);
 });
 
 test("arguments are refused with the usage exit code", () => {

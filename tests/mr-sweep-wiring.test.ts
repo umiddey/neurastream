@@ -54,7 +54,10 @@ function gitOnlyPath(): string {
 	mkdirSync(dir, { recursive: true });
 	const link = path.join(dir, "git");
 	if (!existsSync(link)) {
-		const found = (process.env.PATH ?? "").split(":").map(d => path.join(d, "git")).find(p => existsSync(p));
+		// Prefer a real git binary over a PATH shim (e.g. ~/.local/bin/git): a shim run via
+		// `env bash` cannot start in a PATH that by design contains no bash.
+		const candidates = ["/usr/bin/git", "/bin/git", ...(process.env.PATH ?? "").split(":").map(d => path.join(d, "git"))];
+		const found = candidates.find(p => existsSync(p));
 		if (!found) throw new Error("git not found for the CLI-missing fixture");
 		symlinkSync(found, link);
 	}
@@ -272,6 +275,18 @@ test("main-start prints the sweep and still exits 0", async () => {
 	expect(code).toBe(0);
 	expect(text).toContain(`UNTRACKED MR !206 pm ${repo} (feat/lost) — no open plan mentions it`);
 	expect(text).toContain("=== mr-sweep");
+	expect(text).toContain("check sweep: failed (untracked MR !206) — name the MR in an open plan or mark it ignored with a reason");
+}, 60_000);
+
+test("main-start sweep outcome is unknown when the forge CLI is missing", async () => {
+	const { cfg } = plant("start-skip");
+	stubBins(cfg.paths.home);
+	let text = "";
+	await withEnvAsync({ PATH: gitOnlyPath() }, async () => {
+		text = await mainStartText([], cfg, { inheritStdin: false }, { doctor: () => "doctor: ok\n" });
+	});
+	expect(text).toContain("mr-sweep: skipped (no forge CLI)");
+	expect(text).toContain("check sweep: unknown (mr-sweep: skipped (no forge CLI)) — restore forge CLI and auth, then rerun main-start");
 }, 60_000);
 
 async function withEnvAsync(extra: NodeJS.ProcessEnv, fn: () => Promise<void>): Promise<void> {

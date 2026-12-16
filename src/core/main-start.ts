@@ -14,6 +14,7 @@ import { dailyChecks, readBlocks, readMetricEvents, worseThanMean } from "./metr
 import { buildReport } from "./report.ts";
 import { loadavgLine } from "./host.ts";
 import { harnessProviderLines, providersLine, syncHarnessOut, type ProviderStatus } from "./provider-state.ts";
+import { WIP_EVIDENCE_ENV } from "./main-health.ts";
 import { mrSweep } from "./mr-sweep.ts";
 import { watchHealth } from "./watch.ts";
 import { wipAlerts } from "./wip-alerts.ts";
@@ -27,6 +28,7 @@ interface RunOpts {
 	/** Written to the child's stdin when stdin is "pipe". */
 	input?: string;
 	stderr?: "inherit" | "pipe" | "ignore";
+	env?: NodeJS.ProcessEnv;
 }
 
 interface RunResult {
@@ -34,6 +36,19 @@ interface RunResult {
 	stderr: string;
 	/** Set when the child could not start (e.g. ENOENT). */
 	error?: Error;
+	code: number | null;
+	signal: NodeJS.Signals | null;
+}
+
+/** Why a child did not succeed, or null on exit 0 with no start error or signal. */
+function childCause(r: RunResult): string | null {
+	if (r.error) {
+		const code = (r.error as NodeJS.ErrnoException).code;
+		return `could not start${code ? ` (${code})` : ` (${r.error.message})`}`;
+	}
+	if (r.signal) return `killed by ${r.signal}`;
+	if (r.code !== 0) return `exited ${r.code}`;
+	return null;
 }
 
 // Runs a child without blocking the caller's event loop. Resolves once the child has closed its
@@ -43,6 +58,7 @@ function run(file: string, args: string[], opts: RunOpts = {}): Promise<RunResul
 	const { promise, resolve } = Promise.withResolvers<RunResult>();
 	const child = spawn(file, args, {
 		stdio: [opts.stdin ?? "ignore", "pipe", opts.stderr ?? "pipe"],
+		env: opts.env ?? process.env,
 	});
 	let stdout = "";
 	let stderr = "";
@@ -55,8 +71,8 @@ function run(file: string, args: string[], opts: RunOpts = {}): Promise<RunResul
 	// A filter such as awk may exit before it has read all its input.
 	child.stdin?.on("error", () => {});
 	if (opts.stdin === "pipe") child.stdin?.end(opts.input ?? "");
-	child.on("error", error => resolve({ stdout, stderr, error }));
-	child.on("close", () => resolve({ stdout, stderr }));
+	child.on("error", error => resolve({ stdout, stderr, error, code: null, signal: null }));
+	child.on("close", (code, signal) => resolve({ stdout, stderr, code, signal }));
 	return promise;
 }
 
@@ -160,9 +176,15 @@ export async function mainStartText(args: string[], cfg: Config, opts: { inherit
 		logGuard(cfg.paths.guard_log, `wip alerts failed: ${err instanceof Error ? err.message : String(err)}`);
 	}
 	say("=== machine");
-	const mg = await run(bin("machine-guard", cfg), [], { stderr: "ignore" });
+	const mg = await run(bin("machine-guard", cfg), [], { stderr: "pipe" });
 	const mgLines = mg.stdout.trim().split("\n");
-	say(mgLines.at(-1) ?? "");
+	const mgLast = mgLines.at(-1) ?? "";
+	say(mgLast);
+	for (const line of mgLines) {
+		if (line.startsWith("ALERT:") && line !== mgLast) say(line);
+	}
+	if (mg.stderr) out.push(mg.stderr.endsWith("\n") ? mg.stderr : `${mg.stderr}\n`);
+	const machineCause = childCause(mg) ?? (mgLast === "OK" ? null : `no final OK${mgLast ? ` (last line: ${mgLast})` : " (empty output)"}`);
 	say(loadavgLine());
 	say(terminalLine(process.env));
 	say("");
@@ -190,8 +212,16 @@ export async function mainStartText(args: string[], cfg: Config, opts: { inherit
 	}
 	say("");
 	say("=== main thread");
-	const health = await run(bin("main-health", cfg), [], { stdin: childStdin, stderr: childStderr });
+	const health = await run(bin("main-health", cfg), [], {
+		stdin: childStdin,
+		stderr: childStderr,
+		env: { ...process.env, [WIP_EVIDENCE_ENV]: "1" },
+	});
 	out.push(health.stdout + health.stderr);
+	const healthCause = childCause(health);
+	const evLine = (health.stdout + health.stderr).split("\n").toReversed().find(l => l.startsWith("wip-evidence:"));
+	const evStatus = evLine?.slice("wip-evidence:".length).trim().split(/\s+/, 1)[0] ?? null;
+	const evDetail = evLine?.slice("wip-evidence:".length).trim().split(/\s+/).slice(1).join(" ") ?? "";
 	say("");
 	say("=== queue");
 	const check = await run(bin("queue-check", cfg), ["--no-mr-sweep"], { stdin: childStdin, stderr: childStderr });
@@ -212,15 +242,38 @@ export async function mainStartText(args: string[], cfg: Config, opts: { inherit
 			say(err instanceof Error ? err.message : String(err));
 		}
 	}
+	let sweepUntracked: string[] = [];
+	let sweepSkips: string[] = [];
+	let sweepFail = false;
+	let sweepErr: string | null = null;
 	try {
 		const sweep = mrSweep({ paths: cfg.paths });
+		sweepFail = sweep.fail;
+		sweepUntracked = sweep.mrs.filter(m => !m.tracked).map(m => m.token);
+		sweepSkips = sweep.lines.filter(l => l.startsWith("mr-sweep: skipped"));
 		if (sweep.lines.length) {
 			say("=== mr-sweep");
 			for (const line of sweep.lines) say(line);
 		}
-	} catch {
+	} catch (err) {
+		sweepErr = err instanceof Error ? err.message : String(err);
 		say("mr-sweep: skipped (forge unreachable)");
 	}
+	// Separate outcomes (plan 20261213_0204 P1): only confirmed success discharges a check;
+	// successful siblings stay discharged. Appended after doctor and sweep for CLI and handoff.
+	say("=== check outcomes");
+	say(machineCause ? `check machine: failed (${machineCause}) — run machine-guard` : "check machine: ok");
+	if (healthCause) say(`check wip: unknown (main-health ${healthCause}) — run wip-check once`);
+	else if (!evLine) say("check wip: unknown (main-health gave no WIP evidence) — run wip-check once");
+	else if (evStatus === "ok") say("check wip: ok");
+	else if (evStatus === "over-limit") say("check wip: over limit — reduce WIP before new work");
+	else say(`check wip: unknown (${evDetail || "no WIP evidence"}) — run wip-check once`);
+	const queueCause = childCause(check);
+	say(queueCause ? `check queue: failed (${queueCause}) — run queue-check --no-mr-sweep` : "check queue: ok");
+	if (sweepErr) say(`check sweep: unknown (sweep failed: ${sweepErr}) — check forge access, then rerun main-start`);
+	else if (sweepFail) say(`check sweep: failed (untracked MR ${sweepUntracked.join(", ") || "listed above"}) — name the MR in an open plan or mark it ignored with a reason`);
+	else if (sweepSkips.length) say(`check sweep: unknown (${sweepSkips.join("; ")}) — restore forge CLI and auth, then rerun main-start`);
+	else say("check sweep: ok");
 	return out.join("");
 }
 

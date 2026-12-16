@@ -10,7 +10,7 @@ import { dirname, join } from "node:path";
 import type { TraceEvent } from "../src/core/adapter.ts";
 import { parseTraceFile } from "../src/adapters/omp/traces.ts";
 import { loadConfig, TEMPLATE_PATH } from "../src/core/config.ts";
-import { modelSwaps, oddResponseIds, unofferedTools, phantomOutput, costMismatch, providerFindings } from "../src/core/trace-provider.ts";
+import { modelSwaps, nominalCost, oddResponseIds, unofferedTools, phantomOutput, costMismatch, providerFindings } from "../src/core/trace-provider.ts";
 import { buildReport } from "../src/core/report.ts";
 
 const REPO = dirname(dirname(import.meta.path));
@@ -259,6 +259,22 @@ describe("cost mismatch (P3)", () => {
 	test("cache tokens are priced from their own rates", () => {
 		expect(costMismatch([usageLine("glm-test", 4, 1000000, 1000000)], PRICES)).toHaveLength(1);
 		expect(costMismatch([usageLine("glm-test", 2.2, 1000000, 1000000)], PRICES)).toEqual([]);
+	});
+});
+
+describe("nominalCost (quota economics P2)", () => {
+	const usage = { input: 1_000_000, output: 500_000, cacheRead: 0, cacheWrite: 0, totalTokens: 1_500_000, cost: 99 };
+	test("values usage from the existing schedule, bare model name falling back, never the billed cost", () => {
+		expect(nominalCost("prov/glm-test", usage, PRICES)).toBe(5);
+		expect(nominalCost("glm-test", usage, PRICES)).toBe(5);
+		const full = { ...PRICES, "prov/glm-test": { input: 1, output: 1, cache_read: 1, cache_write: 1 } };
+		expect(nominalCost("prov/glm-test", usage, full)).toBe(1.5);
+	});
+	test("missing or invalid prices stay null; a zero-priced model is free usage worth 0, not unknown", () => {
+		expect(nominalCost("glm-test", usage, {})).toBeNull();
+		expect(nominalCost("glm-test", usage, { "glm-test": { input: -1, output: 6, cache_read: 0, cache_write: 0 } })).toBeNull();
+		expect(nominalCost("glm-test", usage, { "glm-test": { input: Number.NaN, output: 6, cache_read: 0, cache_write: 0 } })).toBeNull();
+		expect(nominalCost("free", usage, { free: { input: 0, output: 0, cache_read: 0, cache_write: 0 } })).toBe(0);
 	});
 });
 

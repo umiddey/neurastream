@@ -25,6 +25,7 @@ import { log, readStaffingEntries } from "./guards.ts";
 import { appendMetric, inWindow, readBlocks, readMetricEvents, reasonKey, windows, type Window } from "./metrics.ts";
 import { notifyProviders, waitingOwnerMessages } from "./notify.ts";
 import { addIncident, dismissIncident, openIncidents, readIncidents, type IncidentView } from "./incidents.ts";
+import { tryLock } from "./file-lock.ts";
 import { m7, rowsOf, silentFailures, snap } from "./report.ts";
 import { loadKnownSecrets, redactSecrets } from "./secret-redact.ts";
 import { ciScan } from "./ci.ts";
@@ -44,6 +45,161 @@ export interface FailedUnit {
 
 /** Reads the failed user units. Production: systemUnitLister; tests inject their own. */
 export type UnitLister = () => FailedUnit[];
+/** Owner-attention classes (plan 20261213_0502 P1): urgent/blocking post now, routine is
+ *  budgeted into the daily digest, decisions stay owner questions (M8), recovered items only
+ *  live in incident history, and unknown kinds keep today's delivery. */
+export type AttentionClass = "urgent" | "blocking" | "decision" | "recovered" | "routine" | "unknown";
+const URGENT_KINDS = { "beat-failed": true, "unit-failed": true, "ci-red-main": true } as const;
+const BLOCKING_KINDS = { "ci-red-mr": true, "release-regression": true } as const;
+const ROUTINE_KINDS = { "beat-stale": true } as const;
+export function classifyAttention(kind: string): AttentionClass {
+	if (Object.hasOwn(URGENT_KINDS, kind)) return "urgent";
+	if (Object.hasOwn(BLOCKING_KINDS, kind)) return "blocking";
+	if (Object.hasOwn(ROUTINE_KINDS, kind)) return "routine";
+	return "unknown";
+}
+export interface AttentionReport {
+	counts: { urgent: number; blocking: number; decision: number; recovered: number; routine: number; unknown: number };
+	deferred: IncidentView[];
+	recovered: string[];
+	decisions: number;
+	/** Grouped reasons this pass (plan 20261213_0502 P2/P3): common-link groups with every
+	 *  incident id, exposed for the 5A UI without new storage. Empty when the budget is off. */
+	groups: { key: string; ids: string[]; reason: string }[];
+	/** Digest outcome this pass (P3): off, none, not-due, locked, queued (handed off, not yet
+	 *  confirmed), or failed. Confirmation lands later as an attention-digest-sent metric. */
+	digest: string;
+}
+/** Per-pass shared attention budget (P2): watch, rule and release notices charge it once per post. */
+export interface AttentionBudget {
+	charged: number;
+}
+/** The rule/release notice sender under the shared budget: off = today's direct send; on, a
+ *  notice past the per-run cap is recorded as attention-deferred-notice for the P3 digest. */
+export function budgetedNotify(cfg: Config, send: (text: string) => void, budget: AttentionBudget, now: number): (text: string) => void {
+	return text => {
+		const clean = cfg.secrets.redact ? redactSecrets(text, loadKnownSecrets(cfg), cfg.secrets.extra_patterns).text : text;
+		if (!cfg.watch.attention_enabled) { send(clean); return; }
+		if (notifyProviders(cfg).length === 0) return;
+		if (budget.charged >= cfg.watch.max_posts_per_run) {
+			appendMetric(cfg, { type: "attention-deferred-notice", text: clean, ts: now });
+			return;
+		}
+		budget.charged++;
+		send(clean);
+	};
+}
+/** Lock file serializing digest sends across overlapping watch ticks (P3). */
+export function digestLockPath(cfg: Config): string {
+	return join(cfg.paths.queue_state, "watch-digest.lock");
+}
+/** Pending incidents grouped by their common link (P3): the same grouped reasons 5A reads. */
+export function groupAttentionIncidents(views: IncidentView[]): { key: string; ids: string[]; reason: string }[] {
+	const out: { key: string; ids: string[]; reason: string }[] = [];
+	for (const v of views) {
+		const key = v.group ?? v.fingerprint;
+		const g = out.find(x => x.key === key);
+		if (g) g.ids.push(v.id); else out.push({ key, ids: [v.id], reason: classifyAttention(v.kind) });
+	}
+	return out;
+}
+function digestLocal(now: number, tz: string): { date: string; minutes: number } {
+	const parts = Intl.DateTimeFormat("en-US", { timeZone: tz, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }).formatToParts(new Date(now * 1000));
+	const get = (t: string): string => parts.find(p => p.type === t)?.value ?? "";
+	return { date: `${get("year")}-${get("month")}-${get("day")}`, minutes: (Number(get("hour")) % 24) * 60 + Number(get("minute")) };
+}
+/** The daily digest is due on the first pass at/after digest_time in digest_tz whose local
+ *  date has no confirmed attention-digest-sent metric. Missed days collapse into this one
+ *  digest (bounded catch-up); a clock moved back before the time is simply not due. */
+export function digestDue(cfg: Config, now: number): { due: boolean; date: string } {
+	const local = digestLocal(now, cfg.watch.digest_tz);
+	const hm = cfg.watch.digest_time.split(":");
+	const atOrAfter = local.minutes >= Number(hm[0] ?? 0) * 60 + Number(hm[1] ?? 0);
+	const sent = readMetricEvents(cfg).some(e => (e.type === "attention-digest-sent" ? e.date === local.date : false));
+	return { due: atOrAfter ? !sent : false, date: local.date };
+}
+/** One redacted digest of everything deferred since the last confirmed digest, sent through
+ *  the same notify seam. Queued is not confirmed: only a notifier promise resolving with
+ *  posted results (postReply shape) or true records attention-digest-sent; anything else is
+ *  retried on the next due pass. Overlapping ticks serialize on the digest file lock. */
+function maybeSendDigest(cfg: Config, notify: WatchDeps["notify"], now: number, hasProvider: boolean): string {
+	if (!cfg.watch.attention_enabled) return "off";
+	if (!hasProvider) return "none";
+	const due = digestDue(cfg, now);
+	if (!due.due) return "not-due";
+	const held = tryLock(digestLockPath(cfg));
+	if (!held) return "locked";
+	try {
+		const events = readMetricEvents(cfg);
+		const sentIds: string[] = [];
+		let lastSentTs = 0;
+		for (const e of events) {
+			if (e.type !== "attention-digest-sent") continue;
+			if (Number(e.ts) > lastSentTs) lastSentTs = Number(e.ts);
+			const ids = Array.isArray(e.incidents) ? e.incidents : [];
+			for (const id of ids) sentIds.push(String(id));
+		}
+		const views = readIncidents(cfg);
+		const pending: IncidentView[] = [];
+		const seenIds: string[] = [];
+		for (const e of events) {
+			if (e.type !== "attention-deferred") continue;
+			if (Number(e.ts) > lastSentTs) {
+				const id = String(e.incident ?? "");
+				const skip = id === "" ? true : (seenIds.includes(id) ? true : sentIds.includes(id));
+				if (!skip) {
+					seenIds.push(id);
+					const v = views.find(x => x.id === id);
+					if (v) { if (!v.resolution) pending.push(v); }
+				}
+			}
+		}
+		const notices = events.filter(e => e.type === "attention-deferred-notice").filter(e => Number(e.ts) > lastSentTs).map(e => String(e.text ?? ""));
+		if (pending.length === 0) { if (notices.length === 0) return "none"; }
+		const lines: string[] = [`📰 daily digest ${due.date} — attention budget`];
+		for (const g of groupAttentionIncidents(pending)) lines.push(`group ${g.key} [${g.reason}]: ${g.ids.join(", ")}`);
+		for (const v of pending) lines.push(`- ${v.id} [${v.kind}] ${v.summary}`);
+		for (const t of notices) lines.push(`- notice: ${t}`);
+		const joined = lines.join("\n");
+		const clean = cfg.secrets.redact ? redactSecrets(joined, loadKnownSecrets(cfg), cfg.secrets.extra_patterns).text : joined;
+		const ids = pending.map(v => v.id);
+		let out: unknown;
+		try {
+			out = notify(clean);
+		} catch (err) {
+			log(cfg.paths.guard_log, `watch digest failed for ${due.date}: ${err instanceof Error ? err.message : String(err)}`);
+			return "failed";
+		}
+		let thenable = false;
+		if (out) {
+			if (typeof out === "object" || typeof out === "function") {
+				if ("then" in out) thenable = typeof out.then === "function";
+			}
+		}
+		if (!thenable) {
+			log(cfg.paths.guard_log, `watch digest queued (unconfirmed) for ${due.date}: ${ids.length} incident(s)`);
+			return "queued";
+		}
+		Promise.resolve(out).then(
+			rs => {
+				const ok = rs === true ? true : (Array.isArray(rs) ? rs.every(r => {
+					if (typeof r === "object") {
+						if (r !== null) {
+							if ("posted" in r) return r.posted === true;
+						}
+					}
+					return false;
+				}) : false);
+				if (ok) appendMetric(cfg, { type: "attention-digest-sent", date: due.date, incidents: ids, ts: now });
+				else log(cfg.paths.guard_log, `watch digest unconfirmed for ${due.date}: provider did not confirm`);
+			},
+			() => log(cfg.paths.guard_log, `watch digest unconfirmed for ${due.date}: send rejected`),
+		);
+		return "queued";
+	} finally {
+		held.release();
+	}
+}
 
 /** The last error-looking line of a unit's user journal, or "" when none is readable. */
 function lastErrorLine(unit: string): string {
@@ -85,8 +241,9 @@ export interface WatchDeps {
 	gather: () => GatedInputs;
 	/** The chat notifier, e.g. a fire-and-forget postReply — injected so tests never post for
 	 *  real. Called at most watch.max_posts_per_run times per run plus one overflow line, and
-	 *  only when a notify provider is configured. */
-	notify: (text: string) => void;
+	 *  only when a notify provider is configured. It may return a promise (the digest awaits
+	 *  its posted results to confirm delivery); a plain void return reads as queued-only. */
+	notify: (text: string) => unknown;
 	/** The forge CLI runner the CI check uses (mr-sweep's CommandRunner), so tests never run glab or gh. */
 	runner: CommandRunner;
 	/** The active plans: the CI check reads their repos and the MRs they name. */
@@ -110,12 +267,16 @@ export interface WatchReport {
 	detectors: IncidentView[];
 	/** Owner messages that first crossed notify.answer_within_min this pass (M8, P9). */
 	ownerWaits: number;
+	/** Attention-budget routing of this pass (plan 20261213_0502): class counts, routine items
+	 *  deferred to the digest this pass, recovered ids, and owner-decision count. */
+	attention: AttentionReport;
 }
 
 /** One problem the watcher found: exactly one addIncident input plus the fields its ⚠ post
  *  needs — the job it is about, when it happened, and the first error line. */
 interface WatchProblem {
 	fingerprint: string;
+	group?: string;
 	kind: string;
 	/** The job or unit the problem is about: the post's subject. */
 	job: string;
@@ -138,6 +299,7 @@ function beatProblems(cfg: Config, beats: Record<string, Heartbeat>, now: number
 		const detail = hb.detail || "no detail";
 		out.push({
 			fingerprint: `watch:beat-failed:${name}`,
+			group: `watch:beat-failed:${name}`,
 			kind: "beat-failed",
 			job: name,
 			at: hb.at,
@@ -151,6 +313,7 @@ function beatProblems(cfg: Config, beats: Record<string, Heartbeat>, now: number
 		if (!hb) {
 			out.push({
 				fingerprint: `watch:beat-stale:${name}`,
+				group: `watch:beat-stale:${name}`,
 				kind: "beat-stale",
 				job: name,
 				at: new Date(now * 1000).toISOString(),
@@ -165,6 +328,7 @@ function beatProblems(cfg: Config, beats: Record<string, Heartbeat>, now: number
 		if (!(ageH > hours)) continue;
 		out.push({
 			fingerprint: `watch:beat-stale:${name}`,
+			group: `watch:beat-stale:${name}`,
 			kind: "beat-stale",
 			job: name,
 			at: hb.at,
@@ -185,6 +349,7 @@ function unitProblems(cfg: Config, listUnits: UnitLister, now: number): WatchPro
 		const err = unit.error || "state failed";
 		out.push({
 			fingerprint: `watch:unit-failed:${unit.name}`,
+			group: "watch:failed-units",
 			kind: "unit-failed",
 			job: unit.name,
 			at: new Date(now * 1000).toISOString(),
@@ -236,30 +401,82 @@ export function watchOnce(cfg: Config, deps: WatchDeps): WatchReport {
 
 	const opened: IncidentView[] = [];
 	const deduped: IncidentView[] = [];
-	const posts: string[] = [];
+	const deferred: IncidentView[] = [];
+	const groupsReport: { key: string; ids: string[]; reason: string }[] = [];
+	const budget: AttentionBudget = { charged: 0 };
+	type PostEntry = { key: string; text: string; incident: IncidentView; cls: AttentionClass };
+	const entries: PostEntry[] = [];
+	const counts = { urgent: 0, blocking: 0, decision: 0, recovered: closedIds.length, routine: 0, unknown: 0 };
+	const hasProvider = notifyProviders(cfg).length > 0;
+	const routineFrom = now - cfg.watch.routine_window_min * 60;
+	let routinePosted = readMetricEvents(cfg).filter(e => e.type === "attention-routine-post").filter(e => inWindow(Number(e.ts), { from: routineFrom, to: now + 1 })).length;
 	for (const p of problems) {
 		if (suppressedByLevel(cfg, p.kind, p.summary)) continue;
 		const { incident, deduped: seen } = addIncident(
 			cfg,
-			{ source: "watch", kind: p.kind, summary: p.summary, evidence: p.evidence, fingerprint: p.fingerprint },
+			{ source: "watch", kind: p.kind, summary: p.summary, evidence: p.evidence, fingerprint: p.fingerprint, group: p.group },
 			now,
 		);
 		log(cfg.paths.guard_log, `incident ${incident.id} [watch/${p.kind}]${seen ? ` sighting #${incident.count}` : " opened"}: ${p.summary}`);
 		(seen ? deduped : opened).push(incident);
+		if (!seen) counts[classifyAttention(p.kind)]++;
 		// Push, not pull (P3): one ⚠ post per NEW incident only — a deduped sighting stays silent.
-		if (!seen) posts.push(`⚠ ${p.job}: ${p.kind} at ${p.at} — ${p.line} (incident ${incident.id})`);
+		// Attention budget (P1): a routine post past the window budget defers to the digest
+		// (recorded on the metric ledger, read by P3) instead of interrupting now.
+		if (!seen) {
+			const text = `⚠ ${p.job}: ${p.kind} at ${p.at} — ${p.line} (incident ${incident.id})`;
+			entries.push({ key: incident.group ?? p.fingerprint, text, incident, cls: classifyAttention(p.kind) });
+		}
 	}
 
-	// At most watch.max_posts_per_run posts per run; the rest fold into one "+N more" line.
-	// Nothing at all when no notify provider is configured (the incidents still opened above).
-	// The seam is injected; the text goes through the same redactor the notify path applies,
-	// since the injected notifier may not scrub by itself (redactSecrets is idempotent, so a
-	// postReply hand-off scrubbing again is stable).
-	if (posts.length > 0 && notifyProviders(cfg).length > 0) {
-		const overflow = posts.splice(cfg.watch.max_posts_per_run);
-		if (overflow.length > 0) posts.push(`+${overflow.length} more, see \`neurastream incident list --open\``);
-		for (const post of posts) {
-			deps.notify(cfg.secrets.redact ? redactSecrets(post, loadKnownSecrets(cfg), cfg.secrets.extra_patterns).text : post);
+	// Sending: budget off keeps today's shape exactly (one post per new incident, at most
+	// watch.max_posts_per_run plus one overflow line). Budget on groups entries by their common
+	// link (explicit group, else fingerprint), charges a grouped post once against the shared
+	// per-run budget, applies the routine window budget per group, and always sends urgent
+	// groups even past the cap. Nothing at all when no notify provider is configured (the
+	// incidents still opened above). Every post goes through the same redactor postReply uses.
+	const sendRedacted = (post: string): void => {
+		deps.notify(cfg.secrets.redact ? redactSecrets(post, loadKnownSecrets(cfg), cfg.secrets.extra_patterns).text : post);
+	};
+	if (hasProvider) {
+		if (!cfg.watch.attention_enabled) {
+			const plain = entries.map(e => e.text);
+			const overflow = plain.splice(cfg.watch.max_posts_per_run);
+			if (overflow.length > 0) plain.push(`+${overflow.length} more, see \`neurastream incident list --open\``);
+			for (const post of plain) sendRedacted(post);
+		} else {
+			const groupList: { key: string; arr: PostEntry[] }[] = [];
+			for (const e of entries) {
+				const g = groupList.find(x => x.key === e.key);
+				if (g) g.arr.push(e); else groupList.push({ key: e.key, arr: [e] });
+			}
+			let overflowCount = 0;
+			for (const { key, arr } of groupList) {
+				const urgent = arr.some(e => e.cls === "urgent");
+				const routine = arr.every(e => e.cls === "routine");
+				groupsReport.push({ key, ids: arr.map(e => e.incident.id), reason: urgent ? "urgent" : (routine ? "routine" : "grouped") });
+				let overBudget = false;
+				if (!urgent) overBudget = budget.charged >= cfg.watch.max_posts_per_run;
+				if (routine) {
+					const overRoutine = routinePosted >= cfg.watch.routine_posts_per_window;
+					if (overRoutine || overBudget) {
+						for (const e of arr) {
+							deferred.push(e.incident);
+							appendMetric(cfg, { type: "attention-deferred", incident: e.incident.id, kind: e.incident.kind, fingerprint: e.incident.fingerprint, group: key, ts: now });
+						}
+						continue;
+					}
+					routinePosted++;
+					appendMetric(cfg, { type: "attention-routine-post", incident: arr[0]?.incident.id ?? "", incidents: arr.map(e => e.incident.id), group: key, ts: now });
+				} else if (overBudget) {
+					overflowCount += arr.length;
+					continue;
+				}
+				budget.charged++;
+				const texts = arr.map(e => e.text);
+				sendRedacted(arr.length === 1 ? texts[0] ?? "" : `⚠ grouped ${key} (${arr.length}):\n${texts.join("\n")}`);
+			}
+			if (overflowCount > 0) sendRedacted(`+${overflowCount} more, see \`neurastream incident list --open\``);
 		}
 	}
 
@@ -272,15 +489,15 @@ export function watchOnce(cfg: Config, deps: WatchDeps): WatchReport {
 			now,
 			tags: deps.tags,
 			source: deps.source,
-			notify: text => deps.notify(cfg.secrets.redact ? redactSecrets(text, loadKnownSecrets(cfg), cfg.secrets.extra_patterns).text : text),
+			notify: budgetedNotify(cfg, deps.notify, budget, now),
 		});
 	}
 	// (e1) P5b: a WORSE rule-level verdict puts back the rule that change moved (before the daily step).
 	if (deps.source) {
-		ruleLevelVerdicts(cfg, { now, source: deps.source, notify: text => deps.notify(cfg.secrets.redact ? redactSecrets(text, loadKnownSecrets(cfg), cfg.secrets.extra_patterns).text : text) });
+		ruleLevelVerdicts(cfg, { now, source: deps.source, notify: budgetedNotify(cfg, deps.notify, budget, now) });
 	}
 	// (e2) P4: the daily rule-tuning step, once per UTC day (the `checked` gate).
-	tuneRules(cfg, now, text => deps.notify(cfg.secrets.redact ? redactSecrets(text, loadKnownSecrets(cfg), cfg.secrets.extra_patterns).text : text));
+	tuneRules(cfg, now, budgetedNotify(cfg, deps.notify, budget, now));
 	// (f) P9: an owner message that crossed notify.answer_within_min with no hand-back counts M8,
 	// one metric per message — the ledger is the once-only marker, not per-pass state.
 	let ownerWaits = 0;
@@ -291,7 +508,9 @@ export function watchOnce(cfg: Config, deps: WatchDeps): WatchReport {
 		ownerWaits++;
 	}
 	if (ownerWaits > 0) log(cfg.paths.guard_log, `watch: M8 ${ownerWaits} owner wait(s) past notify.answer_within_min`);
-	return { opened, deduped, closed, detectors, ownerWaits };
+	counts.decision = ownerWaits;
+	const digest = maybeSendDigest(cfg, deps.notify, now, hasProvider);
+	return { opened, deduped, closed, detectors, ownerWaits, attention: { counts, deferred, recovered: closedIds, decisions: ownerWaits, groups: groupsReport, digest } };
 }
 
 // ---- P4: the daily rule-tuning step (plan 20261110_1746): the levels move by the scores.

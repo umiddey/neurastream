@@ -9,7 +9,7 @@
 // Finding text passes through the shared mask: evidence holds at most 160 chars and long
 // token-like runs (a responseId can look exactly like a credential) never survive verbatim.
 
-import type { TraceEvent } from "./adapter.ts";
+import type { TraceEvent, TraceUsage } from "./adapter.ts";
 import type { Finding } from "./incident-detectors.ts";
 import { maskEvidence } from "./trace-claims.ts";
 
@@ -168,10 +168,8 @@ export function costMismatch(events: TraceEvent[], prices: Record<string, Provid
 		if (e.kind !== "usage" || !e.model || !e.usage) continue;
 		const u = e.usage;
 		if (!(u.totalTokens > 0)) continue;
-		const bare = e.model.includes("/") ? e.model.slice(e.model.indexOf("/") + 1) : e.model;
-		const price = prices[e.model] ?? prices[bare];
-		if (!price) continue;
-		const expected = (u.input * price.input + u.output * price.output + u.cacheRead * price.cache_read + u.cacheWrite * price.cache_write) / 1_000_000;
+		const expected = nominalCost(e.model, u, prices);
+		if (expected === null) continue;
 		const billed = u.cost;
 		const off = expected > 0 ? Math.abs(billed - expected) / expected : Math.abs(billed);
 		if (!(off > 0.2)) continue;
@@ -181,6 +179,14 @@ export function costMismatch(events: TraceEvent[], prices: Record<string, Provid
 			`cost-mismatch:${e.runId}:${e.model}`);
 	}
 	return out;
+}
+
+/** The existing token schedule values usage, never a subscription bill. Missing prices stay null. */
+export function nominalCost(model: string, usage: TraceUsage, prices: Record<string, ProviderPrice>): number | null {
+	const bare = model.includes("/") ? model.slice(model.indexOf("/") + 1) : model;
+	const price = prices[model] ?? prices[bare];
+	if (!price || ![price.input, price.output, price.cache_read, price.cache_write].every(n => Number.isFinite(n) && n >= 0)) return null;
+	return (usage.input * price.input + usage.output * price.output + usage.cacheRead * price.cache_read + usage.cacheWrite * price.cache_write) / 1_000_000;
 }
 
 /** What the provider-honesty rules need from config (cfg.traces.provider). */

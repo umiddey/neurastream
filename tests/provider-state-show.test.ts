@@ -14,7 +14,7 @@ import { nowSec, strftime } from "../src/core/clock.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
 import { mainStartText } from "../src/core/main-start.ts";
 import { noteRequest } from "../src/core/rollover.ts";
-import { recordOut } from "../src/core/provider-state.ts";
+import { harnessProviderLines, providersLine, recordOut } from "../src/core/provider-state.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "pstate-show-"));
 // Inherited QUEUE_* (the caller's live session, or an in-process adapter in an earlier test
@@ -146,4 +146,17 @@ test("agent-ledger --cap shows a key-spent provider as out (spent) and --provide
 	const plan = ledger(["--cap", "--provider", "openrouter", "--slots", "1"], loaded);
 	expect(plan.code).not.toBe(0);
 	expect(plan.out).toContain("planned provider: openrouter, current=0, slots=1, allowed=False");
+});
+
+test("providers line appends quota tightest from the harness snapshot only when advisory is enabled", () => {
+	const cfg = sandbox();
+	cfg.spawn.profiles = { a1: { provider: "zai" } };
+	cfg.ledger.prefer = [];
+	const now = nowSec();
+	const row = { provider: "zai", unusable: null, blockedUntil: null, partial: [], windows: [{ window: "short", account: "shared", scope: "*", remaining: 20, total: 100, unit: "requests", resetAt: now + 3600, source: "adapter", observedAt: now }] };
+	recordOut(cfg, "zai", now - 60, "quota-reset", now);
+	harnessProviderLines(cfg, [row], now);
+	expect(providersLine(cfg, now)).toBe("providers: zai free");
+	cfg.quota.advisory_enabled = true;
+	expect(providersLine(cfg, now)).toContain("providers: zai free · quota tightest: zai short headroom 20 requests");
 });

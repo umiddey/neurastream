@@ -8,6 +8,7 @@ import type { Config } from "../src/core/config.ts";
 import { loadConfig } from "../src/core/config.ts";
 import { PLACEHOLDER } from "../src/core/secret-redact.ts";
 import { writeLevels, type RuleLevels } from "../src/core/rule-levels.ts";
+import { runRules } from "../src/cli/rules.ts";
 
 const roots: string[] = [];
 afterAll(() => {
@@ -88,6 +89,50 @@ function overEditLimit(id: string, use: Config) {
 	return { file, j: postTool(state, main, id, "write", { path: file }, repo, use, false) };
 }
 
+function explainOut(): string[] {
+	const lines: string[] = [];
+	const orig = console.log;
+	console.log = (...a: unknown[]) => { lines.push(a.map(String).join(" ")); };
+	try {
+		runRules(["explain", "tool.unjudged"], { home: root });
+	} finally {
+		console.log = orig;
+	}
+	return lines;
+}
+
+// The post-side git-failure fixture with guard tuning on and tool.unjudged stored at `level`:
+// postTool adds the refusal after judgment, bypassing tuned, so both files must stay put.
+function unjudgedGitFail(level: "tell" | "off", callId: string) {
+	const u = join(repo, "u");
+	mkdirSync(u);
+	writeFileSync(join(u, "a.txt"), "a\n");
+	writeLevels(cfg, { rules: { "tool.unjudged": levelOf(level) } });
+	const cfgFile = join(root, ".config/neurastream/config.yml");
+	writeFileSync(cfgFile, `${readFileSync(cfgFile, "utf8")}tuning:\n  guards: true\n`);
+	saveCall(state, main, callId, "bash", input, repo, on(), 0);
+	writeFileSync(join(u, "b.txt"), "b\n");
+	writeFileSync(join(repo, ".git/index"), "garbage");
+	const j = postTool(state, main, callId, "bash", input, repo, on(), false);
+	return { j, a: join(u, "a.txt"), b: join(u, "b.txt") };
+}
+
+test("tool.unjudged at tell with tuning on: postTool still refuses, both files stay, explain agrees", () => {
+	const { j, a, b } = unjudgedGitFail("tell", "u-tell");
+	expect(j?.reasons.join("\n")).toContain("[rule tool.unjudged]");
+	expect(readFileSync(a, "utf8")).toBe("a\n");
+	expect(readFileSync(b, "utf8")).toBe("b\n");
+	expect(explainOut()).toEqual(["tool.unjudged configured=- effective=block cause=tuning does not apply (unconditional refusal)"]);
+});
+
+test("tool.unjudged at off with tuning on: postTool still refuses, both files stay, explain agrees", () => {
+	const { j, a, b } = unjudgedGitFail("off", "u-off");
+	expect(j?.reasons.join("\n")).toContain("[rule tool.unjudged]");
+	expect(readFileSync(a, "utf8")).toBe("a\n");
+	expect(readFileSync(b, "utf8")).toBe("b\n");
+	expect(explainOut()).toEqual(["tool.unjudged configured=- effective=block cause=tuning does not apply (unconditional refusal)"]);
+});
+
 test("sub.rule at block (unset): the placeholder write is restored and the refusal carries its rule", () => {
 	const { file, j } = placeholderWrite("c-block", on());
 	expect(readFileSync(file, "utf8")).toBe("export const a = 1;\n");
@@ -109,6 +154,34 @@ test("sub.rule at off: the placeholder write is kept silently", () => {
 	expect(readFileSync(file, "utf8")).toContain(PLACEHOLDER);
 	expect(j?.reasons).toEqual([]);
 	expect(j?.notes).toEqual([]);
+});
+
+test("sub.rule at explicit block: the placeholder write is restored, and the BLOCK line is logged", () => {
+	writeLevels(cfg, { rules: { "sub.rule": levelOf("block") } });
+	writeFileSync(join(root, "plan-guard.log"), "");
+	const { file, j } = placeholderWrite("c-explicit-block", on());
+	expect(readFileSync(file, "utf8")).toBe("export const a = 1;\n");
+	expect(j?.reasons).toEqual([PLACEHOLDER_REASON]);
+	expect(readFileSync(join(root, "plan-guard.log"), "utf8")).toContain("rule=sub.rule");
+});
+
+// Changes log after tuned() (unlike tool's pre-tuned BLOCK): at tell the change is kept, noted,
+// and no BLOCK line for the rule is written. Logged blocks and effective refusals coincide here.
+test("sub.rule at tell: the placeholder write is kept and noted, with no BLOCK line logged", () => {
+	writeLevels(cfg, { rules: { "sub.rule": levelOf("tell") } });
+	writeFileSync(join(root, "plan-guard.log"), "");
+	const { file, j } = placeholderWrite("c-tell-nolog", on());
+	expect(readFileSync(file, "utf8")).toContain(PLACEHOLDER);
+	expect(j?.notes).toEqual([PLACEHOLDER_REASON]);
+	const logged = existsSync(join(root, "plan-guard.log")) ? readFileSync(join(root, "plan-guard.log"), "utf8") : "";
+	expect(logged).not.toContain("rule=sub.rule");
+});
+
+test("sub.rule with a corrupt levels file: the placeholder write is restored and refused", () => {
+	writeFileSync(join(state, "rule-levels.json"), "{ not json");
+	const { file, j } = placeholderWrite("c-corrupt", on());
+	expect(readFileSync(file, "utf8")).toBe("export const a = 1;\n");
+	expect(j?.reasons).toEqual([PLACEHOLDER_REASON]);
 });
 
 test("tuning.guards off: a sub.rule at tell still restores the write", () => {

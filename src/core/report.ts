@@ -9,6 +9,9 @@ import { flipRecords, gitOut, readLabels } from "./labels.ts";
 import { readIncidents, type IncidentView } from "./incidents.ts";
 import {
 	m1,
+	spendEconomics,
+	spendLines,
+	type SpendEconomics,
 	m2,
 	m3,
 	m4,
@@ -353,7 +356,7 @@ export interface BloatSummary {
 	largest: { runId: string; firstCall: number } | null;
 }
 
-export function buildReport(cfg: Config, source: RunSource, days: number, now: number, provider?: ProviderSummary, bloat?: BloatSummary): Report {
+export function buildReport(cfg: Config, source: RunSource, days: number, now: number, provider?: ProviderSummary, bloat?: BloatSummary, spend?: SpendEconomics): Report {
 	const inp = loadInputs(cfg, source, now, days);
 	const events = [...inp.events, ...readMetricEvents(cfg)];
 	const blocks = readBlocks(cfg);
@@ -413,6 +416,7 @@ export function buildReport(cfg: Config, source: RunSource, days: number, now: n
 		...table,
 		"",
 		...detail(c),
+		...spendLines(spend ?? spendEconomics(cfg, [], events, cur)),
 		"",
 		...quality,
 		"",

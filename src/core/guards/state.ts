@@ -15,7 +15,7 @@ import { MAIN_ONLY_LINE } from "../plan-approval.ts";
 import * as q from "../queue/lib.ts";
 import type { Plan } from "../queue/lib.ts";
 import { ownerText, UNANSWERED_PREFIX } from "../rollover.ts";
-import { levelFor, readLevels } from "../rule-levels.ts";
+import { readLevels, resolveLevel, type Level, type LevelCause } from "../rule-levels.ts";
 
 export const ALLOW: Decision = { allow: true, reason: "" };
 
@@ -512,14 +512,37 @@ export function ruleOf(reason: string): string | undefined {
 	return /\[rule ([\w.-]+)\]$/.exec(reason)?.[1];
 }
 
-/** Applies the owner's rule level to a refusal. Only with `tuning.guards` on; a refusal with no `[rule <id>]` suffix, or a pinned, unset or corrupt id, stays `block`. */
+/** Why a refusal stands or falls under guard tuning: a level cause, or tuning itself off. */
+export type RefusalCause = LevelCause | "disabled";
+
+export interface RefusalExplanation {
+	id: string;
+	/** The level stored for the id, or null when none can be read (missing, corrupt, invalid). */
+	configured: Level | null;
+	/** Effective outcome for a refusal under this id: `block` stands; `tell` allows with the reason kept; `off` allows silently. */
+	effective: Level;
+	cause: RefusalCause;
+}
+
+/** The pure refusal mapping shared by `tuned` and `explainRefusal`: block keeps the Decision itself; tell allows keeping the reason; off allows silently. */
+function applyResolution(d: Decision, level: Level): Decision {
+	if (level === "block") return d;
+	return { allow: true, reason: level === "tell" ? d.reason : "" };
+}
+
+/** Applies the owner's rule level to a refusal. Only with `tuning.guards` on; a refusal with no rule suffix, or a pinned, unset or corrupt id, stays `block`. */
 export function tuned(d: Decision, cfg: Config): Decision {
 	if (d.allow || !cfg.tuning.guards) return d;
 	const id = ruleOf(d.reason);
 	if (!id) return d;
-	const level = levelFor(readLevels(cfg), id);
-	if (level === "block") return d;
-	return { allow: true, reason: level === "tell" ? d.reason : "" };
+	return applyResolution(d, resolveLevel(readLevels(cfg), id).level);
+}
+
+/** Offline twin of `tuned` for one rule id: what a refusal under this id would do, and why. With tuning off the refusal stands whatever the stored level (`disabled`); the configured level is still read for display. */
+export function explainRefusal(id: string, cfg: Config): RefusalExplanation {
+	const res = resolveLevel(readLevels(cfg), id);
+	if (!cfg.tuning.guards) return { id, configured: res.configured, effective: "block", cause: "disabled" };
+	return { id, configured: res.configured, effective: res.level, cause: res.cause };
 }
 
 /** Epoch ms when the owner's open unlock window closes, or null when the guard is locked. */

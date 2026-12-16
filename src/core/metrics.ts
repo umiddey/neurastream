@@ -6,7 +6,8 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Config } from "./config.ts";
-import type { Run, RunSource } from "./adapter.ts";
+import type { Run, RunSource, TraceEvent } from "./adapter.ts";
+import { nominalCost } from "./trace-provider.ts";
 import { readEvents } from "./agent-score.ts";
 import { ownerText } from "./rollover.ts";
 
@@ -73,6 +74,86 @@ export function readMetricEvents(cfg: Config): Ev[] {
 	return out;
 }
 
+/** Explicit money evidence lives in metrics.jsonl alongside the other recorded facts. */
+export interface Charge {
+	type: "charge";
+	id: string;
+	account: string;
+	amount: number;
+	currency: string;
+	source: string;
+	ts: number;
+	kind: "marginal" | "fixed";
+	from?: number;
+	to?: number;
+}
+
+export interface SpendEconomics {
+	nominal: { amount: number | null; currency: string; priced: number; missing: number; undated: number; source: string };
+	charges: Charge[];
+	fixed: { account: string; from: number; to: number; amount: number; currency: string; source: string; partial: boolean }[];
+	coverage: string;
+}
+
+/** No recorded charge is synthesized from token usage; zero is evidence only when explicitly recorded. */
+export function isCharge(e: Ev): e is Ev & Charge {
+	return e.type === "charge" && typeof e.id === "string" && !!e.id.trim() &&
+		typeof e.account === "string" && !!e.account.trim() && typeof e.source === "string" && !!e.source.trim() &&
+		typeof e.currency === "string" && /^[A-Z]{3}$/.test(e.currency) &&
+		typeof e.amount === "number" && Number.isFinite(e.amount) && e.amount >= 0 &&
+		typeof e.ts === "number" && Number.isFinite(e.ts) &&
+		(e.kind === "marginal" || (e.kind === "fixed" && typeof e.from === "number" && Number.isFinite(e.from) &&
+			typeof e.to === "number" && Number.isFinite(e.to) && e.from < e.to));
+}
+
+/** Fixed expense belongs to the period's start, never prorated or multiplied by models using an account. */
+export function spendEconomics(cfg: Config, usage: Iterable<TraceEvent>, events: Ev[], w: Window): SpendEconomics {
+	let amount = 0;
+	let priced = 0;
+	let missing = 0;
+	let undated = 0;
+	for (const e of usage) {
+		if (e.kind !== "usage" || !e.usage) continue;
+		if (e.ts === null) { undated++; continue; }
+		if (!inWindow(e.ts, w)) continue;
+		const cost = e.model ? nominalCost(e.model, e.usage, cfg.traces.provider.prices) : null;
+		if (cost === null) missing++;
+		else { amount += cost; priced++; }
+	}
+	const latest = new Map<string, Charge>();
+	for (const e of events) if (isCharge(e)) latest.set(e.id, e);
+	const all = [...latest.values()];
+	// A fixed charge belongs to its billing period: any window overlapping that period shows it
+	// (once, in full — never prorated); marginal charges land on their recorded time.
+	const charges = all.filter(e => e.kind === "fixed" ? w.to - e.from! > 0 && e.to! - w.from > 0 : inWindow(e.ts, w));
+	const fixed: SpendEconomics["fixed"] = [];
+	for (const [account, terms] of Object.entries(cfg.quota.accounts)) {
+		for (const period of terms.periods) {
+			if (period.to <= w.from || period.from >= w.to) continue;
+			const recorded = all.some(e => e.kind === "fixed" && e.account === account && e.from === period.from && e.to === period.to);
+			if (!recorded) fixed.push({
+				account, ...period, amount: inWindow(period.from, w) ? terms.fixed_fee : 0, currency: terms.currency,
+				source: "quota.accounts", partial: period.from < w.from || period.to > w.to,
+			});
+		}
+	}
+	return {
+		nominal: { amount: priced ? amount : null, currency: cfg.quota.nominal_currency, priced, missing, undated, source: "traces.provider.prices" },
+		charges, fixed, coverage: "Recorded charges only; invoice coverage unknown. Configured fees are not proof of payment.",
+	};
+}
+
+/** Shared text for metrics and Spend; currencies and evidence remain separate, never summed across currencies. */
+export function spendLines(view: SpendEconomics): string[] {
+	const n = view.nominal;
+	return [
+		`Nominal usage: ${n.amount === null ? "unknown" : `${n.currency} ${n.amount.toFixed(6)}`} (${n.source}; priced ${n.priced}, missing prices ${n.missing}, undated ${n.undated})`,
+		...view.charges.map(e => `Recorded ${e.kind === "marginal" ? "marginal spend" : "fixed expense"}: ${e.currency} ${e.amount.toFixed(2)} account ${e.account} (${e.source}; id ${e.id})`),
+		...view.fixed.map(e => `Configured fixed expense: ${e.currency} ${e.amount.toFixed(2)} account ${e.account} period [${e.from}, ${e.to})${e.partial ? " partial period; no proration" : ""} (${e.source})`),
+		view.coverage,
+	];
+}
+
 // ---- M1, M2: cost and idle calls per merge ----
 
 export interface M1 {
@@ -124,7 +205,7 @@ export function m2(inp: Inputs, w: Window): M2 {
 	);
 	const top = idle
 		.map((r) => ({ id: r.id, calls: r.calls }))
-		.sort((a, b) => b.calls - a.calls || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+		.toSorted((a, b) => b.calls - a.calls || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
 		.slice(0, 3);
 	return { calls: idle.reduce((s, r) => s + r.calls, 0), top };
 }
@@ -204,9 +285,7 @@ export function m4(runs: Run[], w: Window, patterns: RegExp[]): M4 {
 				const own = ownerText(text);
 				if (own !== undefined && patterns.some((p) => p.test(own))) out.corrections++;
 			} else if (m.role === "assistant") {
-				const last = blocks(m.text)
-					.filter((b) => b.type === "text")
-					.at(-1);
+				const last = blocks(m.text).findLast((b) => b.type === "text");
 				if (last?.text.trimEnd().endsWith("?")) out.questions++;
 			}
 		}
@@ -260,13 +339,13 @@ export interface M5 {
 }
 
 /** M5: BLOCK lines in the window, false-alarm events in the window, and the 3 most common reasons. */
-export function m5(blocks: GuardBlock[], events: Ev[], w: Window): M5 {
-	const inBlocks = blocks.filter((b) => inWindow(b.ts, w));
+export function m5(allBlocks: GuardBlock[], events: Ev[], w: Window): M5 {
+	const inBlocks = allBlocks.filter((b) => inWindow(b.ts, w));
 	const counts = new Map<string, number>();
 	for (const b of inBlocks) counts.set(b.reason, (counts.get(b.reason) ?? 0) + 1);
 	const top = [...counts]
 		.map(([reason, count]) => ({ reason, count }))
-		.sort((a, b) => b.count - a.count || (a.reason < b.reason ? -1 : a.reason > b.reason ? 1 : 0))
+		.toSorted((a, b) => b.count - a.count || (a.reason < b.reason ? -1 : a.reason > b.reason ? 1 : 0))
 		.slice(0, 3);
 	return {
 		blocks: inBlocks.length,
@@ -294,7 +373,7 @@ export interface DailyCheck {
  * The ranked daily numbers: M1-M5 for the last 24h against the 7 days before. Count metrics
  * become daily means (÷7); M1 per merge and M3 mean tries are averages already.
  */
-export function dailyChecks(cfg: Config, inp: Inputs, blocks: GuardBlock[], now: number): DailyCheck[] {
+export function dailyChecks(cfg: Config, inp: Inputs, allBlocks: GuardBlock[], now: number): DailyCheck[] {
 	const cur = windows(now, 1).cur;
 	const before = { from: now - 8 * DAY, to: now - DAY };
 	const patterns = cfg.metrics.correction_patterns.map(p => new RegExp(p, "i"));
@@ -303,24 +382,23 @@ export function dailyChecks(cfg: Config, inp: Inputs, blocks: GuardBlock[], now:
 		m2: m2(inp, cur),
 		m3: m3(inp.events, cur),
 		m4: m4(inp.runs, cur, patterns),
-		m5: m5(blocks, inp.events, cur),
+		m5: m5(allBlocks, inp.events, cur),
 	};
 	const b = {
 		m1: m1(inp, before),
 		m2: m2(inp, before),
 		m3: m3(inp.events, before),
 		m4: m4(inp.runs, before, patterns),
-		m5: m5(blocks, inp.events, before),
+		m5: m5(allBlocks, inp.events, before),
 	};
-	const perDay = (v: number) => v / 7;
 	const floor = (key: string) => cfg.incidents.daily_floor[key] ?? 0;
 	return [
 		{ key: "m1", label: "M1 cost per merge", cur: a.m1.perMerge, mean: b.m1.perMerge, floor: floor("m1") },
-		{ key: "m2", label: "M2 idle calls", cur: a.m2.calls, mean: perDay(b.m2.calls), floor: floor("m2") },
+		{ key: "m2", label: "M2 idle calls", cur: a.m2.calls, mean: b.m2.calls / 7, floor: floor("m2") },
 		{ key: "m3", label: "M3 mean CI tries", cur: a.m3.mean, mean: b.m3.mean, floor: floor("m3") },
-		{ key: "m4_corrections", label: "M4 owner corrections", cur: a.m4.corrections, mean: perDay(b.m4.corrections), floor: floor("m4_corrections") },
-		{ key: "m4_questions", label: "M4 Main questions", cur: a.m4.questions, mean: perDay(b.m4.questions), floor: floor("m4_questions") },
-		{ key: "m5", label: "M5 guard blocks", cur: a.m5.blocks, mean: perDay(b.m5.blocks), floor: floor("m5") },
+		{ key: "m4_corrections", label: "M4 owner corrections", cur: a.m4.corrections, mean: b.m4.corrections / 7, floor: floor("m4_corrections") },
+		{ key: "m4_questions", label: "M4 Main questions", cur: a.m4.questions, mean: b.m4.questions / 7, floor: floor("m4_questions") },
+		{ key: "m5", label: "M5 guard blocks", cur: a.m5.blocks, mean: b.m5.blocks / 7, floor: floor("m5") },
 	];
 }
 

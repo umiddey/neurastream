@@ -5,7 +5,7 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ConfigError, loadConfig, type Config } from "../core/config.ts";
-import { appendMetric, readMetricEvents } from "../core/metrics.ts";
+import { appendMetric, isCharge, readMetricEvents, spendEconomics, type Window, type SpendEconomics } from "../core/metrics.ts";
 import { recordCiMr } from "../core/ci.ts";
 import { nowSec } from "../core/clock.ts";
 import type { RunSource } from "../core/adapter.ts";
@@ -25,6 +25,7 @@ export const METRICS_USAGE = [
 	'       neurastream metrics false-alarm <log-ts> --why "<text>"',
 	'       neurastream metrics rule "<text>" --approved|--rejected',
 	"       neurastream metrics report [--days N]",
+	"       neurastream metrics charge --id <id> --account <account> --amount <number> --currency <ISO> --source <evidence> [--fixed --from <epoch> --to <epoch>]",
 	"       neurastream metrics features [--days N] [--json]",
 	"       neurastream metrics releases [--days N] [--json]",
 ].join("\n");
@@ -125,6 +126,35 @@ function bloatSummary(cfg: Config, now: number, days: number): BloatSummary {
 	return { runs, flagged, largest };
 }
 
+/** Reuses the adapter's trace parser and the existing metric ledger for every spend surface. */
+export function readSpend(cfg: Config, w: Window): SpendEconomics {
+	const adapter = getAdapter(cfg);
+	const root = cfg.adapter?.sessions ?? "";
+	const source = adapter.traceSource(root);
+	function* usage() {
+		for (const run of adapter.traceRuns(root)) {
+			if (run.mtimeSec < w.from) continue;
+			yield* source.events(run.runId);
+		}
+	}
+	return spendEconomics(cfg, usage(), readMetricEvents(cfg), w);
+}
+
+/** Record an invoice/receipt observation, including explicit free usage, without inferring it from tokens. */
+export function recordCharge(cfg: Config, args: string[], now: number): number {
+	const fixed = args.includes("--fixed");
+	const charge = {
+		type: "charge", id: flagValue(args, "--id"), account: flagValue(args, "--account"),
+		amount: Number(flagValue(args, "--amount")), currency: flagValue(args, "--currency"), source: flagValue(args, "--source"),
+		ts: now, kind: fixed ? "fixed" : "marginal",
+		...(fixed ? { from: Number(flagValue(args, "--from")), to: Number(flagValue(args, "--to")) } : {}),
+	};
+	if (!isCharge(charge)) { console.error(METRICS_USAGE); return 2; }
+	appendMetric(cfg, charge);
+	console.log(`charge recorded: ${charge.id}`);
+	return 0;
+}
+
 /** Writes notes/metrics.md and prints the same report: this window against the previous one. */
 export function reportCmd(cfg: Config, source: RunSource, args: string[], now: number): number {
 	const raw = flagValue(args, "--days");
@@ -133,7 +163,7 @@ export function reportCmd(cfg: Config, source: RunSource, args: string[], now: n
 		console.error(METRICS_USAGE);
 		return 2;
 	}
-	const { md, text } = buildReport(cfg, source, days, now, providerSummary(cfg, now, days), bloatSummary(cfg, now, days));
+	const { md, text } = buildReport(cfg, source, days, now, providerSummary(cfg, now, days), bloatSummary(cfg, now, days), readSpend(cfg, { from: now - days * 86400, to: now }));
 	mkdirSync(cfg.paths.notes, { recursive: true });
 	writeFileSync(join(cfg.paths.notes, "metrics.md"), md);
 	console.log(text);
@@ -274,6 +304,7 @@ export async function runMetrics(args: string[]): Promise<number> {
 	const [sub = "", ...rest] = args;
 	const now = nowSec();
 	if (sub === "ci") return recordCi(cfg, rest[0] ?? "", rest[1] ?? "", now);
+	if (sub === "charge") return recordCharge(cfg, rest, now);
 	if (sub === "report") return withHeartbeat(cfg, "metrics-report", () => reportCmd(cfg, getAdapter(cfg).runSource(cfg), rest, now));
 	if (sub === "features") return featuresCmd(cfg, getAdapter(cfg).runSource(cfg), rest, now);
 	if (sub === "releases") return releasesCmd(cfg, getAdapter(cfg).runSource(cfg), rest, now);
