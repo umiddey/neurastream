@@ -11,9 +11,11 @@ import { join } from "node:path";
 import { ompRunSource } from "../src/adapters/omp/sessions.ts";
 import type { Run, RunMessage, TraceEvent } from "../src/core/adapter.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
-import { attributeCosts, chainTimeline, chains, closeTime, featuresReport, gatherTags, loadPlans, prepareActivity, prepareLedger, registryTags, releasesReport, toolActivity, type ActivityAttempt, type PlanNode } from "../src/core/results.ts";
+import { activityWindow, attributeCosts, chainTimeline, chains, closeTime, featuresReport, gatherTags, loadPlans, prepareActivity, prepareLedger, registryTags, releasesReport, toolActivity, type ActivityAttempt, type PlanNode } from "../src/core/results.ts";
+import { MultiRunSource } from "../src/core/adapter.ts";
 import { appendMetric, type Ev } from "../src/core/metrics.ts";
 import { realish } from "../src/core/queue/lib.ts";
+import type { IncidentView } from "../src/core/incidents.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "ns-results-"));
 const HOME = join(TMP, "home");
@@ -199,6 +201,87 @@ test("activity: waste joins first-match full-trace ordinal to its single mixed-m
 	expect(activityAmounts(a)).toEqual({ verification: 6 });
 	expect(a.calls.map(c => c.wasted)).toEqual([false, true]);
 	expect(a.units[0]!.wasteShare).toBe(0.5);
+});
+
+test("activity windows: Main message/call dates, sub-entry dates, undated lanes and half-open boundaries reconcile", () => {
+	const main = fakeRun("main", "main", 15, [99, 100, 199, 200, null].map((ts, i) => ({ role: "assistant", cost: 3, ts, text: "", messageKey: `m${i}` })));
+	const prior = fakeRun("prior", "sub", 6, [msg("user", 0, 99, "")]);
+	const current = fakeRun("current", "sub", 6, [msg("user", 0, 100, "")]);
+	const traces = new Map<Run, TraceEvent[]>([
+		[main, main.messages.map(m => activityTool(m.messageKey, "read", 3, undefined, m.ts))],
+		[prior, [activityTool("p", "edit", 6, undefined, 150)]],
+		[current, [activityTool("c", "edit", 6, undefined, 250)]],
+	]);
+	const runs = [main, prior, current];
+	const ledger = prepareLedger(runs, [], null);
+	const prep = prepareActivity(CFG, ledger, traces);
+	const view = activityWindow(prep, 100, 200);
+	expect(view.recorded).toBe(12);
+	expect(view.buckets.reduce((sum, b) => sum + b.recorded, 0)).toBe(view.recorded);
+	expect(view.calls).toBe(3);
+	expect(view.undated).toEqual({ recorded: 3, calls: 1, assistantUnits: 1 });
+	expect(view.coverage).toMatchObject({ attempts: 2, traceCoveredAttempts: 2, assistantUnits: 3, pricedUnits: 3 });
+	const att = attributeCosts(runs, [], 100, 200);
+	expect(view.ownership.direct + view.ownership.estimated + view.ownership.unattributed).toBe(att.spend);
+	expect(view.ownership.overhead).toBe(att.overhead);
+	const prev = activityWindow(prep, 0, 100);
+	expect(prev.recorded).toBe(9);
+	expect(prev.calls).toBe(2);
+	expect(view.buckets.find(b => b.category === "implementation")!.recorded).toBe(6);
+	expect(activityWindow(prep, 300, 400).buckets.every(b => b.callShare === null && b.recordedShare === null && b.nominalShare === null)).toBe(true);
+});
+test("activity windows: first user then startedAt then lastWriteAt determines the whole retained sub", () => {
+	const runs = [
+		{ ...fakeRun("first", "sub", 2, [msg("user", 0, 150, "")]), startedAt: 50, lastWriteAt: 300 },
+		{ ...fakeRun("start", "sub", 3, [msg("user", 0, null, "")]), startedAt: 110, lastWriteAt: 300 },
+		{ ...fakeRun("write", "sub", 4, []), startedAt: null, lastWriteAt: 120 },
+	];
+	const prep = prepareActivity(CFG, prepareLedger(runs, [], null), new Map());
+	expect(prep.attempts.map(a => a.enteredAt).toSorted()).toEqual([110, 120, 150]);
+	const view = activityWindow(prep, 100, 200);
+	expect(view.recorded).toBe(9);
+	expect(view.buckets.find(b => b.category === "unknown")!.recorded).toBe(9);
+	expect(view.coverage).toMatchObject({ attempts: 3, traceCoveredAttempts: 0 });
+});
+test("activity outcomes: failed self-review is investigation plus maintenance; only cancellation and explicit recovery qualify", () => {
+	const own = tlNode(ALPHA, NSREPO, []);
+	const cancelled = { ...tlNode(GAMMA, REPO, []), cancelled: true };
+	const active = tlNode(FIX, REPO, []);
+	const review = { ...fakeRun("review", "sub", 6, [msg("user", 0, 100, "")]), plan: own.file, role: "reviewer", phase: "P1", status: "died" as const };
+	const abandon = { ...fakeRun("cancel", "sub", 2, [msg("user", 0, 100, "")]), plan: cancelled.file, phase: "P1" };
+	const runs: Run[] = [review, abandon];
+	for (const status of ["running", "waiting", "died"] as const) runs.push({ ...fakeRun(status, "sub", 1, [msg("user", 0, 100, "")]), plan: active.file, phase: "P1", status });
+	const ledger = prepareLedger(runs, [own, cancelled, active], NSREPO);
+	const incidents = [{ id: "incident", summary: "explicit fix", evidence: "", resolution: { type: "fixed", id: "incident", plan: own.file, ts: 150 } }] as IncidentView[];
+	const prep = prepareActivity(CFG, ledger, new Map([[review, [{ kind: "assistantText", runId: review.id, messageKey: "r", ts: 100, text: "FAIL", usage: { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1, cost: 6 } }]]]), { incidents });
+	const view = activityWindow(prep, 100, 200);
+	expect(view.recorded).toBe(11);
+	expect(view.buckets.find(b => b.category === "investigation")!.recorded).toBe(6);
+	expect(view.overlays).toMatchObject({ repository: { maintenance: 6, product: 5, unknown: 0 }, abandoned: 2, abandonmentUnknown: 9, recovery: 6, recoveryUnknown: 5, waste: { calls: 0, recorded: 0 } });
+});
+test("activity ownership: same-stem cross-repo Main ambiguity stays unknown without changing exclusive or 3B sums", () => {
+	const nodes = [tlNode(ALPHA, REPO, []), tlNode(ALPHA, NSREPO, [])];
+	const main = fakeRun("main", "main", 4, [msg("user", 0, 100, ALPHA), { ...msg("assistant", 4, 101, ""), messageKey: "m" }]);
+	const prep = prepareActivity(CFG, prepareLedger([main], nodes, NSREPO), new Map([[main, [activityTool("m", "read", 4)]]]));
+	const view = activityWindow(prep, 100, 200);
+	expect(view.recorded).toBe(4);
+	expect(view.ownership.estimated).toBe(4);
+	expect(view.overlays.repository).toEqual({ product: 0, maintenance: 0, unknown: 4 });
+	expect(view.buckets.find(b => b.category === "investigation")!.recorded).toBe(4);
+});
+test("activity retention: rollover duplicates collapse once, retries and uncertain unknown starts survive", () => {
+	const old = { ...fakeRun("same", "sub", 1, []), startedAt: 100, launchStart: 100, lastWriteAt: 110 };
+	const newer = { ...old, cost: 2, lastWriteAt: 150 };
+	const retry = { ...old, cost: 3, startedAt: 120, launchStart: 120, lastWriteAt: 160 };
+	const uncertain = { ...fakeRun("unknown", "sub", 4, []), startedAt: null, lastWriteAt: 130 };
+	const other = { ...uncertain, cost: 5, lastWriteAt: 140 };
+	const sources = [old, newer, retry, uncertain, other].map(r => ({ listRuns: () => [r], mainSession: () => null }));
+	const runs = new MultiRunSource(sources).listRuns(0);
+	const prep = prepareActivity(CFG, prepareLedger(runs, [], null), new Map());
+	const view = activityWindow(prep, 100, 200);
+	expect(view.recorded).toBe(14);
+	expect(view.coverage).toMatchObject({ retainedAttempts: 4, attempts: 4, traceCoveredAttempts: 0, historyFrom: 100 });
+	expect(view.confidence.unknown.recorded).toBe(14);
 });
 
 // --- P1: the omp mapper stamps messages ---

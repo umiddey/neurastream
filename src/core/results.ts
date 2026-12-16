@@ -8,6 +8,7 @@ import path from "node:path";
 import type { Run, TraceEvent } from "./adapter.ts";
 import { splitShell } from "./blockers.ts";
 import { efficiencyRules, runEfficiency } from "./trace-efficiency.ts";
+import { nominalCost } from "./trace-provider.ts";
 import type { Config } from "./config.ts";
 import { buildEpisodes, matchRunEvidence, type EpisodeScoreEvent } from "./episodes.ts";
 import { MultiRunSource } from "./adapter.ts";
@@ -37,6 +38,7 @@ export interface PlanNode {
 	/** Goal stems only other repos hold: real links loadPlans cannot resolve locally, flagged rather than followed. */
 	ambiguous: string[];
 	archived: boolean;
+	cancelled?: boolean;
 	closed: boolean;
 	/** Newest dated Progress entry, unix seconds; null when none parses. */
 	closedAt: number | null;
@@ -117,6 +119,7 @@ export function loadPlans(cfg: Config): PlanNode[] {
 				parents: [],
 				ambiguous: [],
 				archived,
+				cancelled: status === "cancelled",
 				closed: archived || status === "complete" || status === "cancelled",
 				closedAt: closeTime(text),
 				progress: progressEntries(text),
@@ -417,6 +420,7 @@ const KINDS = ["product", "neurastream"] as const;
 /** Chains, cost keys and dated charges prepared once for every window a report sums
  *  (plan 20261213_0302 P3): the release loop builds this one, not per before/after side. */
 export interface PreparedLedger {
+	plans: PlanNode[];
 	chains: Chain[];
 	stemKey: Map<string, string>;
 	costs: PreparedCosts;
@@ -437,7 +441,7 @@ export function prepareLedger(runs: Run[], plans: PlanNode[], selfRepo: string |
 			const curRepo = cur === undefined ? "" : cur.slice(0, cur.lastIndexOf("/"));
 			if (cur === undefined || (selfRepo !== null && c.repo === selfRepo && curRepo !== selfRepo) || (curRepo !== selfRepo && c.repo < curRepo)) stemKey.set(s, k);
 		}
-	return { chains: all, stemKey, costs: prepareCosts(runs, [...stemKey.values()], events) };
+	return { plans, chains: all, stemKey, costs: prepareCosts(runs, [...stemKey.values()], events) };
 }
 
 /** One row per finished chain closed in [from, to), summing retained attempts before `to` (including pre-window work), plus a per-kind summary with windowed overhead. A closed chain with no dated Progress entry has no place in a window and is left out. `ledger` reuses chains and charges prepared once. */
@@ -536,6 +540,9 @@ export interface ActivityAttempt {
 export interface PreparedActivity {
 	ledger: PreparedLedger;
 	attempts: ActivityAttempt[];
+	nominal: { ts: number | null; cost: number | null; shares: ActivityShare[] }[];
+	nominalCurrency: string;
+	recoveryKeys: Set<string>;
 }
 const UNKNOWN_ACTIVITY: ActivityShare[] = [{ category: "unknown", share: 1, confidence: "unknown" }];
 
@@ -570,14 +577,14 @@ export function toolActivity(cfg: Config, event: TraceEvent, role?: string): Act
 }
 
 /** Prepare charge units and original full-trace waste ordinals once, using exact message identities. */
-export function prepareActivity(cfg: Config, ledger: PreparedLedger, traces: ReadonlyMap<Run, readonly TraceEvent[]>): PreparedActivity {
+export function prepareActivity(cfg: Config, ledger: PreparedLedger, traces: ReadonlyMap<Run, readonly TraceEvent[]>, inputs: TimelineInputs = {}): PreparedActivity {
 	const attempts: ActivityAttempt[] = [];
 	const subs = new Map(ledger.costs.subs.map(s => [s.run, s]));
 	for (const run of ledger.costs.runs) {
 		const trace = traces.get(run) ?? [];
 		const reasons: string[] = [];
 		if (!trace.length) reasons.push("missing trace");
-		const waste = new Set(runEfficiency([...trace], efficiencyRules(cfg)).steps.map(s => s.index));
+		const waste = new Set(runEfficiency(trace, efficiencyRules(cfg)).steps.map(s => s.index));
 		const calls: ActivityCall[] = [];
 		const groups = new Map<string, TraceEvent[]>();
 		const ordinals = new Map<TraceEvent, number>();
@@ -598,7 +605,7 @@ export function prepareActivity(cfg: Config, ledger: PreparedLedger, traces: Rea
 			const tools = group.filter(e => e.kind === "toolCall");
 			const shares = new Map<ActivityCategory, number>();
 			for (const e of tools) {
-				const category = toolActivity(cfg, e, run.role);
+				const category = calls[ordinals.get(e)!]!.category;
 				shares.set(category, (shares.get(category) ?? 0) + 1 / tools.length);
 			}
 			const fallback: ActivityCategory = run.role === "planner" || run.role === "reviewer" ? "investigation" : "unknown";
@@ -643,7 +650,162 @@ export function prepareActivity(cfg: Config, ledger: PreparedLedger, traces: Rea
 		}
 		attempts.push({ run, enteredAt: subs.get(run)?.enteredAt ?? null, key: subs.get(run)?.key ?? null, trace, calls, units, messages, reasons: [...new Set(reasons)] });
 	}
-	return { ledger, attempts };
+	const nominal: PreparedActivity["nominal"] = [];
+	for (const attempt of attempts) {
+		for (const e of attempt.trace) {
+			if (e.kind !== "usage" || !e.usage) continue;
+			nominal.push({
+				ts: e.ts, cost: e.model ? nominalCost(e.model, e.usage, cfg.traces.provider.prices) : null,
+				shares: e.messageKey ? attempt.messages.get(e.messageKey) ?? UNKNOWN_ACTIVITY : UNKNOWN_ACTIVITY,
+			});
+		}
+	}
+	const recoveryKeys = new Set<string>();
+	for (const incident of inputs.incidents ?? []) {
+		const res = incident.resolution;
+		if (res && (res.type === "plan" || res.type === "fixed")) {
+			const repo = repoOfPlan(res.plan);
+			if (repo) recoveryKeys.add(`${realish(repo)}/${stemOfPlan(res.plan)}`);
+		}
+	}
+	return { ledger, attempts, nominal, nominalCurrency: cfg.quota.nominal_currency, recoveryKeys };
+}
+
+export interface ActivityBucket {
+	category: ActivityCategory;
+	calls: number;
+	recorded: number;
+	nominal: number | null;
+	callShare: number | null;
+	recordedShare: number | null;
+	nominalShare: number | null;
+}
+/** Numeric-only cache contract. Repository/outcome/waste overlays must never be added to activity. */
+export interface ActivityWindow {
+	from: number;
+	to: number;
+	buckets: ActivityBucket[];
+	calls: number;
+	recorded: number;
+	nominal: number | null;
+	nominalCurrency: string;
+	undated: { recorded: number; calls: number; assistantUnits: number };
+	ownership: { direct: number; estimated: number; unattributed: number; overhead: number };
+	confidence: Record<ActivityConfidence, { units: number; recorded: number }>;
+	coverage: {
+		historyFrom: number | null;
+		retainedAttempts: number;
+		attempts: number;
+		traceCoveredAttempts: number;
+		assistantUnits: number;
+		pricedUnits: number;
+		missingUnits: number;
+		nominalPriced: number;
+		nominalMissing: number;
+		nominalUndated: number;
+		reasons: Record<string, number>;
+	};
+	overlays: {
+		repository: { product: number; maintenance: number; unknown: number };
+		abandoned: number;
+		abandonmentUnknown: number;
+		recovery: number;
+		recoveryUnknown: number;
+		waste: { calls: number; recorded: number };
+	};
+}
+
+/** Apply [from,to) without rescanning traces: sub valuation/calls use entry time, nominal uses event time. */
+export function activityWindow(prep: PreparedActivity, from: number, to: number): ActivityWindow {
+	const inside = (t: number | null): boolean => t !== null && t >= from && t < to;
+	const att = attributeWindow(prep.ledger.costs, from, to);
+	const buckets: ActivityBucket[] = ACTIVITY_CATEGORIES.map(category => ({ category, calls: 0, recorded: 0, nominal: null, callShare: null, recordedShare: null, nominalShare: null }));
+	const byCategory = new Map(buckets.map(b => [b.category, b]));
+	const result: ActivityWindow = {
+		from, to, buckets, calls: 0, recorded: att.spend, nominal: null, nominalCurrency: prep.nominalCurrency,
+		undated: { recorded: att.undated, calls: 0, assistantUnits: 0 },
+		ownership: { direct: att.direct, estimated: att.estimated, unattributed: att.unattributed, overhead: att.overhead },
+		confidence: { recorded: { units: 0, recorded: 0 }, estimated: { units: 0, recorded: 0 }, unknown: { units: 0, recorded: 0 } },
+		coverage: { historyFrom: prep.ledger.costs.historyFrom, retainedAttempts: prep.attempts.length, attempts: 0, traceCoveredAttempts: 0,
+			assistantUnits: 0, pricedUnits: 0, missingUnits: 0, nominalPriced: 0, nominalMissing: 0, nominalUndated: 0, reasons: {} },
+		overlays: { repository: { product: 0, maintenance: 0, unknown: 0 }, abandoned: 0, abandonmentUnknown: 0, recovery: 0, recoveryUnknown: 0, waste: { calls: 0, recorded: 0 } },
+	};
+	const kinds = new Map<string, "product" | "maintenance">();
+	const stemCopies = new Map<string, number>();
+	for (const c of prep.ledger.chains) for (const stem of c.stems) {
+		kinds.set(`${c.repo}/${stem}`, c.kind === "neurastream" ? "maintenance" : "product");
+		stemCopies.set(stem, (stemCopies.get(stem) ?? 0) + 1);
+	}
+	const cancelled = new Set(prep.ledger.plans.filter(p => p.cancelled).map(p => `${p.repo}/${p.stem}`));
+	const hourKeys = new Map<number, Set<string>>();
+	for (const message of prep.ledger.costs.main) {
+		if (!inside(message.ts)) continue;
+		const hour = Math.floor(message.ts! / HOUR);
+		const keys = hourKeys.get(hour) ?? new Set<string>();
+		for (const [stem, key] of prep.ledger.costs.keyOf) {
+			if (message.text.includes(stem)) keys.add(stemCopies.get(stem) === 1 ? key : "");
+		}
+		hourKeys.set(hour, keys);
+	}
+	for (const attempt of prep.attempts) {
+		const active = attempt.run.kind === "sub" ? inside(attempt.enteredAt) : attempt.run.messages.some(m => inside(m.ts));
+		if (active) {
+			result.coverage.attempts++;
+			if (attempt.trace.length) result.coverage.traceCoveredAttempts++;
+			for (const reason of attempt.reasons) result.coverage.reasons[reason] = (result.coverage.reasons[reason] ?? 0) + 1;
+		}
+		for (const call of attempt.calls) {
+			if (call.ts === null) { result.undated.calls++; continue; }
+			if (!inside(call.ts)) continue;
+			result.calls++;
+			byCategory.get(call.category)!.calls++;
+			if (call.wasted) result.overlays.waste.calls++;
+		}
+		for (const unit of attempt.units) {
+			if (unit.ts === null) {
+				if (unit.assistant) result.undated.assistantUnits++;
+				continue;
+			}
+			if (!inside(unit.ts)) continue;
+			if (unit.assistant) {
+				result.coverage.assistantUnits++;
+				if (unit.cost === null) result.coverage.missingUnits++;
+				else result.coverage.pricedUnits++;
+			}
+			const confidence: ActivityConfidence = unit.shares.some(s => s.confidence === "estimated") ? "estimated" :
+				unit.shares.some(s => s.confidence === "unknown") ? "unknown" : "recorded";
+			result.confidence[confidence].units++;
+			result.confidence[confidence].recorded += unit.cost ?? 0;
+			for (const share of unit.shares) byCategory.get(share.category)!.recorded += (unit.cost ?? 0) * share.share;
+			result.overlays.waste.recorded += (unit.cost ?? 0) * unit.wasteShare;
+			const keys = attempt.run.kind === "sub" ? new Set(attempt.key ? [attempt.key] : []) : hourKeys.get(Math.floor(unit.ts / HOUR));
+			const key = keys?.size === 1 ? [...keys][0] : undefined;
+			const kind = key ? kinds.get(key) ?? "unknown" : "unknown";
+			result.overlays.repository[kind] += unit.cost ?? 0;
+			if (key && cancelled.has(key)) result.overlays.abandoned += unit.cost ?? 0;
+			if ((key && prep.recoveryKeys.has(key)) || (attempt.run.fixes?.length ?? 0) > 0) result.overlays.recovery += unit.cost ?? 0;
+		}
+	}
+	for (const unit of prep.nominal) {
+		if (unit.ts === null) { result.coverage.nominalUndated++; continue; }
+		if (!inside(unit.ts)) continue;
+		if (unit.cost === null) { result.coverage.nominalMissing++; continue; }
+		result.coverage.nominalPriced++;
+		result.nominal = (result.nominal ?? 0) + unit.cost;
+		for (const share of unit.shares) {
+			const bucket = byCategory.get(share.category)!;
+			bucket.nominal = (bucket.nominal ?? 0) + unit.cost * share.share;
+		}
+	}
+	for (const bucket of buckets) {
+		bucket.callShare = result.calls ? bucket.calls / result.calls : null;
+		bucket.recordedShare = result.recorded ? bucket.recorded / result.recorded : null;
+		if (result.nominal !== null && bucket.nominal === null) bucket.nominal = 0;
+		bucket.nominalShare = result.nominal ? (bucket.nominal ?? 0) / result.nominal : null;
+	}
+	result.overlays.abandonmentUnknown = result.recorded - result.overlays.abandoned;
+	result.overlays.recoveryUnknown = result.recorded - result.overlays.recovery;
+	return result;
 }
 
 // ---- P3: releases ----

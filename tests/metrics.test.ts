@@ -22,6 +22,7 @@ import {
 } from "../src/core/metrics.ts";
 import { featuresCmd, recordCharge, recordCi, recordFalseAlarm, recordRule, releasesCmd, reportCmd } from "../src/cli/metrics.ts";
 import { buildReport, m6 } from "../src/core/report.ts";
+import { activityWindow, prepareActivity, prepareLedger } from "../src/core/results.ts";
 import type { IncidentView } from "../src/core/incidents.ts";
 import { buildHandoff, noteRequest } from "../src/core/rollover.ts";
 import { metricsDueLine } from "../src/core/main-start.ts";
@@ -552,6 +553,66 @@ function spendCfg(home: string) {
 	cfg.quota.accounts = { shared: { currency: "EUR", fixed_fee: 20, periods: [{ from: cur.from + 10, to: cur.to + 10 }] } };
 	return cfg;
 }
+
+test("activity economics: event-time nominal ignores copied tool usage; standalone usage remains unknown and invoices stay context", () => {
+	const cfg = spendCfg(join(TMP, "activity-economics"));
+	const ts = cur.from + 10;
+	const r = run({ id: "activity", kind: "main", startedAt: ts, lastWriteAt: ts, cost: 3, messages: [{ role: "assistant", messageKey: "a", cost: 3, ts, text: "" }] });
+	const first: TraceEvent = { kind: "toolCall", runId: r.id, ts, tool: "read", messageKey: "a", usage: usageEvent("model-a", ts).usage };
+	const trace: TraceEvent[] = [first, { kind: "toolCall", runId: r.id, ts, tool: "edit", messageKey: "a", usage: first.usage },
+		{ ...usageEvent("model-a", ts), messageKey: "a" }, usageEvent("model-a", ts), usageEvent("free", ts), usageEvent("no-price", ts), usageEvent("model-a", null)];
+	const prep = prepareActivity(cfg, prepareLedger([r], [], null), new Map([[r, trace]]));
+	const view = activityWindow(prep, cur.from, cur.to);
+	const economics = spendEconomics(cfg, trace, [
+		{ type: "charge", id: "a", account: "shared", amount: 7, currency: "EUR", source: "invoice", kind: "marginal", ts },
+		{ type: "charge", id: "b", account: "other", amount: 1, currency: "USD", source: "receipt", kind: "marginal", ts },
+	], cur);
+	expect(view.recorded).toBe(3);
+	expect(view.nominal).toBe(economics.nominal.amount);
+	expect(view.nominal).toBe(4);
+	expect(view.buckets.find(b => b.category === "investigation")!).toMatchObject({ recorded: 1.5, nominal: 1, callShare: 0.5, recordedShare: 0.5, nominalShare: 0.25 });
+	expect(view.buckets.find(b => b.category === "unknown")!.nominal).toBe(2);
+	expect(view.coverage).toMatchObject({ nominalPriced: 3, nominalMissing: 1, nominalUndated: 1, assistantUnits: 1, pricedUnits: 1 });
+	expect(economics.fixed).toHaveLength(1);
+	expect(economics.charges.map(e => e.currency)).toEqual(["EUR", "USD"]);
+	expect(JSON.stringify(view)).not.toContain("invoice");
+});
+test("activity economics: all missing and empty are null; explicit zero is priced but has no share denominator", () => {
+	const cfg = spendCfg(join(TMP, "activity-missing"));
+	const r = run({ id: "missing", kind: "main", startedAt: cur.from, lastWriteAt: cur.from, messages: [{ role: "assistant", cost: null, ts: cur.from, text: "", messageKey: "a" }] });
+	for (const model of ["no-price", "free"]) {
+		const prep = prepareActivity(cfg, prepareLedger([r], [], null), new Map([[r, [usageEvent(model, cur.from)]]]));
+		const view = activityWindow(prep, cur.from, cur.to);
+		expect(view.nominal).toBe(model === "free" ? 0 : null);
+		expect(view.coverage).toMatchObject({ missingUnits: 1, pricedUnits: 0, nominalMissing: model === "free" ? 0 : 1, nominalPriced: model === "free" ? 1 : 0 });
+		expect(view.buckets.every(b => b.nominalShare === null && b.recordedShare === null)).toBe(true);
+		expect(activityWindow(prep, cur.to, cur.to + 10).nominal).toBeNull();
+	}
+});
+test("activity economics: sub entered in previous window retains recorded valuation there, later nominal stays event-dated", () => {
+	const cfg = spendCfg(join(TMP, "activity-sub-window"));
+	const entry = cur.from - 1;
+	const ts = cur.from + 1;
+	const r = run({ id: "prior", kind: "sub", cost: 6, startedAt: entry, lastWriteAt: ts, messages: [{ role: "user", cost: 0, text: "", ts: entry }] });
+	const trace: TraceEvent[] = [{ kind: "toolCall", runId: r.id, ts, tool: "read", messageKey: "a", usage: { ...usageEvent("model-a", ts).usage!, cost: 6 } },
+		{ ...usageEvent("model-a", ts), messageKey: "a" }];
+	const prep = prepareActivity(cfg, prepareLedger([r], [], null), new Map([[r, trace]]));
+	const current = activityWindow(prep, cur.from, cur.to);
+	const prior = activityWindow(prep, cur.from - DAY, cur.from);
+	expect(current).toMatchObject({ recorded: 0, calls: 0, nominal: 2 });
+	expect(prior).toMatchObject({ recorded: 6, calls: 1, nominal: null });
+	expect(current.buckets.find(b => b.category === "investigation")!.nominal).toBe(2);
+});
+test("activity guard logs: legacy/Main-tagged repeated refusals have counts but never create prices or nearby joins", () => {
+	const text = `${iso(NOW - 10)} BLOCK refusal\n${iso(NOW - 9)} [main] BLOCK refusal\n${iso(NOW - 8)} [main] BLOCK refusal`;
+	expect(parseBlocks(text)).toHaveLength(3);
+	const cfg = spendCfg(join(TMP, "activity-blocks"));
+	const r = run({ id: "blocked", kind: "main", lastWriteAt: NOW - 10, messages: [{ role: "assistant", cost: 4, ts: NOW - 10, text: "BLOCK refusal" }] });
+	const view = activityWindow(prepareActivity(cfg, prepareLedger([r], [], null), new Map()), cur.from, cur.to);
+	expect(view.recorded).toBe(4);
+	expect(view.buckets.find(b => b.category === "unknown")!.recorded).toBe(4);
+	expect(view.overlays.waste).toEqual({ calls: 0, recorded: 0 });
+});
 
 test("spendEconomics: overlapping models on one subscription share one fixed fee; charges keep currency and source", () => {
 	const cfg = spendCfg(join(TMP, "home-spend1"));
