@@ -28,7 +28,7 @@ import type { Config } from "./config.ts";
 import { nowSec, strftime } from "./clock.ts";
 import { log } from "./guards.ts";
 import { levelFor, readLevels, TUNABLE } from "./rule-levels.ts";
-import { addIncident, type IncidentView } from "./incidents.ts";
+import { addIncident, readIncidents, type IncidentView } from "./incidents.ts";
 import type { GuardBlock } from "./metrics.ts";
 import { maskEvidence, verifyClaims, type Claim, type RelatedRun } from "./trace-claims.ts";
 import { recordPenalty } from "./agent-score.ts";
@@ -324,7 +324,14 @@ export function runDetectors(cfg: Config, input: DetectorInput, now = nowSec()):
 		});
 	}
 	if (input.blocks) {
-		attempt("block-loop", () => blockLoop(input.blocks!, now, cfg.incidents.block_repeat));
+		// Blocks a resolved block-loop incident already reported do not count again; otherwise a planned or
+		// dismissed loop re-opens under a new id every pass until its blocks age out of the window.
+		const reported = new Map<string, number>();
+		for (const v of readIncidents(cfg)) {
+			if (v.kind === "block-loop" && v.resolution) reported.set(v.fingerprint, Math.max(reported.get(v.fingerprint) ?? 0, v.lastSeen));
+		}
+		const fresh = input.blocks.filter(b => b.ts > (reported.get(`block-loop:${b.reason}`) ?? 0));
+		attempt("block-loop", () => blockLoop(fresh, now, cfg.incidents.block_repeat));
 	}
 	if (input.prompt !== undefined) {
 		attempt("owner-correction", () => {

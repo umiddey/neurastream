@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Run, TraceEvent } from "../src/core/adapter.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
-import { readIncidents } from "../src/core/incidents.ts";
+import { dismissIncident, readIncidents } from "../src/core/incidents.ts";
 import {
 	blockLoop,
 	blockThenBypass,
@@ -180,6 +180,26 @@ test("D3 positive: the same reason 20× inside the hour; the runner records it",
 	const c = cfg();
 	runDetectors(c, { blocks }, NOW);
 	expect(readIncidents(c)[0]).toMatchObject({ source: "realtime", kind: "block-loop" });
+});
+
+test("D3: a resolved loop is not re-raised by the blocks it already reported; new blocks still count", () => {
+	const toBlocks = (s: string) =>
+		s.split("\n").map(l => {
+			const m = /^(\S+) BLOCK (.*)$/.exec(l)!;
+			return { ts: Date.parse(m[1]!) / 1000, reason: m[2]! };
+		});
+	const old = toBlocks(blockLines(20, NOW, 60));
+	const c = cfg();
+	runDetectors(c, { blocks: old }, NOW);
+	const first = readIncidents(c)[0]!;
+	expect(dismissIncident(c, first.id, "loop handled")).toBeNull();
+	runDetectors(c, { blocks: old }, NOW + 600);
+	expect(readIncidents(c)).toHaveLength(1);
+	const fresh = toBlocks(blockLines(20, NOW + 1800, 60));
+	runDetectors(c, { blocks: [...old, ...fresh] }, NOW + 1800);
+	const all = readIncidents(c);
+	expect(all).toHaveLength(2);
+	expect(all[1]!.resolution).toBeNull();
 });
 
 test("D3 negative: 19× or spread over two hours is no loop", () => {
