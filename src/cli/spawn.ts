@@ -8,7 +8,7 @@ import { MultiRunSource } from "../core/adapter.ts";
 import { nowSec } from "../core/clock.ts";
 import { canonicalPlan } from "../core/episodes.ts";
 import { ConfigError, loadConfig, type Config } from "../core/config.ts";
-import { appendRunRow, endRunRow } from "../core/oc-run.ts";
+import { appendRunRow, endRunRow, isTaskCategory, TASK_CATEGORIES } from "../core/oc-run.ts";
 import { briefHashOf, escalateRecovery, gatherRecoveryEvidence, gitRevisionClean, markRecoveryDispatched, recoveryKey, reserveRecovery } from "../core/recovery.ts";
 import { briefBudget, checkSpawn, reviewSpawnEnd } from "../core/guards.ts";
 import { defaultRunner } from "../core/mr-sweep.ts";
@@ -50,6 +50,7 @@ interface ParsedLaunchArgs {
 	plan?: string;
 	phase?: string;
 	cwd?: string;
+	category?: string;
 	brief?: string;
 	briefFile?: string;
 	noWait: boolean;
@@ -110,6 +111,7 @@ function parseLaunchArgs(args: string[]): ParsedLaunchArgs | { error: string } {
 	let plan: string | undefined;
 	let phase: string | undefined;
 	let cwd: string | undefined;
+	let category: string | undefined;
 	let brief: string | undefined;
 	let briefFile: string | undefined;
 	let noWait = false;
@@ -126,7 +128,7 @@ function parseLaunchArgs(args: string[]): ParsedLaunchArgs | { error: string } {
 			json = true;
 			continue;
 		}
-		const matched = ["--agent", "--name", "--plan", "--phase", "--cwd", "--brief", "--brief-file", "--recover-root"].find(
+		const matched = ["--agent", "--name", "--plan", "--phase", "--cwd", "--category", "--brief", "--brief-file", "--recover-root"].find(
 			(f) => arg === f || arg.startsWith(`${f}=`),
 		);
 		if (!matched) return { error: `unknown argument: ${arg}` };
@@ -149,6 +151,9 @@ function parseLaunchArgs(args: string[]): ParsedLaunchArgs | { error: string } {
 			case "--cwd":
 				cwd = taken.value;
 				break;
+			case "--category":
+				category = taken.value;
+				break;
 			case "--brief":
 				brief = taken.value;
 				break;
@@ -168,7 +173,10 @@ function parseLaunchArgs(args: string[]): ParsedLaunchArgs | { error: string } {
 	if (!agent.trim()) return { error: "--agent <profile> is required" };
 	if (brief !== undefined && briefFile !== undefined) return { error: "pass either --brief or --brief-file, not both" };
 	if (brief === undefined && briefFile === undefined) return { error: "--brief <text> or --brief-file <path> is required" };
-	return { agent: agent.trim(), name, plan, phase, cwd, brief, briefFile, noWait, json, ...(recoverRoot !== undefined ? { recoverRoot } : {}) };
+	if (category !== undefined && !isTaskCategory(category)) {
+		return { error: `invalid --category: allowed values are ${TASK_CATEGORIES.join(", ")}` };
+	}
+	return { agent: agent.trim(), name, plan, phase, cwd, category, brief, briefFile, noWait, json, ...(recoverRoot !== undefined ? { recoverRoot } : {}) };
 }
 
 function resolveRunnerName(args: string[], cfg: Config): { runnerName: string; rest: string[]; json: boolean } | { error: string } {
@@ -773,6 +781,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 					plan: planPath ? canonicalPlan(planPath) : "",
 					phase: parsed.phase,
 					role: resolvedProfile.role,
+					category: parsed.category,
 					start: launchStart!,
 					cwd,
 					profile: resolvedProfile.agent,

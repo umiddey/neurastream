@@ -15,6 +15,7 @@ import { REVIEW_LINE } from "./guards/review.ts";
 import { archivedPlans } from "./queue-finished.ts";
 import { closeTime } from "./results.ts";
 import { efficiencyRules, runEfficiency } from "./trace-efficiency.ts";
+import { isTaskCategory } from "./oc-run.ts";
 
 function opt(args: string[], name: string): string | undefined {
 	const i = args.indexOf(name);
@@ -206,7 +207,7 @@ function blankRow(model: string): Row {
 		net: 0, total: 0, ppd: null, pph: null, surv: null, fp: null,
 	};
 }
-function ocRuns(cfg: Config, cut: number): { agent: string; model: string; launchStart?: number; plan?: string; phase?: string; role?: string; cost: number; hours: number; survived: boolean; running: boolean; end: string; failedOver: boolean }[] {
+function ocRuns(cfg: Config, cut: number): { agent: string; model: string; launchStart?: number; plan?: string; phase?: string; role?: string; category?: string; cost: number; hours: number; survived: boolean; running: boolean; end: string; failedOver: boolean }[] {
 	const path = join(cfg.paths.score_state, "oc-runs.jsonl");
 	if (!existsSync(path)) return [];
 	const out = [];
@@ -224,6 +225,7 @@ function ocRuns(cfg: Config, cut: number): { agent: string; model: string; launc
 			...(typeof r.plan === "string" && r.plan ? { plan: canonicalPlan(r.plan) } : {}),
 			...(typeof r.phase === "string" ? { phase: r.phase } : {}),
 			...(typeof r.role === "string" ? { role: r.role } : {}),
+			...(isTaskCategory(r.category) ? { category: r.category } : {}),
 			cost: 0,
 			hours: ((end ?? nowSec()) - start) / 3600,
 			survived: r.exit === 0 && r.final === true,
@@ -444,6 +446,8 @@ interface Attempt {
 	launchStart?: number;
 	plan?: string;
 	phase?: string;
+	role?: string;
+	category?: string;
 	model: string;
 	cost: number;
 	hours: number;
@@ -501,6 +505,7 @@ function table(days: number, cfg: Config, source: RunSource): {
 			...(r.launchStart === undefined ? {} : { launchStart: r.launchStart }),
 			...(r.plan === undefined ? {} : { plan: r.plan }),
 			...(r.phase === undefined ? {} : { phase: r.phase }),
+			...(typeof r.role === "string" ? { role: r.role } : {}),
 			model: r.scoreModel,
 			cost: r.scoreCost,
 			hours: r.scoreHours,
@@ -523,6 +528,8 @@ function table(days: number, cfg: Config, source: RunSource): {
 			...(r.launchStart === undefined ? {} : { launchStart: r.launchStart }),
 			...(r.plan === undefined ? {} : { plan: r.plan }),
 			...(r.phase === undefined ? {} : { phase: r.phase }),
+			...(typeof r.role === "string" ? { role: r.role } : {}),
+			...(isTaskCategory(r.category) ? { category: r.category } : {}),
 			model: r.model,
 			cost: 0,
 			hours: r.hours,
