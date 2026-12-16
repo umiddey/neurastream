@@ -48,7 +48,7 @@ function needCard(row: QuestionRow, i: number, tab: string): string {
 	const parts: string[] = [];
 	if (ask) parts.push(`<p class="q"><b>Do</b> ${esc(ask)}</p>`);
 	if (row.waitingBlocked || row.unblocks.length) {
-		const extra = row.unblocks.length ? `also unblocks: ${row.unblocks.join(", ")}` : "";
+		const extra = row.unblocks.length ? `also unblocks ${row.unblocks.length} ${row.unblocks.length === 1 ? "plan" : "plans"}: ${row.unblocks.join(", ")}` : "";
 		const stuck = [row.waitingBlocked, extra].filter(Boolean).join(" ");
 		parts.push(`<p class="q"><b>Stuck until then</b> ${esc(stuck)}</p>`);
 	}
@@ -81,7 +81,7 @@ ${parts.join("\n")}
 ${bg}
 <form method="post" action="/answer">
 <input type="hidden" name="plan" value="${esc(row.plan)}">
-${row.team ? `<input type="hidden" name="team" value="${esc(row.team)}">\n` : ""}<input type="hidden" name="tab" value="${esc(tab)}">
+${row.team ? `<input type="hidden" name="team" value="${esc(row.team)}">\n` : `<input type="hidden" name="question" value="${esc(row.waitingLine)}">\n`}<input type="hidden" name="tab" value="${esc(tab)}">
 ${acts}
 <div class="reply" hidden>
 <textarea name="answer_text" maxlength="${ANSWER_MAX}" rows="3" placeholder="Type your reply"></textarea>
@@ -565,15 +565,15 @@ export function renderPage(cfg: Config, data: PageData, params: URLSearchParams,
 	const teams = tab === "now" || tab === "queue" ? teamCardsHtml(data.teams ?? null, tab) : "";
 	const body =
 		tab === "now"
-			? `${messageCard(data.messages, runningMains(cfg))}
-<h1>Today</h1>
+			? `<h1>Needs you</h1>
+<div class="card">
+${needsBody}
+</div>
+${messageCard(data.messages, runningMains(cfg))}
+<h2>Today</h2>
 <p class="sub">What your agents did in the last 24 hours.</p>
 <div class="card">
 ${tilesHtml(data)}
-</div>
-<h2>Needs you</h2>
-<div class="card">
-${needsBody}
 </div>
 ${queueCard(data.queue, false, tab)}${teams ? `\n${teams}` : ""}`
 			: tab === "queue"

@@ -349,7 +349,7 @@ test("need card: three-part line shows Do, Stuck until then and Why you; a quest
 		writeFileSync(INDEX, `${PLAN_W}\n${other}\n${PLAN_D}\n`);
 		const body = await (await get(ui())).text();
 		expect(body).toContain("<b>Do</b> ship the patch");
-		expect(body).toContain("<b>Stuck until then</b> the release stays dark also unblocks: Blocked sibling");
+		expect(body).toContain("<b>Stuck until then</b> the release stays dark also unblocks 1 plan: Blocked sibling");
 		expect(body).toContain("<b>Why you</b> Main cannot tag");
 		expect(body).toContain('name="answer" value="done">Done ✓');
 		expect(body).not.toContain('value="yes"');
@@ -520,6 +520,70 @@ test("an answer to an unknown plan is refused", async () => {
 	expect(inboxRecords()).toEqual([]);
 });
 
+/** Hidden values from the actual first local answer form, decoded as browser form values. */
+function renderedAnswerFields(html: string): Record<string, string> {
+	const form = /<form method="post" action="\/answer">([\s\S]*?)<\/form>/.exec(html);
+	expect(form).not.toBeNull();
+	const entities: Record<string, string> = { quot: '"', "#39": "'", lt: "<", gt: ">", amp: "&" };
+	return Object.fromEntries([...form![1]!.matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)">/g)]
+		.map(m => [m[1]!, m[2]!.replace(/&(quot|#39|lt|gt|amp);/g, (_, key: string) => entities[key]!) ]));
+}
+
+for (const json of [false, true]) {
+	test(`rendered form binds full escaped context and keeps replacement actionable (${json ? "JSON" : "HTML"})`, async () => {
+		const svc = ui();
+		const a = 'ship "A" & <B>? — blocked: old & <release> — why you: owner\'s "key"';
+		const b = a.replace("old & <release>", "new & <release>");
+		try {
+			writeFileSync(PLAN_W, PLAN_TEXT("open", true).replace(QUESTION, a));
+			const html = await (await get(svc)).text();
+			const oldFields = renderedAnswerFields(html);
+			expect(oldFields.question).toBe(a);
+			expect(html).toContain("&quot;A&quot; &amp; &lt;B&gt;");
+			writeFileSync(PLAN_W, PLAN_TEXT("open", true).replace(QUESTION, b));
+			expect(parsePlan(TOY, PLAN_W, readFileSync(PLAN_W, "utf8")).waitingAsk).toBe('ship "A" & <B>?');
+			const stale = await raw(svc, "POST", "/answer", {
+				origin: `http://${OWN_IP}:${svc.port}`, accept: json ? "application/json" : "text/html", body: { ...oldFields, answer: "yes" },
+			});
+			expect(stale.status).toBe(409);
+			expect(await stale.text()).not.toContain("Main sees it");
+			expect(inboxRecords()).toEqual([]);
+			const fresh = await (await get(svc)).text();
+			const card = fresh.match(/<article class="ask">[\s\S]*?<\/article>/)![0];
+			expect(card).toContain('name="answer" value="yes"');
+			expect(card).not.toContain("Main is on it");
+			const fields = renderedAnswerFields(fresh);
+			expect(fields.question).toBe(b);
+			const accepted = await raw(svc, "POST", "/answer", {
+				origin: `http://${OWN_IP}:${svc.port}`, accept: json ? "application/json" : "text/html", body: { ...fields, answer: "yes" },
+			});
+			expect(accepted.status).toBe(json ? 200 : 303);
+			expect(inboxRecords()[0]).toMatchObject({ question: b, answer: "yes" });
+			const answered = await (await get(svc)).text();
+			expect(answered).toContain("change answer");
+			expect(renderedAnswerFields(answered).question).toBe(b);
+		} finally {
+			writeFileSync(PLAN_W, PLAN_TEXT("open", true));
+		}
+	});
+
+	test(`rendered form submitted after clearing keeps stale receipt and sentinel (${json ? "JSON" : "HTML"})`, async () => {
+		const svc = ui();
+		const fields = renderedAnswerFields(await (await get(svc)).text());
+		try {
+			writeFileSync(PLAN_W, PLAN_TEXT("open", false));
+			const reply = await raw(svc, "POST", "/answer", {
+				origin: `http://${OWN_IP}:${svc.port}`, accept: json ? "application/json" : "text/html", body: { ...fields, answer: "yes" },
+			});
+			expect(reply.status).toBe(200);
+			expect(await reply.text()).toContain("Already handled");
+			expect(inboxRecords()[0]).toMatchObject({ question: "(already cleared)", answer: "yes" });
+		} finally {
+			writeFileSync(PLAN_W, PLAN_TEXT("open", true));
+		}
+	});
+}
+
 for (const json of [false, true]) {
 	test(`local answer identity rejects replaced, missing and padded questions without changing dedupe (${json ? "JSON" : "HTML"})`, async () => {
 		const svc = ui();
@@ -584,6 +648,20 @@ test("questionRows ranks unanswered then direct file impact, keeps duplicate tit
 		writeFileSync(INDEX, files.join("\n") + "\n");
 		expect(questionRows(CFG).map(r => [r.plan, r.unblocks.length])).toEqual([[large, 2], [tie, 2], [small, 1]]);
 		expect(questionRows(CFG)[0]!.unblocks).toEqual(["Toy plan", "Toy plan"]);
+		const cfg = { ...CFG, paths: { ...CFG.paths, queue_state: join(TMP, "separate-incidents") } };
+		addIncident(cfg, { source: "main", kind: "toy", summary: "Toy plan", group: "never-group-cards", fingerprint: "one" });
+		addIncident(cfg, { source: "main", kind: "toy", summary: "Toy plan", group: "never-group-cards", fingerprint: "two" });
+		const before = incidentRows(cfg);
+		const html = renderPage(cfg, buildPageData(cfg, RUNS, "now"), new URLSearchParams(), "n");
+		const cards = [...html.matchAll(/<article class="ask">[\s\S]*?<\/article>/g)].map(m => m[0]);
+		expect(cards).toHaveLength(3);
+		expect(cards[0]).toContain(`value="${large}"`);
+		expect(cards[1]).toContain(`value="${tie}"`);
+		expect(cards[2]).toContain(`value="${small}"`);
+		expect(cards[0]).toContain("also unblocks 2 plans: Toy plan, Toy plan");
+		expect(cards.join("")).not.toContain("never-group-cards");
+		expect(incidentRows(cfg)).toEqual(before);
+		expect(before).toHaveLength(2);
 		appendFileSync(inboxPath(CFG.paths), `${JSON.stringify({ plan: large, question: QUESTION, answer: "yes", ts: nowSec() })}\n`);
 		expect(questionRows(CFG).map(r => r.plan)).toEqual([tie, small, large]);
 	} finally {
@@ -1803,7 +1881,8 @@ test("the Now tab has the Tell Main card above Today; the receipt says Sent to M
 	const body = await (await get(svc)).text();
 	const tellAt = body.indexOf("Tell Main");
 	expect(tellAt).toBeGreaterThan(-1);
-	expect(body.indexOf("<h1>Today</h1>")).toBeGreaterThan(tellAt);
+	expect(body.indexOf("<h1>Needs you</h1>")).toBeLessThan(tellAt);
+	expect(body.indexOf("<h2>Today</h2>")).toBeGreaterThan(tellAt);
 	expect(body).toContain('action="/message" enctype="multipart/form-data"');
 	expect(body).toContain('name="images" accept="image/*" multiple');
 	expect(body).toContain('maxlength="4000"');
