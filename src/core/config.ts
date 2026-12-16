@@ -315,7 +315,11 @@ export interface Config {
 			repeat_sec: number;
 		};
 	};
-	quota: { reset_tz: string; reset_pattern: string; label: string };
+	quota: {
+		reset_tz: string; reset_pattern: string; label: string;
+		nominal_currency: string;
+		accounts: Record<string, { currency: string; fixed_fee: number; periods: { from: number; to: number }[] }>;
+	};
 	/** Chat notify (src/core/notify.ts): Main's final reply goes to these webhooks at session_stop.
 	 *  The values are paths to secret files holding the webhook URLs — never the URLs themselves. */
 	notify: { discord_webhook_file: string; slack_webhook_file: string; prefix: string; /** Minutes a phone-page owner message may wait before the answer steer (P9; 0 = off). */ answer_within_min: number };
@@ -764,6 +768,19 @@ function check(cfg: Config): void {
 	if (!(cfg.guards.rate_limit.slack_s >= 0)) throw new ConfigError("guards.rate_limit.slack_s must be >= 0");
 	if (!(cfg.rollover.exit_grace_s > 0)) throw new ConfigError("rollover.exit_grace_s must be > 0");
 	if (!(cfg.metrics.report_days >= 1)) throw new ConfigError("metrics.report_days must be >= 1");
+	if (!/^[A-Z]{3}$/.test(cfg.quota.nominal_currency)) throw new ConfigError("quota.nominal_currency must be a three-letter currency");
+	if (!isObj(cfg.quota.accounts)) throw new ConfigError("quota.accounts must map account names to subscription terms");
+	for (const [account, terms] of Object.entries(cfg.quota.accounts)) {
+		if (!account.trim() || !isObj(terms) || !/^[A-Z]{3}$/.test(terms.currency) ||
+			!Number.isFinite(terms.fixed_fee) || terms.fixed_fee < 0 || !Array.isArray(terms.periods))
+			throw new ConfigError(`quota.accounts.${account}: expected currency, nonnegative fixed_fee and periods`);
+		let end = -Infinity;
+		for (const period of terms.periods) {
+			if (!isObj(period) || !Number.isFinite(period.from) || !Number.isFinite(period.to) || period.from >= period.to || period.from < end)
+				throw new ConfigError(`quota.accounts.${account}.periods must be ordered, nonoverlapping epoch-second ranges`);
+			end = period.to;
+		}
+	}
 	if (!(cfg.labels.episode_days >= 1)) throw new ConfigError("labels.episode_days must be >= 1");
 	if (!Array.isArray(cfg.labels.repos) || cfg.labels.repos.some(r => typeof r !== "string" || r === "")) throw new ConfigError("labels.repos must be a list of repo directories");
 	if (!(cfg.labels.flip_weight >= 0 && cfg.labels.flip_weight <= 1)) throw new ConfigError("labels.flip_weight must be >= 0 and <= 1");

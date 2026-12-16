@@ -11,6 +11,7 @@
 // queue the teams use: see src/core/team-server.ts.
 
 import { homedir } from "node:os";
+import { readSpend } from "./metrics.ts";
 import { getAdapter } from "../adapters/index.ts";
 import { ConfigError, loadConfig, type Config } from "../core/config.ts";
 import { beat, errorLine } from "../core/heartbeat.ts";
@@ -131,7 +132,7 @@ export async function runWorkspace(args: string[] = [], deps: WorkspaceDeps = {}
 	const tailscale = deps.tailscale ?? realTailscale;
 	let server: OwnerUiServer;
 	try {
-		server = (deps.start ?? startOwnerUi)({ cfg, tailscale, source: getAdapter(cfg).runSource(cfg), resultsBuild: spawnResultsBuild });
+		server = (deps.start ?? startOwnerUi)({ cfg, tailscale, source: getAdapter(cfg).runSource(cfg), resultsBuild: spawnResultsBuild, spend: w => readSpend(cfg, w) });
 	} catch (e) {
 		beat(cfg, "workspace", { ok: false, detail: errorLine(e) });
 		throw e;

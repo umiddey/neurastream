@@ -6,7 +6,8 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Config } from "./config.ts";
-import type { Run, RunSource } from "./adapter.ts";
+import type { Run, RunSource, TraceEvent } from "./adapter.ts";
+import { nominalCost } from "./trace-provider.ts";
 import { readEvents } from "./agent-score.ts";
 import { ownerText } from "./rollover.ts";
 
@@ -71,6 +72,86 @@ export function readMetricEvents(cfg: Config): Ev[] {
 		}
 	}
 	return out;
+}
+
+/** Explicit money evidence lives in metrics.jsonl alongside the other recorded facts. */
+export interface Charge {
+	type: "charge";
+	id: string;
+	account: string;
+	amount: number;
+	currency: string;
+	source: string;
+	ts: number;
+	kind: "marginal" | "fixed";
+	from?: number;
+	to?: number;
+}
+
+export interface SpendEconomics {
+	nominal: { amount: number | null; currency: string; priced: number; missing: number; undated: number; source: string };
+	charges: Charge[];
+	fixed: { account: string; from: number; to: number; amount: number; currency: string; source: string; partial: boolean }[];
+	coverage: string;
+}
+
+/** No recorded charge is synthesized from token usage; zero is evidence only when explicitly recorded. */
+export function isCharge(e: Ev): e is Ev & Charge {
+	return e.type === "charge" && typeof e.id === "string" && !!e.id.trim() &&
+		typeof e.account === "string" && !!e.account.trim() && typeof e.source === "string" && !!e.source.trim() &&
+		typeof e.currency === "string" && /^[A-Z]{3}$/.test(e.currency) &&
+		typeof e.amount === "number" && Number.isFinite(e.amount) && e.amount >= 0 &&
+		typeof e.ts === "number" && Number.isFinite(e.ts) &&
+		(e.kind === "marginal" || (e.kind === "fixed" && typeof e.from === "number" && Number.isFinite(e.from) &&
+			typeof e.to === "number" && Number.isFinite(e.to) && e.from < e.to));
+}
+
+/** Fixed expense belongs to the period's start, never prorated or multiplied by models using an account. */
+export function spendEconomics(cfg: Config, usage: Iterable<TraceEvent>, events: Ev[], w: Window): SpendEconomics {
+	let amount = 0;
+	let priced = 0;
+	let missing = 0;
+	let undated = 0;
+	for (const e of usage) {
+		if (e.kind !== "usage" || !e.usage) continue;
+		if (e.ts === null) { undated++; continue; }
+		if (!inWindow(e.ts, w)) continue;
+		const cost = e.model ? nominalCost(e.model, e.usage, cfg.traces.provider.prices) : null;
+		if (cost === null) missing++;
+		else { amount += cost; priced++; }
+	}
+	const latest = new Map<string, Charge>();
+	for (const e of events) if (isCharge(e)) latest.set(e.id, e);
+	const all = [...latest.values()];
+	// A fixed charge belongs to its billing period: any window overlapping that period shows it
+	// (once, in full — never prorated); marginal charges land on their recorded time.
+	const charges = all.filter(e => e.kind === "fixed" ? w.to - e.from! > 0 && e.to! - w.from > 0 : inWindow(e.ts, w));
+	const fixed: SpendEconomics["fixed"] = [];
+	for (const [account, terms] of Object.entries(cfg.quota.accounts)) {
+		for (const period of terms.periods) {
+			if (period.to <= w.from || period.from >= w.to) continue;
+			const recorded = all.some(e => e.kind === "fixed" && e.account === account && e.from === period.from && e.to === period.to);
+			if (!recorded) fixed.push({
+				account, ...period, amount: inWindow(period.from, w) ? terms.fixed_fee : 0, currency: terms.currency,
+				source: "quota.accounts", partial: period.from < w.from || period.to > w.to,
+			});
+		}
+	}
+	return {
+		nominal: { amount: priced ? amount : null, currency: cfg.quota.nominal_currency, priced, missing, undated, source: "traces.provider.prices" },
+		charges, fixed, coverage: "Recorded charges only; invoice coverage unknown. Configured fees are not proof of payment.",
+	};
+}
+
+/** Shared text for metrics and Spend; currencies and evidence remain separate, never summed across currencies. */
+export function spendLines(view: SpendEconomics): string[] {
+	const n = view.nominal;
+	return [
+		`Nominal usage: ${n.amount === null ? "unknown" : `${n.currency} ${n.amount.toFixed(6)}`} (${n.source}; priced ${n.priced}, missing prices ${n.missing}, undated ${n.undated})`,
+		...view.charges.map(e => `Recorded ${e.kind === "marginal" ? "marginal spend" : "fixed expense"}: ${e.currency} ${e.amount.toFixed(2)} account ${e.account} (${e.source}; id ${e.id})`),
+		...view.fixed.map(e => `Configured fixed expense: ${e.currency} ${e.amount.toFixed(2)} account ${e.account} period [${e.from}, ${e.to})${e.partial ? " partial period; no proration" : ""} (${e.source})`),
+		view.coverage,
+	];
 }
 
 // ---- M1, M2: cost and idle calls per merge ----

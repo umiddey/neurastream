@@ -2,6 +2,7 @@
 
 import type { RunSource } from "../adapter.ts";
 import { nowSec } from "../clock.ts";
+import type { SpendEconomics, Window } from "../metrics.ts";
 import type { Config } from "../config.ts";
 import { log } from "../guards.ts";
 import { readKnowledgeTopicFile, urlField } from "../knowledge.ts";
@@ -22,6 +23,7 @@ export interface OwnerUiOptions {
 	cfg: Config;
 	tailscale: Tailscale;
 	source: RunSource;
+	spend?: (window: Window) => SpendEconomics;
 	/** Bind address. Default: the tailnet address from `tailscale ip -4`. Tests bind 127.0.0.1. */
 	hostname?: string;
 	/** Bind port. Default: workspace.port; 0 picks a free port (tests). */
@@ -72,7 +74,9 @@ export function startOwnerUi(opts: OwnerUiOptions): OwnerUiServer {
 							code = 403;
 						} else if (req.method === "GET" && url.pathname === "/") {
 							sweepOwnerMessages(nowSec(), cfg.paths);
-							res = pageRes(cfg, source, url.searchParams, resultsBuild, pagesHost);
+							const now = nowSec();
+							const spend = url.searchParams.get("tab") === "spend" ? opts.spend?.({ from: now - 86400, to: now }) : undefined;
+							res = pageRes(cfg, source, url.searchParams, resultsBuild, pagesHost, spend);
 							code = 200;
 						} else if (req.method === "GET" && url.pathname.startsWith("/knowledge/")) {
 							// The Knowledge tab's frame: the topic's own file bytes, GET only, no write path.
