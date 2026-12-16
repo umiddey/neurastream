@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Main's queue summary is sent only on owner messages, and only as one line ("Queue unchanged since the last summary.") when nothing changed since the last one; helper-done notices and stop nudges carry no summary. It used to repeat on every machine turn (~37% of Main's context).
+
 ## 0.3.80
 
 ### Added
