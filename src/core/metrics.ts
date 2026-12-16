@@ -10,6 +10,9 @@ import type { Run, RunSource, TraceEvent } from "./adapter.ts";
 import { nominalCost } from "./trace-provider.ts";
 import { readEvents } from "./agent-score.ts";
 import { ownerText } from "./rollover.ts";
+import { queueReadiness, type QueueDependencies } from "./queue/lib.ts";
+import type { EfficiencyRules } from "./trace-efficiency.ts";
+import type { IncidentView } from "./incidents.ts";
 
 export type Ev = Record<string, unknown>;
 
@@ -22,6 +25,133 @@ export interface Window {
 export interface Inputs {
 	runs: Run[];
 	events: Ev[];
+}
+
+/** Explicit replay requests do not share the legacy report's write path. */
+export interface ReplayRequest {
+	windows: Window[];
+	json: boolean;
+	attention?: string;
+}
+
+/** Parse offset-bearing calendar timestamps without Date's invalid-day normalization. */
+export function replayTime(value: string): number {
+	const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(Z|[+-]\d{2}:\d{2})$/.exec(value);
+	if (!m) throw new Error("expected ISO timestamp with Z or numeric offset");
+	const [, year, month, day, hour, minute, second, , offset] = m;
+	const y = Number(year), mo = Number(month), d = Number(day);
+	const leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+	const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+	if (mo < 1 || mo > 12 || d < 1 || d > days[mo - 1]! || Number(hour) > 23 || Number(minute) > 59 || Number(second) > 59 ||
+		(offset !== "Z" && (Number(offset!.slice(1, 3)) > 23 || Number(offset!.slice(4)) > 59))) throw new Error("invalid calendar timestamp");
+	const ts = Date.parse(value) / 1000;
+	if (!Number.isFinite(ts)) throw new Error("invalid timestamp");
+	return ts;
+}
+
+/** Positive elapsed bounds shared by command and measured-attention validation. */
+function replayBounds(from: string | undefined, to: string | undefined): Window {
+	if (!from || !to) throw new Error("--from and --to are required");
+	const w = { from: replayTime(from), to: replayTime(to) };
+	if (w.to <= w.from) throw new Error("window must have positive elapsed span");
+	return w;
+}
+
+/** Validate every flag before loading evidence, including malformed explicit invocations. */
+export function replayRequest(args: string[]): ReplayRequest {
+	const values = new Map<string, string>();
+	const comparisons: string[] = [];
+	let json = false;
+	for (let i = 0; i < args.length; i++) {
+		const key = args[i]!;
+		if (key === "--json" && !json) { json = true; continue; }
+		if (!["--from", "--to", "--compare", "--attention"].includes(key)) throw new Error(`invalid replay flag: ${key}`);
+		const value = args[++i];
+		if (!value || value.startsWith("--")) throw new Error(`missing ${key} value`);
+		if (key === "--compare") comparisons.push(value);
+		else {
+			if (values.has(key)) throw new Error(`duplicate ${key}`);
+			values.set(key, value);
+		}
+	}
+	const requested = [replayBounds(values.get("--from"), values.get("--to"))];
+	const seen = new Set([JSON.stringify(requested[0])]);
+	for (const pair of comparisons) {
+		const parts = pair.split(",");
+		if (parts.length !== 2) throw new Error("--compare requires from,to");
+		const w = replayBounds(parts[0], parts[1]);
+		if (w.to - w.from !== requested[0]!.to - requested[0]!.from) throw new Error("comparison spans must be equal");
+		const key = JSON.stringify(w);
+		if (seen.has(key)) throw new Error("duplicate window");
+		seen.add(key);
+		requested.push(w);
+	}
+	return { windows: requested, json, attention: values.get("--attention") };
+}
+
+export type ReplayState = "activity" | "stall" | "wait" | "idle" | "unknown";
+export interface ReplaySpan extends Window { state: Exclude<ReplayState, "unknown"> }
+export interface ReadinessSpan extends Window { dependencies: QueueDependencies }
+
+/** Successful paired calls are only an activity proxy, never run lifetime or delivery. */
+export function replaySpans(traces: TraceEvent[], events: Ev[], incidents: IncidentView[], rules: EfficiencyRules, readiness: ReadinessSpan[] = []): ReplaySpan[] {
+	const spans: ReplaySpan[] = [];
+	const pairs = new Map<string, { calls: TraceEvent[]; results: TraceEvent[] }>();
+	const poll = new RegExp(rules.poll_pattern);
+	for (const e of traces) {
+		if (!e.callId || (e.kind !== "toolCall" && e.kind !== "toolResult")) continue;
+		const key = JSON.stringify([e.runId, e.callId]);
+		let pair = pairs.get(key);
+		if (!pair) { pair = { calls: [], results: [] }; pairs.set(key, pair); }
+		(e.kind === "toolCall" ? pair.calls : pair.results).push(e);
+	}
+	for (const { calls, results } of pairs.values()) {
+		if (calls.length !== 1 || results.length !== 1) continue;
+		const c = calls[0]!, r = results[0]!;
+		if (c.ts === null || r.ts === null || !Number.isFinite(c.ts) || !Number.isFinite(r.ts) || r.ts <= c.ts || r.isError ||
+			rules.guard_prefixes.some(p => (r.text ?? "").startsWith(p)) ||
+			(rules.shell_tools.includes(c.tool ?? "") && poll.test(String(c.args?.command ?? "")))) continue;
+		spans.push({ from: c.ts, to: r.ts, state: "activity" });
+	}
+	const seen = new Set<string>();
+	for (const i of incidents) {
+		if (i.kind !== "worker-stall" || !i.fingerprint.startsWith("watch:worker-stall:") || seen.has(i.id)) continue;
+		seen.add(i.id);
+		if (Number.isFinite(i.ts) && Number.isFinite(i.lastSeen) && i.lastSeen > i.ts) spans.push({ from: i.ts, to: i.lastSeen, state: "stall" });
+	}
+	for (const e of events) {
+		if (e.type !== "limit" || typeof e.since !== "number") continue;
+		const from = e.since / 1000;
+		const to = typeof e.back_at === "number" ? e.back_at / 1000 : typeof e.minutes === "number" ? from + e.minutes * 60 : from;
+		if (Number.isFinite(from) && Number.isFinite(to) && to > from) spans.push({ from, to, state: "wait" });
+	}
+	for (const s of readiness) {
+		if (queueReadiness(s.dependencies).eligible.length === 0) spans.push({ from: s.from, to: s.to, state: "idle" });
+	}
+	return spans;
+}
+
+/** Sweep clipped boundaries; concurrent workers count once, in evidence precedence order. */
+export function replayPartition(w: Window, spans: ReplaySpan[]): Record<ReplayState, number> {
+	const order = ["activity", "stall", "wait", "idle"] as const;
+	const edges: { at: number; state: typeof order[number]; delta: number }[] = [];
+	for (const s of spans) {
+		const from = Math.max(w.from, s.from), to = Math.min(w.to, s.to);
+		if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) continue;
+		edges.push({ at: from, state: s.state, delta: 1 }, { at: to, state: s.state, delta: -1 });
+	}
+	edges.sort((a, b) => a.at - b.at);
+	const seconds = { activity: 0, stall: 0, wait: 0, idle: 0, unknown: 0 };
+	const active = { activity: 0, stall: 0, wait: 0, idle: 0 };
+	let last = w.from;
+	for (const e of edges) {
+		const state = order.find(k => active[k] > 0) ?? "unknown";
+		seconds[state] += e.at - last;
+		active[e.state] += e.delta;
+		last = e.at;
+	}
+	seconds[order.find(k => active[k] > 0) ?? "unknown"] += w.to - last;
+	return seconds;
 }
 
 const DAY = 86400;

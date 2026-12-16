@@ -18,6 +18,9 @@ import {
 	spendEconomics,
 	spendLines,
 	windows,
+	replayRequest,
+	replaySpans,
+	replayPartition,
 	type Inputs,
 } from "../src/core/metrics.ts";
 import { featuresCmd, recordCharge, recordCi, recordFalseAlarm, recordRule, releasesCmd, reportCmd } from "../src/cli/metrics.ts";
@@ -25,6 +28,8 @@ import { buildReport, m6 } from "../src/core/report.ts";
 import type { IncidentView } from "../src/core/incidents.ts";
 import { buildHandoff, noteRequest } from "../src/core/rollover.ts";
 import { metricsDueLine } from "../src/core/main-start.ts";
+import { efficiencyRules } from "../src/core/trace-efficiency.ts";
+import { queueDependencies } from "../src/core/queue/lib.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "metrics-"));
 // Inherited QUEUE_* paths are the bunfig preload's job now (plan 20261031_0911 P3).
@@ -44,6 +49,66 @@ function run(over: Partial<Run> & Pick<Run, "id" | "kind" | "lastWriteAt">): Run
 function iso(ts: number): string {
 	return new Date(ts * 1000).toISOString();
 }
+
+test("explicit windows use elapsed seconds across midnight and both DST transitions", () => {
+	for (const [from, to, seconds] of [
+		["2026-12-15T23:00:00Z", "2026-12-16T01:00:00Z", 7200],
+		["2026-03-08T01:00:00-05:00", "2026-03-08T04:00:00-04:00", 7200],
+		["2026-11-01T00:00:00-04:00", "2026-11-01T03:00:00-05:00", 14400],
+	] as const) {
+		const w = replayRequest(["--from", from, "--to", to]).windows[0]!;
+		expect(w.to - w.from).toBe(seconds);
+		expect(replayPartition(w, []).unknown).toBe(seconds);
+	}
+});
+
+test("invalid replay requests exit 2 before evidence reads or notes writes", () => {
+	const cfg = cfgWith(join(TMP, "invalid-replay"), "");
+	let listings = 0;
+	const source = { listRuns: () => { listings++; return []; }, mainSession: () => null };
+	const base = ["--from", "2026-12-15T20:00:00Z", "--to", "2026-12-16T00:00:00Z"];
+	const errors = [
+		["--json"], ["--from"], ["--to", base[3]!], ["--from", "", "--to", base[3]!],
+		["--from", "2026-02-30T00:00:00Z", "--to", base[3]!],
+		["--from", "2026-12-15T20:00:00", "--to", base[3]!],
+		["--from", "2026-12-15T20:00:00+24:00", "--to", base[3]!],
+		["--from", base[3]!, "--to", base[1]!],
+		["--from", base[1]!, "--to", base[1]!],
+		[...base, "--days", "1"], [...base, "--compare", base[1]!],
+		[...base, "--compare", `${base[1]},${base[3]}`],
+		[...base, "--compare", "2026-12-14T20:00:00Z,2026-12-14T21:00:00Z"],
+		[...base, "--from", base[1]!], [...base, "--json", "--json"],
+		["--from", "Infinity", "--to", base[3]!],
+	];
+	const stderr = spyOn(console, "error").mockImplementation(() => {});
+	try { for (const args of errors) expect(reportCmd(cfg, source, args, NOW)).toBe(2); }
+	finally { stderr.mockRestore(); }
+	expect(listings).toBe(0);
+	expect(() => readFileSync(join(cfg.paths.notes, "metrics.md"))).toThrow();
+});
+
+function timedPair(id: string, from: number | null, to: number | null, tool = "edit", args = {}): TraceEvent[] {
+	return [
+		{ kind: "toolCall", runId: id, callId: id, ts: from, tool, args },
+		{ kind: "toolResult", runId: id, callId: id, ts: to, isError: false },
+	];
+}
+
+test("replay partition clips evidence and unions concurrency by precedence without inventing silence", () => {
+	const cfg = cfgWith(join(TMP, "partition"), "");
+	const rules = efficiencyRules(cfg);
+	const traces = [...timedPair("a", -20, 40), ...timedPair("b", 20, 60), ...timedPair("untimed", null, 90), ...timedPair("reverse", 90, 80),
+		...timedPair("poll", 60, 100, rules.shell_tools[0], { command: "sleep 10" })];
+	const stall = { ...incident("stall", 30, null), kind: "worker-stall", fingerprint: "watch:worker-stall:worker@1", lastSeen: 70, count: 5 };
+	const spans = replaySpans(traces, [{ type: "limit", since: 50_000, back_at: 80_000 }, { type: "limit", since: 80_000, minutes: 0.1 }], [stall], rules);
+	const seconds = replayPartition({ from: 0, to: 100 }, spans);
+	expect(seconds).toEqual({ activity: 60, stall: 10, wait: 16, idle: 0, unknown: 14 });
+	expect(Object.values(seconds).reduce((a, b) => a + b, 0)).toBe(100);
+	expect(replayPartition({ from: 0, to: 100 }, replaySpans([], [], [], rules, [
+		{ from: 86, to: 95, dependencies: queueDependencies([]) },
+	]))).toEqual({ activity: 0, stall: 0, wait: 0, idle: 9, unknown: 91 });
+	expect(replayPartition({ from: 90, to: 100 }, spans).unknown).toBe(10);
+});
 
 test("BLOCK parsing accepts bare and Main-id lines but not notes mentioning BLOCK", () => {
 	const ts = iso(NOW);

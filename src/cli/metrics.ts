@@ -5,7 +5,9 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ConfigError, loadConfig, type Config } from "../core/config.ts";
-import { appendMetric, isCharge, readMetricEvents, spendEconomics, type Window, type SpendEconomics } from "../core/metrics.ts";
+import { appendMetric, isCharge, readMetricEvents, replayRequest, replaySpans, replayPartition, spendEconomics, type Window, type SpendEconomics } from "../core/metrics.ts";
+import { efficiencyRules } from "../core/trace-efficiency.ts";
+import { readIncidents } from "../core/incidents.ts";
 import { recordCiMr } from "../core/ci.ts";
 import { nowSec } from "../core/clock.ts";
 import type { RunSource } from "../core/adapter.ts";
@@ -25,6 +27,7 @@ export const METRICS_USAGE = [
 	'       neurastream metrics false-alarm <log-ts> --why "<text>"',
 	'       neurastream metrics rule "<text>" --approved|--rejected',
 	"       neurastream metrics report [--days N]",
+	"       neurastream metrics report --from <ISO-offset> --to <ISO-offset> [--compare <from>,<to>]... [--attention <file>] [--json]",
 	"       neurastream metrics charge --id <id> --account <account> --amount <number> --currency <ISO> --source <evidence> [--fixed --from <epoch> --to <epoch>]",
 	"       neurastream metrics features [--days N] [--json]",
 	"       neurastream metrics releases [--days N] [--json]",
@@ -155,8 +158,34 @@ export function recordCharge(cfg: Config, args: string[], now: number): number {
 	return 0;
 }
 
+/** Explicit replay bypasses notes, heartbeat, and every legacy ancillary scan. */
+function replayCmd(cfg: Config, source: RunSource, args: string[]): number {
+	try {
+		const request = replayRequest(args);
+		const adapter = getAdapter(cfg), root = cfg.adapter?.sessions ?? "";
+		const traces = adapter.traceSource(root);
+		const spans = replaySpans(adapter.traceRuns(root).flatMap(r => traces.events(r.runId)), readMetricEvents(cfg), readIncidents(cfg), efficiencyRules(cfg));
+		source.listRuns(0);
+		const report = request.windows.map(w => ({
+			from: new Date(w.from * 1000).toISOString(), to: new Date(w.to * 1000).toISOString(),
+			seconds: replayPartition(w, spans), activityBasis: "successful timed tool spans (proxy)",
+			readiness: "unavailable: no historical queue snapshots",
+		}));
+		console.log(request.json ? JSON.stringify(report, null, 2) : report.map(r => `${r.from} to ${r.to}\n${JSON.stringify(r.seconds)}\n${r.activityBasis}; ${r.readiness}`).join("\n"));
+		return 0;
+	} catch (err) {
+		console.error(err instanceof Error ? err.message : String(err));
+		return 2;
+	}
+}
+
+function explicitReplay(args: string[]): boolean {
+	return args.some(a => /^--(?:from|to|compare|attention|json)(?:=|$)/.test(a));
+}
+
 /** Writes notes/metrics.md and prints the same report: this window against the previous one. */
 export function reportCmd(cfg: Config, source: RunSource, args: string[], now: number): number {
+	if (explicitReplay(args)) return replayCmd(cfg, source, args);
 	const raw = flagValue(args, "--days");
 	const days = raw === undefined ? cfg.metrics.report_days : Number(raw);
 	if (!Number.isInteger(days) || days < 1) {
@@ -305,7 +334,10 @@ export async function runMetrics(args: string[]): Promise<number> {
 	const now = nowSec();
 	if (sub === "ci") return recordCi(cfg, rest[0] ?? "", rest[1] ?? "", now);
 	if (sub === "charge") return recordCharge(cfg, rest, now);
-	if (sub === "report") return withHeartbeat(cfg, "metrics-report", () => reportCmd(cfg, getAdapter(cfg).runSource(cfg), rest, now));
+	if (sub === "report") {
+		if (explicitReplay(rest)) return reportCmd(cfg, getAdapter(cfg).runSource(cfg), rest, now);
+		return withHeartbeat(cfg, "metrics-report", () => reportCmd(cfg, getAdapter(cfg).runSource(cfg), rest, now));
+	}
 	if (sub === "features") return featuresCmd(cfg, getAdapter(cfg).runSource(cfg), rest, now);
 	if (sub === "releases") return releasesCmd(cfg, getAdapter(cfg).runSource(cfg), rest, now);
 	if (sub === "false-alarm") return recordFalseAlarm(cfg, rest[0] ?? "", flagValue(rest, "--why") ?? "", now);
