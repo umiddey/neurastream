@@ -246,7 +246,7 @@ test("handleAgyHook, handleClaudeHook, and handleCodexHook deny native subagent 
 
 		const codex = handleCodexHook("pre-tool", JSON.stringify({ tool_name: "spawn_agent", tool_input: {} }), cfg, env);
 		expect(codex.code).toBe(0);
-		expect(JSON.parse(codex.stdout)).toEqual({ decision: "deny", reason: subSpawnBlockReason("spawn_agent") });
+		expect(JSON.parse(codex.stdout)).toEqual({ decision: "block", reason: subSpawnBlockReason("spawn_agent") });
 	}
 
 	// Main inside HERDR_ENV=1 also gets the native-spawn block for codex `spawn_agent`
@@ -257,7 +257,7 @@ test("handleAgyHook, handleClaudeHook, and handleCodexHook deny native subagent 
 		{ NEURASTREAM_MAIN_LAUNCHER: "1", HERDR_ENV: "1" },
 	);
 	expect(codexMain.code).toBe(0);
-	expect(JSON.parse(codexMain.stdout).decision).toBe("deny");
+	expect(JSON.parse(codexMain.stdout).decision).toBe("block");
 	expect(JSON.parse(codexMain.stdout).reason).toContain('native subagent tool "spawn_agent" is blocked');
 });
 

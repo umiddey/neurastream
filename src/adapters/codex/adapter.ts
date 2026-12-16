@@ -466,7 +466,8 @@ export function handleCodexHook(
 		toolMap: CODEX_TOOL_MAP,
 		nativeSpawnTools: ["spawn_agent"],
 		fallbackSessionId: (payload) => str(payload.session_id) ?? str(payload.thread_id),
-		formatPreToolDeny: (reason) => JSON.stringify({ decision: "deny", reason }),
+		// Codex's PreToolUse wire decision is "approve" | "block"; "deny" is rejected as invalid hook output.
+		formatPreToolDeny: (reason) => JSON.stringify({ decision: "block", reason }),
 		formatPostToolDeny: (reason) => JSON.stringify({ decision: "block", reason }),
 	});
 }

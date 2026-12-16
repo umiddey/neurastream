@@ -453,7 +453,7 @@ test("codex hook translates PreToolUse and Stop using Codex CLI hook JSON", () =
 	);
 	expect(denyPush.status).toBe(0);
 	const pushOut = JSON.parse(denyPush.stdout) as { decision: string; reason: string };
-	expect(pushOut.decision).toBe("deny");
+	expect(pushOut.decision).toBe("block");
 	expect(pushOut.reason).toContain("blocked by plan");
 
 	// Subagent apply_patch targeting a protected path -> no pre-tool deny (protected paths are judged post-tool only)
