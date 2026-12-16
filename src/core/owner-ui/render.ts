@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import type { RunSource } from "../adapter.ts";
 import { currentTier, type Tier } from "../autonomy.ts";
 import { strftime } from "../clock.ts";
+import { spendLines, type SpendEconomics } from "../metrics.ts";
 import type { Config } from "../config.ts";
 import { isFindingKind } from "../incidents.ts";
 import { byText, urlValue, type KnowledgeEntry } from "../knowledge.ts";
@@ -606,7 +607,8 @@ ${machine}
 						? `${data.knowledge === null ? na("Base") : knowledgeHtml(data.knowledge, params.get("repo") ?? "", params.get("topic") ?? "", data.pages ?? [])}`
 						: tab === "spend"
 							? `<h1>Spend</h1>
-<p class="sub">List price over the last 24 hours.</p>
+<p class="sub">Nominal usage, recorded marginal spend, and fixed expense over the last 24 hours.</p>
+${data.spend ? `<div class="card">${spendLines(data.spend).map(line => `<p>${esc(line)}</p>`).join("")}</div>` : `<p class="empty">Charge and nominal-price coverage unknown.</p>`}
 <div class="card">
 ${spendTileHtml(data)}
 </div>
@@ -637,9 +639,9 @@ ${body}
 }
 
 /** The normal page (the GET layout) as a POST reply; the stale-answer reply is this with sent=stale. */
-export function pageRes(cfg: Config, source: RunSource, params: URLSearchParams, build: ResultsBuild = noopResultsBuild, pagesHost = "tailnet"): Response {
+export function pageRes(cfg: Config, source: RunSource, params: URLSearchParams, build: ResultsBuild = noopResultsBuild, pagesHost = "tailnet", spend?: SpendEconomics): Response {
 	const nonce = randomUUID().replaceAll("-", "");
-	return new Response(renderPage(cfg, buildPageData(cfg, source, params.get("tab") ?? "", build, pagesHost), params, nonce), {
+	return new Response(renderPage(cfg, { ...buildPageData(cfg, source, params.get("tab") ?? "", build, pagesHost), spend }, params, nonce), {
 		status: 200,
 		headers: {
 			"content-type": "text/html; charset=utf-8",

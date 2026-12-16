@@ -10,7 +10,7 @@ import type { Config } from "../config.ts";
 import { cpuCount } from "../host.ts";
 import { isFindingKind, openIncidents } from "../incidents.ts";
 import { knowledgeManifest, urlValue, type KnowledgeEntry } from "../knowledge.ts";
-import { readMetricEvents } from "../metrics.ts";
+import { readMetricEvents, type SpendEconomics } from "../metrics.ts";
 import { publishedPages } from "../pages-expiry.ts";
 import { activePlans, expandHome, openWaits, queueDependencies, queueReadiness, type Plan, type QueueDependencies, type QueuePaths } from "../queue/lib.ts";
 import { summaryHolder, teamPlans, teamViews, type TeamPlanRow, type TeamView } from "../team-client.ts";
@@ -380,6 +380,7 @@ export function nowStats(cfg: Config, source: RunSource, now: number): NowStats 
 export interface PublishedPageRow { name: string; repo: string; published: string; url: string }
 
 export interface PageData {
+	spend?: SpendEconomics | null;
 	questions: QuestionRow[] | null;
 	agents: AgentRow[] | null;
 	queue: QueueRow[] | null;

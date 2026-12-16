@@ -281,6 +281,10 @@ quota:
   reset_tz: "Asia/Shanghai"   # timezone of the quota reset time
   reset_pattern: 'reset at (\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?)\s*(Z|UTC|GMT|[+-]\d{2}:?\d{2}|[A-Z]{2,5}\b)?'   # regex that reads the reset time from the error text
   label: "quota"   # label used in quota messages
+  nominal_currency: "USD"   # currency of traces.provider.prices, not an invoice currency
+  accounts: {}   # account -> {currency, fixed_fee, periods: [{from, to}]} (epoch seconds)
+  advisory_enabled: false   # advisory quota lines in provider output; display only, never changes routing (neutral default: off)
+  reserves: {}   # "account|window" -> reserve in that window unit; neutral default: none configured (reserve 0)
 
 notify:
   discord_webhook_file: ""   # file holding the Discord webhook URL; "" = off (README: Notify the owner)
