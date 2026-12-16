@@ -550,6 +550,8 @@ export function runCodexDoctor(): number {
 /**
  * Builds the `herdr` subagent launch specification for `codex`, prepending `-a never` and
  * `--dangerously-bypass-hook-trust` unless equivalent flags are already present in `profile.args`.
+ * With `--add-dir` and no sandbox flag it also prepends `-s workspace-write`: codex ignores extra
+ * writable roots under its default read-only sandbox and exits before the pane is ready.
  *
  * Args:
  *     profile (SpawnProfile): Resolved subagent spawn profile
@@ -562,9 +564,18 @@ export function codexSubagentLaunchSpec(profile: SpawnProfile): { kind: string; 
 		(arg) => arg === "-a" || arg.startsWith("-a=") || arg === "--ask-for-approval" || arg.startsWith("--ask-for-approval="),
 	);
 	const hasBypassTrust = profile.args.includes("--dangerously-bypass-hook-trust");
+	const hasSandbox = profile.args.some(
+		(arg) =>
+			arg === "-s" ||
+			arg.startsWith("--sandbox") ||
+			arg === "--full-auto" ||
+			arg === "--dangerously-bypass-approvals-and-sandbox",
+	);
+	const needsWritableSandbox = !hasSandbox && profile.args.includes("--add-dir");
 	const defaultArgs = [
 		...(hasApproval ? [] : ["-a", "never"]),
 		...(hasBypassTrust ? [] : ["--dangerously-bypass-hook-trust"]),
+		...(needsWritableSandbox ? ["-s", "workspace-write"] : []),
 	];
 	return subagentLaunchSpecFrom("codex", profile, true, defaultArgs);
 }

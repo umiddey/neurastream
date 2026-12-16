@@ -78,6 +78,18 @@ test("codexAdapter is registered and builds subagentLaunchSpec with optional mod
 		kind: "codex",
 		args: ["-a", "never", "--dangerously-bypass-hook-trust", "--quiet"],
 	});
+
+	const withAddDir: SpawnProfile = { ...minimal, args: ["--add-dir", "/plans"] };
+	expect(codexAdapter.subagentLaunchSpec?.(withAddDir)).toEqual({
+		kind: "codex",
+		args: ["-a", "never", "--dangerously-bypass-hook-trust", "-s", "workspace-write", "--add-dir", "/plans"],
+	});
+
+	const withAddDirAndSandbox: SpawnProfile = { ...minimal, args: ["--sandbox", "danger-full-access", "--add-dir", "/plans"] };
+	expect(codexAdapter.subagentLaunchSpec?.(withAddDirAndSandbox)).toEqual({
+		kind: "codex",
+		args: ["-a", "never", "--dangerously-bypass-hook-trust", "--sandbox", "danger-full-access", "--add-dir", "/plans"],
+	});
 });
 
 test("installCodex wires SessionStart, PreToolUse, and Stop idempotently while preserving flat and grouped hooks", () => {

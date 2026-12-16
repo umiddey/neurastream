@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.78
+
+### Fixed
+
+- A `codex` helper whose profile passes `--add-dir` (e.g. `astra-planner`, `astra-reviewer`) now starts. Recent codex CLIs ignore `--add-dir` under the default read-only sandbox and exit, so `spawn` timed out ("timed out waiting for agent startup"). `spawn` now adds `-s workspace-write` when `--add-dir` is present and the profile sets no sandbox flag.
+
 ## 0.3.77
 
 ### Fixed
