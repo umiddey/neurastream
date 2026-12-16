@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.79
+
+### Fixed
+
+- `codex` helpers: a guard refusal before a tool call now blocks the call. The PreToolUse hook answered `{"decision":"deny"}`, which Codex CLI rejects as invalid hook output ("hook returned invalid pre-tool-use JSON output"; its wire decisions are `approve` and `block`). It now answers `{"decision":"block"}`.
+
 ## 0.3.78
 
 ### Fixed
