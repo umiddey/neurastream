@@ -44,6 +44,25 @@ export interface FailedUnit {
 
 /** Reads the failed user units. Production: systemUnitLister; tests inject their own. */
 export type UnitLister = () => FailedUnit[];
+/** Owner-attention classes (plan 20261213_0502 P1): urgent/blocking post now, routine is
+ *  budgeted into the daily digest, decisions stay owner questions (M8), recovered items only
+ *  live in incident history, and unknown kinds keep today's delivery. */
+export type AttentionClass = "urgent" | "blocking" | "decision" | "recovered" | "routine" | "unknown";
+const URGENT_KINDS = { "beat-failed": true, "unit-failed": true, "ci-red-main": true } as const;
+const BLOCKING_KINDS = { "ci-red-mr": true, "release-regression": true } as const;
+const ROUTINE_KINDS = { "beat-stale": true } as const;
+export function classifyAttention(kind: string): AttentionClass {
+	if (Object.hasOwn(URGENT_KINDS, kind)) return "urgent";
+	if (Object.hasOwn(BLOCKING_KINDS, kind)) return "blocking";
+	if (Object.hasOwn(ROUTINE_KINDS, kind)) return "routine";
+	return "unknown";
+}
+export interface AttentionReport {
+	counts: { urgent: number; blocking: number; decision: number; recovered: number; routine: number; unknown: number };
+	deferred: IncidentView[];
+	recovered: string[];
+	decisions: number;
+}
 
 /** The last error-looking line of a unit's user journal, or "" when none is readable. */
 function lastErrorLine(unit: string): string {
@@ -110,6 +129,9 @@ export interface WatchReport {
 	detectors: IncidentView[];
 	/** Owner messages that first crossed notify.answer_within_min this pass (M8, P9). */
 	ownerWaits: number;
+	/** Attention-budget routing of this pass (plan 20261213_0502): class counts, routine items
+	 *  deferred to the digest this pass, recovered ids, and owner-decision count. */
+	attention: AttentionReport;
 }
 
 /** One problem the watcher found: exactly one addIncident input plus the fields its ⚠ post
@@ -237,6 +259,11 @@ export function watchOnce(cfg: Config, deps: WatchDeps): WatchReport {
 	const opened: IncidentView[] = [];
 	const deduped: IncidentView[] = [];
 	const posts: string[] = [];
+	const deferred: IncidentView[] = [];
+	const counts = { urgent: 0, blocking: 0, decision: 0, recovered: closedIds.length, routine: 0, unknown: 0 };
+	const hasProvider = notifyProviders(cfg).length > 0;
+	const routineFrom = now - cfg.watch.routine_window_min * 60;
+	let routinePosted = readMetricEvents(cfg).filter(e => e.type === "attention-routine-post").filter(e => inWindow(Number(e.ts), { from: routineFrom, to: now + 1 })).length;
 	for (const p of problems) {
 		if (suppressedByLevel(cfg, p.kind, p.summary)) continue;
 		const { incident, deduped: seen } = addIncident(
@@ -246,8 +273,24 @@ export function watchOnce(cfg: Config, deps: WatchDeps): WatchReport {
 		);
 		log(cfg.paths.guard_log, `incident ${incident.id} [watch/${p.kind}]${seen ? ` sighting #${incident.count}` : " opened"}: ${p.summary}`);
 		(seen ? deduped : opened).push(incident);
+		if (!seen) counts[classifyAttention(p.kind)]++;
 		// Push, not pull (P3): one ⚠ post per NEW incident only — a deduped sighting stays silent.
-		if (!seen) posts.push(`⚠ ${p.job}: ${p.kind} at ${p.at} — ${p.line} (incident ${incident.id})`);
+		// Attention budget (P1): a routine post past the window budget defers to the digest
+		// (recorded on the metric ledger, read by P3) instead of interrupting now.
+		if (!seen) {
+			const text = `⚠ ${p.job}: ${p.kind} at ${p.at} — ${p.line} (incident ${incident.id})`;
+			const routineBudgeted = cfg.watch.attention_enabled ? (hasProvider ? classifyAttention(p.kind) === "routine" : false) : false;
+			if (routineBudgeted) {
+				if (routinePosted >= cfg.watch.routine_posts_per_window) {
+					deferred.push(incident);
+					appendMetric(cfg, { type: "attention-deferred", incident: incident.id, kind: p.kind, fingerprint: p.fingerprint, ts: now });
+				} else {
+					routinePosted++;
+					appendMetric(cfg, { type: "attention-routine-post", incident: incident.id, ts: now });
+					posts.push(text);
+				}
+			} else posts.push(text);
+		}
 	}
 
 	// At most watch.max_posts_per_run posts per run; the rest fold into one "+N more" line.
@@ -291,7 +334,8 @@ export function watchOnce(cfg: Config, deps: WatchDeps): WatchReport {
 		ownerWaits++;
 	}
 	if (ownerWaits > 0) log(cfg.paths.guard_log, `watch: M8 ${ownerWaits} owner wait(s) past notify.answer_within_min`);
-	return { opened, deduped, closed, detectors, ownerWaits };
+	counts.decision = ownerWaits;
+	return { opened, deduped, closed, detectors, ownerWaits, attention: { counts, deferred, recovered: closedIds, decisions: ownerWaits } };
 }
 
 // ---- P4: the daily rule-tuning step (plan 20261110_1746): the levels move by the scores.

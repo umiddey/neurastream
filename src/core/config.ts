@@ -262,6 +262,14 @@ export interface Config {
 		release_regress_pct: number;
 		/** Release verdict: fewer Main tool calls than this on either side reads "not enough data yet" — no verdict. */
 		release_min_calls: number;
+		/** Owner attention budget (plan 20261213_0502): routine alerts capped per window, rest digest. Off = today. */
+		attention_enabled: boolean;
+		/** Routine posts allowed per routine_window_min; 0 = none immediate, all digest. */
+		routine_posts_per_window: number;
+		routine_window_min: number;
+		/** Daily digest time "HH:MM" in digest_tz; first watch pass at/after it sends once. */
+		digest_time: string;
+		digest_tz: string;
 	};
 	/** Self-pruning (plan 20261110_1746): the tuner steps existing rules down and back up. */
 	tuning: {
@@ -655,7 +663,7 @@ function check(cfg: Config): void {
 	checkSpawnConfig(cfg.spawn);
 	try {
 		const pattern = cfg.quota.reset_pattern;
-		new RegExp(pattern);
+		RegExp(pattern);
 		let groups = 0;
 		let escaped = false;
 		let inClass = false;
@@ -721,13 +729,13 @@ function check(cfg: Config): void {
 	for (const [key, src] of regexes) {
 		if (typeof src !== "string" || src === "") throw new ConfigError(`${key} must be a non-empty regex`);
 		try {
-			new RegExp(src);
+			RegExp(src);
 		} catch {
 			throw new ConfigError(`${key} must be a valid regex`);
 		}
 	}
 	try {
-		new RegExp(cfg.guards.plan_offer, "i");
+		RegExp(cfg.guards.plan_offer, "i");
 	} catch {
 		throw new ConfigError(`guards.plan_offer: not a valid regex: ${cfg.guards.plan_offer}`);
 	}
@@ -816,6 +824,11 @@ function check(cfg: Config): void {
 	if (!Number.isInteger(cfg.watch.release_min_calls) || cfg.watch.release_min_calls < 1) {
 		throw new ConfigError("watch.release_min_calls must be an integer >= 1");
 	}
+	if (typeof cfg.watch.attention_enabled !== "boolean") throw new ConfigError("watch.attention_enabled must be a boolean");
+	if (!Number.isInteger(cfg.watch.routine_posts_per_window) || !(cfg.watch.routine_posts_per_window >= 0)) throw new ConfigError("watch.routine_posts_per_window must be an integer >= 0");
+	if (!Number.isInteger(cfg.watch.routine_window_min) || !(cfg.watch.routine_window_min >= 1)) throw new ConfigError("watch.routine_window_min must be an integer >= 1");
+	if (typeof cfg.watch.digest_time !== "string" || !/^([01]\d|2[0-3]):[0-5]\d$/.test(cfg.watch.digest_time)) throw new ConfigError("watch.digest_time must be HH:MM 00:00-23:59");
+	try { Intl.DateTimeFormat("en-US", { timeZone: cfg.watch.digest_tz }).resolvedOptions(); } catch { throw new ConfigError("watch.digest_tz must be an IANA timezone name"); } 
 	if (typeof cfg.tuning.enabled !== "boolean") throw new ConfigError("tuning.enabled must be a boolean");
 	if (!Number.isInteger(cfg.tuning.min_fires) || cfg.tuning.min_fires < 1) {
 		throw new ConfigError("tuning.min_fires must be an integer >= 1");
@@ -851,7 +864,7 @@ function check(cfg: Config): void {
 	}
 	for (const p of cfg.metrics.correction_patterns) {
 		try {
-			new RegExp(p, "i");
+			RegExp(p, "i");
 		} catch {
 			throw new ConfigError(`metrics.correction_patterns: not a valid regex: ${p}`);
 		}
@@ -868,7 +881,7 @@ function check(cfg: Config): void {
 	for (const [provider, pattern] of Object.entries(cfg.traces.provider.id_patterns)) {
 		if (typeof pattern !== "string") throw new ConfigError(`traces.provider.id_patterns.${provider} must be a string`);
 		try {
-			new RegExp(pattern);
+			RegExp(pattern);
 		} catch {
 			throw new ConfigError(`traces.provider.id_patterns.${provider}: not a valid regex: ${pattern}`);
 		}
@@ -898,7 +911,7 @@ function check(cfg: Config): void {
 		throw new ConfigError("traces.bloat.tool_group must be a non-empty string");
 	}
 	try {
-		new RegExp(cfg.traces.bloat.tool_group);
+		RegExp(cfg.traces.bloat.tool_group);
 	} catch {
 		throw new ConfigError(`traces.bloat.tool_group: not a valid regex: ${cfg.traces.bloat.tool_group}`);
 	}
@@ -913,7 +926,7 @@ function check(cfg: Config): void {
 			const pattern = rule[key];
 			if (pattern === undefined) continue;
 			try {
-				new RegExp(pattern, "i");
+				RegExp(pattern, "i");
 			} catch {
 				throw new ConfigError(`brief.repo_rules.${key}: not a valid regex: ${pattern}`);
 			}
@@ -932,7 +945,7 @@ function check(cfg: Config): void {
 		throw new ConfigError("traces.efficiency.guard_prefixes must be non-empty strings");
 	}
 	try {
-		new RegExp(cfg.traces.efficiency.poll_pattern);
+		RegExp(cfg.traces.efficiency.poll_pattern);
 	} catch {
 		throw new ConfigError(`traces.efficiency.poll_pattern: not a valid regex: ${cfg.traces.efficiency.poll_pattern}`);
 	}
@@ -940,7 +953,7 @@ function check(cfg: Config): void {
 	for (const key of ["verify_pattern", "phase_pattern", "plan_pattern"] as const) {
 		if (typeof briefs[key] !== "string") throw new ConfigError(`traces.briefs.${key} must be a string`);
 		try {
-			new RegExp(briefs[key]);
+			RegExp(briefs[key]);
 		} catch {
 			throw new ConfigError(`traces.briefs.${key}: not a valid regex: ${briefs[key]}`);
 		}
@@ -963,7 +976,7 @@ function check(cfg: Config): void {
 			throw new ConfigError("secrets.extra_patterns entries must be {type, regex} with non-empty strings");
 		}
 		try {
-			new RegExp(pattern.regex);
+			RegExp(pattern.regex);
 		} catch {
 			throw new ConfigError(`secrets.extra_patterns.${pattern.type}: not a valid regex: ${pattern.regex}`);
 		}

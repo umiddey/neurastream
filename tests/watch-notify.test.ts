@@ -15,7 +15,7 @@ import type { GatedInputs } from "../src/core/incident-detectors.ts";
 import { openIncidents } from "../src/core/incidents.ts";
 import { nowSec } from "../src/core/clock.ts";
 import { clearKnownSecretsCache } from "../src/core/secret-redact.ts";
-import { watchOnce, type FailedUnit, type WatchDeps } from "../src/core/watch.ts";
+import { classifyAttention, watchOnce, type FailedUnit, type WatchDeps } from "../src/core/watch.ts";
 
 // The redaction marker spelled in parts (guards.test.ts holds the joined form): the joined
 // literal is the placeholder shape the placeholder guard refuses in every write but
@@ -31,7 +31,7 @@ afterAll(() => {
 /** Temp sandbox home. `provider` adds a chat provider whose webhook file holds a fake token
  * (one provider on, and loadKnownSecrets reads the URL as a known value); `cap` overrides
  * watch.max_posts_per_run. */
-function sandbox(label: string, provider = false, cap?: number): Config {
+function sandbox(label: string, provider = false, cap?: number, watchExtra = ""): Config {
 	const dir = mkdtempSync(join(tmpdir(), `watch-notify-${label}-`));
 	DIRS.push(dir);
 	const hook = join(dir, "discord-webhook");
@@ -44,9 +44,9 @@ function sandbox(label: string, provider = false, cap?: number): Config {
   guard_log: "${join(dir, "guard.log")}"
   plan_guard_log: "${join(dir, "plan-guard.log")}"
 `;
-	if (cap !== undefined) yaml += `watch:
-  max_posts_per_run: ${cap}
-`;
+	if (cap !== undefined || watchExtra) yaml += `watch:
+${cap === undefined ? "" : `  max_posts_per_run: ${cap}
+`}${watchExtra}`;
 	if (provider) yaml += `notify:
   discord_webhook_file: "${hook}"
 `;
@@ -126,6 +126,70 @@ test("no provider configured: no post, the incident still opens", () => {
 	expect(report.opened).toHaveLength(1);
 	expect(openIncidents(cfg)).toHaveLength(1);
 	expect(posts).toEqual([]);
+});
+
+const ATTENTION_ZERO = `  attention_enabled: true
+  routine_posts_per_window: 0
+  routine_window_min: 60
+  digest_time: "08:00"
+  digest_tz: "UTC"
+`;
+function staleBeat(cfg: Config, name: string): void {
+	hbFile(cfg, { name, ok: true, detail: "", at: new Date((nowSec() - 100 * 3600) * 1000).toISOString() });
+}
+
+test("P1 classification: explicit lists, unknown keeps current delivery class", () => {
+	expect(classifyAttention("beat-failed")).toBe("urgent");
+	expect(classifyAttention("ci-red-main")).toBe("urgent");
+	expect(classifyAttention("ci-red-mr")).toBe("blocking");
+	expect(classifyAttention("beat-stale")).toBe("routine");
+	expect(classifyAttention("some-new-kind")).toBe("unknown");
+});
+
+test("P1 disabled parity: a routine stale beat still posts immediately", () => {
+	const cfg = sandbox("att-off", true);
+	healthy(cfg);
+	staleBeat(cfg, "wip-backup");
+	const posts: string[] = [];
+	const report = watchOnce(cfg, deps(nowSec(), posts));
+	expect(report.opened).toHaveLength(1);
+	expect(posts).toHaveLength(1);
+	expect(report.attention.deferred).toEqual([]);
+});
+
+test("P1 zero routine budget: stale beat defers, urgent beat-failed still posts", () => {
+	const cfg = sandbox("att-zero", true, undefined, ATTENTION_ZERO);
+	healthy(cfg);
+	staleBeat(cfg, "wip-backup");
+	const posts: string[] = [];
+	const report = watchOnce(cfg, deps(nowSec(), posts));
+	expect(report.opened).toHaveLength(1);
+	expect(posts).toEqual([]);
+	expect(report.attention.deferred.map(i => i.id)).toEqual([report.opened[0]!.id]);
+	expect(report.attention.counts.routine).toBe(1);
+	beat(cfg, "wip-snapshot", { ok: false, detail: "down now" });
+	const posts2: string[] = [];
+	watchOnce(cfg, deps(nowSec() + 60, posts2));
+	expect(posts2).toHaveLength(1);
+	expect(posts2[0]).toContain("beat-failed");
+});
+
+test("P1 budget one: first routine posts, second in the window defers", () => {
+	const cfg = sandbox("att-one", true, undefined, ATTENTION_ZERO.replace("routine_posts_per_window: 0", "routine_posts_per_window: 1"));
+	healthy(cfg);
+	staleBeat(cfg, "wip-snapshot");
+	staleBeat(cfg, "wip-backup");
+	const posts: string[] = [];
+	const report = watchOnce(cfg, deps(nowSec(), posts));
+	expect(report.opened).toHaveLength(2);
+	expect(posts).toHaveLength(1);
+	expect(report.attention.deferred).toHaveLength(1);
+});
+
+test("P1 config validation: bad digest time, timezone and routine counts refuse", () => {
+	expect(() => sandbox("att-badtime", true, undefined, ATTENTION_ZERO.replace('"08:00"', '"8am"'))).toThrow("watch.digest_time");
+	expect(() => sandbox("att-badtz", true, undefined, ATTENTION_ZERO.replace('"UTC"', '"Nowhere/Special"'))).toThrow("watch.digest_tz");
+	expect(() => sandbox("att-badcount", true, undefined, ATTENTION_ZERO.replace("routine_posts_per_window: 0", "routine_posts_per_window: -1"))).toThrow("watch.routine_posts_per_window");
 });
 
 test("a post carrying a fake token is scrubbed by the existing redaction", () => {
