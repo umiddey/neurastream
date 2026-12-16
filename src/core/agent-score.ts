@@ -15,7 +15,7 @@ import { REVIEW_LINE } from "./guards/review.ts";
 import { archivedPlans } from "./queue-finished.ts";
 import { closeTime } from "./results.ts";
 import { efficiencyRules, runEfficiency } from "./trace-efficiency.ts";
-import { isTaskCategory } from "./oc-run.ts";
+import { isTaskCategory, TASK_CATEGORIES } from "./oc-run.ts";
 
 function opt(args: string[], name: string): string | undefined {
 	const i = args.indexOf(name);
@@ -697,6 +697,107 @@ function board(days: number, cfg: Config, source: RunSource): void {
 	printText(text);
 }
 
+/** 95% Wilson score interval for a binomial proportion p = x/n. Returns [lo, hi]. */
+function wilson(x: number, n: number): { lo: number; hi: number } {
+	if (n === 0) return { lo: 0, hi: 0 };
+	const z = 1.959963984540054;
+	const p = x / n;
+	const denom = 1 + z * z / n;
+	const center = (p + z * z / (2 * n)) / denom;
+	const half = (z * Math.sqrt((p * (1 - p) + z * z / (4 * n)) / n)) / denom;
+	return { lo: Math.max(0, center - half), hi: Math.min(1, center + half) };
+}
+
+/** P2: category-filtered cohort view on the agent-score board. Aggregates all attempts in
+ *  the window whose category matches, printing denominators, first-pass success, eventual
+ *  acceptance, escaped defects, elapsed time, cost per success including failures, and a
+ *  95% Wilson interval for success. Unpriced and zero-success cohorts stay explicit. */
+function cohortReport(days: number, cfg: Config, source: RunSource, category: string): void {
+	const cut = nowSec() - days * 86400;
+	// Category lives only in oc-runs.jsonl rows written by spawn. Sub runs from transcripts
+	// never carry category, so a category-filtered cohort is built from oc-runs rows only.
+	const attempts: Attempt[] = [];
+	const seen = new Set<string>();
+	for (const r of ocRuns(cfg, cut)) {
+		if (!isTaskCategory(r.category) || r.category !== category) continue;
+		if (matchRunEvidence(attempts, { agent: r.agent, ...(r.launchStart === undefined ? {} : { launchStart: r.launchStart }) })) continue;
+		const ocKey = attemptKey(r.agent, r.launchStart);
+		if (seen.has(ocKey)) continue;
+		seen.add(ocKey);
+		attempts.push({
+			key: ocKey,
+			id: r.agent,
+			...(r.launchStart === undefined ? {} : { launchStart: r.launchStart }),
+			...(r.plan === undefined ? {} : { plan: r.plan }),
+			...(r.phase === undefined ? {} : { phase: r.phase }),
+			...(typeof r.role === "string" ? { role: r.role } : {}),
+			model: r.model,
+			cost: 0,
+			hours: r.hours,
+			survived: r.survived,
+			running: r.running,
+			firstText: "",
+		});
+	}
+	const evs = readEvents(cfg).filter(e => Number(e.ts) >= cut);
+	const byName = new Map<string, Attempt[]>();
+	for (const a of attempts) byName.set(a.id, [...(byName.get(a.id) ?? []), a]);
+	const flips = new Map(flippedEpisodes(cfg.paths.score_state).map(f => [f.episode, f.party]));
+
+	let total = 0;
+	let succeeded = 0;
+	let firstPass = 0;
+	let accepted = 0;
+	let escaped = 0;
+	let hours = 0;
+	let cost = 0;
+	let unpriced = 0;
+
+	for (const a of attempts) {
+		total += 1;
+		if (a.survived) succeeded += 1;
+		hours += Math.max(a.hours, 0);
+		cost += a.cost;
+		if (a.cost === 0) unpriced += 1;
+
+		const named = byName.get(a.id) ?? [];
+		const evForAttempt = evs.filter(e => {
+			const agent = String(e.agent ?? "");
+			if (agent !== a.id) return false;
+			const attempt = matchRunEvidence(named, e);
+			return attempt === undefined ? named.length === 1 : attempt.key === a.key;
+		});
+		for (const e of evForAttempt) {
+			if (e.type === "accept" || e.type === "diagnose" || e.type === "validate") {
+				accepted += 1;
+				if (e.type === "accept" && !(e as { rework?: boolean }).rework) firstPass += 1;
+				const flipParty = flips.get(`${a.id}:${String(e.plan ?? "")}:${String(e.phase ?? "")}`);
+				if (flipParty !== undefined) escaped += 1;
+			}
+		}
+	}
+
+	const w = wilson(succeeded, total);
+	const costPerSuccess = accepted > 0 ? cost / accepted : null;
+
+	const lines: string[] = [];
+	lines.push(`# Agent-score cohort: category "${category}" (last ${days} days)`);
+	lines.push("");
+	lines.push(`Denominators: ${total} attempt(s) total, ${succeeded} succeeded, ${total - succeeded} not`);
+	lines.push(`First-pass success: ${firstPass} of ${total} (${total > 0 ? pyPercent0(firstPass / total) : "-"})`);
+	lines.push(`Eventual acceptance: ${accepted} of ${total} (${total > 0 ? pyPercent0(accepted / total) : "-"})`);
+	lines.push(`Escaped defects: ${escaped}`);
+	lines.push(`Elapsed time: ${pyFixed(hours, 2)} h`);
+	if (unpriced > 0) lines.push(`Unpriced attempts: ${unpriced} (cost recorded as 0)`);
+	if (accepted === 0) lines.push(`Zero-success cohort: no accepted outcomes in this category`);
+	else lines.push(`Cost per success (incl. failures): ${pyFixed(costPerSuccess!, 2)}`);
+	lines.push(`95% Wilson interval for success: [${pyFixed(w.lo * 100, 1)}%, ${pyFixed(w.hi * 100, 1)}%]`);
+	lines.push("");
+
+	const text = `${lines.join("\n")}\n`;
+	printText(text);
+}
+
 function exitUsage(cmd: string): number {
 	const doc = helpDoc("agent-score");
 	const line = doc.split("\n").find(l => l.trim().startsWith(`agent-score ${cmd}`));
@@ -720,6 +821,10 @@ const CMD_OPTS: Record<string, { val: Record<string, true>; bool: Record<string,
 	},
 	penalty: {
 		val: { "--kind": true, "--note": true, "--plan": true, "--repo": true, "--branch": true, "--start": true, "--reviewed-commit": true, "--fixes": true },
+		bool: {},
+	},
+	cohort: {
+		val: { "--category": true, "--days": true },
 		bool: {},
 	},
 };
@@ -871,6 +976,17 @@ export function agentScore(args: string[], cfg: Config, source: RunSource, trace
 		}
 		if (cmd === "board") {
 			board(Number(rest.includes("--days") ? needOpt(rest, "--days") : cfg.score.board_days), cfg, source);
+			return 0;
+		}
+		if (cmd === "cohort") {
+			const category = opt(rest, "--category");
+			if (!category) return exitUsage("cohort");
+			if (!isTaskCategory(category)) {
+				process.stderr.write(`usage: agent-score cohort --category <${TASK_CATEGORIES.join("|")}>\n`);
+				return 2;
+			}
+			const days = Number(rest.includes("--days") ? needOpt(rest, "--days") : cfg.score.board_days);
+			cohortReport(days, cfg, source, category);
 			return 0;
 		}
 		if (cmd === "backfill-planners") {
