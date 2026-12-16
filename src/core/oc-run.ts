@@ -30,7 +30,7 @@ export function readRunRows(cfg: Config): OcRunRow[] {
 	} catch { return []; }
 }
 
-export function appendRunRow(cfg: Config, row: { agent: string; model: string; plan: string; cwd: string; start: number; phase?: string; role?: string; recoveryRoot?: number; attempt?: number }): number {
+export function appendRunRow(cfg: Config, row: { agent: string; model: string; plan: string; cwd: string; start: number; phase?: string; role?: string; recoveryRoot?: number; attempt?: number; profile?: string; briefHash?: string; revision?: string; callBudget?: number; timeoutMs?: number }): number {
 	const log = join(cfg.paths.score_state, "oc-runs.jsonl");
 	mkdirSync(dirname(log), { recursive: true });
 	return withFileLock(`${log}.lock`, () => {
@@ -46,6 +46,11 @@ export function appendRunRow(cfg: Config, row: { agent: string; model: string; p
 			...(row.role ? { role: row.role } : {}),
 		...(row.recoveryRoot !== undefined ? { recoveryRoot: row.recoveryRoot } : {}),
 		...(row.attempt !== undefined ? { attempt: row.attempt } : {}),
+		...(row.profile ? { profile: row.profile } : {}),
+		...(row.briefHash ? { briefHash: row.briefHash } : {}),
+		...(row.revision ? { revision: row.revision } : {}),
+		...(row.callBudget !== undefined ? { callBudget: row.callBudget } : {}),
+		...(row.timeoutMs !== undefined ? { timeoutMs: row.timeoutMs } : {}),
 		};
 		appendFileSync(log, `${pyDumps(rec)}\n`);
 		return start;

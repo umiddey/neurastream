@@ -5,10 +5,17 @@
 // forward; unknown budgets are refused. Existing code cannot hold this: run rows are
 // per-launch evidence and spawn-panes holds only pane state.
 
+import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Config } from "./config.ts";
-import { nowSec } from "./clock.ts";
+import { nowSec, strftime } from "./clock.ts";
+import { fileClaimStore } from "./claims.ts";
+import { helperPlan, readStaffingEntries } from "./guards/state.ts";
+import { addIncident } from "./incidents.ts";
+import { progressBody } from "./queue/lib.ts";
+import { namesSince, type PaneWakeState, type RecoveryEvidence } from "./spawn-panes.ts";
 import { withFileLock, writeAtomicSync } from "./file-lock.ts";
 import { ocRunsLog, readRunRows } from "./oc-run.ts";
 
@@ -178,6 +185,90 @@ export function reconcileRecovery(cfg: Config, now: number = nowSec()): { dispat
 	});
 }
 
+export function briefHashOf(brief: string): string {
+	return createHash("sha256").update(brief).digest("hex");
+}
+export function gitRevisionClean(dir: string): { revision: string | null; clean: boolean | null } {
+	const head = spawnSync("git", ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8" });
+	const revision = head.status === 0 ? head.stdout.trim() : null;
+	if (!revision) return { revision: null, clean: null };
+	const st = spawnSync("git", ["-C", dir, "status", "--porcelain"], { encoding: "utf8" });
+	if (st.status !== 0) return { revision, clean: null };
+	return { revision, clean: st.stdout.trim() === "" };
+}
+export interface GatheredRecovery {
+	evidence: RecoveryEvidence;
+	rootRow: { [k: string]: unknown } | undefined;
+	plan: string;
+	phase: string;
+	claimMain: string;
+	profile: string;
+}
+export function findRootRunRow(cfg: Config, agent: string, rootRun: number) {
+	return readRunRows(cfg).find(r => r["agent"] === agent ? r["start"] === rootRun : false);
+}
+export function gatherRecoveryEvidence(cfg: Config, agent: string, rootRun: number, opts: { state?: PaneWakeState; briefHash?: string; plan?: string; phase?: string; cwd?: string } = {}): GatheredRecovery {
+	const rootRow = findRootRunRow(cfg, agent, rootRun);
+	const profile = typeof rootRow?.["profile"] === "string" ? rootRow["profile"] : "";
+	const planFromRow = typeof rootRow?.["plan"] === "string" ? rootRow["plan"] : "";
+	const staffed = helperPlan(agent, readStaffingEntries(cfg.paths));
+	const plan = opts.plan ?? (planFromRow || staffed?.plans[0] || "");
+	const phase = opts.phase ?? (typeof rootRow?.["phase"] === "string" ? rootRow["phase"] : "");
+	const ttl = cfg.queue?.claim_ttl_min ?? 30;
+	const holder = plan ? fileClaimStore(cfg.paths.queue_state, () => nowSec(), ttl).holder(plan) : null;
+	const claimMain = holder ? ("main" in holder ? holder.main : "") : "";
+	let progress = "";
+	if (plan) { try { progress = progressBody(readFileSync(plan, "utf8")); } catch { progress = ""; } }
+	const sinceSec = typeof rootRow?.["start"] === "number" ? Math.floor(rootRow["start"] / 60) * 60 : 0;
+	const newProgress = progress ? namesSince(progress, agent, strftime(sinceSec, "%Y-%m-%d %H:%M")) : false;
+	const ended = rootRow?.["end"] !== undefined;
+	let terminalFailure: boolean | null = null;
+	if (rootRow) {
+		if (!ended) terminalFailure = null;
+		else if (rootRow["exit"] === 0) terminalFailure = false;
+		else terminalFailure = true;
+	}
+	const recordedHash = typeof rootRow?.["briefHash"] === "string" ? rootRow["briefHash"] : "";
+	let briefIntact: boolean | null = null;
+	if (opts.briefHash) briefIntact = recordedHash ? recordedHash === opts.briefHash : null;
+	else if (recordedHash) briefIntact = true;
+	const dir = opts.cwd ?? (typeof rootRow?.["cwd"] === "string" ? rootRow["cwd"] : "");
+	const rev = dir ? gitRevisionClean(dir) : { revision: null, clean: null };
+	const existing = readReservations(cfg)[recoveryKey(agent, rootRun)];
+	const liveReplacement = Boolean(existing) || readRunRows(cfg).some(r => r["recoveryRoot"] === rootRun);
+	const tail = typeof rootRow?.["tail"] === "string" ? rootRow["tail"] : "";
+	const evidence: RecoveryEvidence = {
+		state: opts.state ?? (rootRow ? (ended ? "gone" : "working") : "unknown"),
+		terminalFailure,
+		assignmentOpen: plan ? existsSync(plan) : null,
+		assignmentUnchanged: plan ? !newProgress : null,
+		ownership: holder ? "confirmed" : "unknown",
+		briefIntact,
+		worktreeClean: rev.clean,
+		expectedRevision: typeof rootRow?.["revision"] === "string" ? rootRow["revision"] : null,
+		actualRevision: rev.revision,
+		newProgress,
+		claimStale: !holder,
+		liveReplacement,
+		rateLimited: /rate.?limit|429|quota/i.test(tail),
+		resourcePressure: false,
+	};
+	return { evidence, rootRow, plan, phase, claimMain, profile };
+}
+export function recoveryAccepted(cfg: Config, key: string): boolean {
+	const reservation = readReservations(cfg)[key];
+	if (!reservation) return false;
+	if (reservation.state !== "dispatched") return false;
+	const row = readRunRows(cfg).find(r => r["start"] === reservation.replacementRun);
+	if (!row) return false;
+	if (row["end"] === undefined) return false;
+	return row["exit"] === 0 ? row["final"] === true : false;
+}
+export function escalateRecovery(cfg: Config, kind: "exhausted" | "ambiguous" | "ci", key: string, detail: string): void {
+	try {
+		addIncident(cfg, { source: "realtime", kind: "bounded-recovery-" + kind, summary: "bounded recovery " + kind + " for " + key + ": " + detail, evidence: detail, fingerprint: "bounded-recovery:" + kind + ":" + key });
+	} catch { }
+}
 export function recoveryReservationExists(cfg: Config, key: string): boolean {
 	if (!existsSync(recoveryFile(cfg))) return false;
 	return key in readReservations(cfg);

@@ -217,7 +217,7 @@ export async function sweepDoneSpawns(cfg: Config, seams: SweepSeams, now = Date
 }
 
 /** True when a `## Progress` entry stamped at or after `since` (local `YYYY-MM-DD HH:MM`) names `name` as one word. */
-function namesSince(progress: string, name: string, since: string): boolean {
+export function namesSince(progress: string, name: string, since: string): boolean {
 	return progress.split(/^- /m).some((entry) => {
 		const stamp = /^(\d{4}-\d{2}-\d{2}) ~?(\d{2}:\d{2})/.exec(entry);
 		return stamp !== null && `${stamp[1]} ${stamp[2]}` >= since && entry.split(/[^\w-]+/).includes(name);

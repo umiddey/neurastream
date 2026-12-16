@@ -12,8 +12,12 @@ import { handleClaudeHook } from "../src/adapters/claude/adapter.ts";
 import { liveHerdrSubagents } from "../src/adapters/shared.ts";
 import { runConfigKeys } from "../src/cli/config-set.ts";
 import { runSpawn } from "../src/cli/spawn.ts";
-import { configFile, loadConfig } from "../src/core/config.ts";
+import { configFile, loadConfig, type Config } from "../src/core/config.ts";
 import { resolveSpawnProfile, type AgentRunner, type SpawnHandle, type SpawnLaunchSpec } from "../src/core/runner.ts";
+import { appendRunRow, endRunRow } from "../src/core/oc-run.ts";
+import { briefHashOf, readRecoveryReservations, recoveryAccepted, recoveryKey } from "../src/core/recovery.ts";
+import { fileClaimStore } from "../src/core/claims.ts";
+import { nowSec } from "../src/core/clock.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "neurastream-home-fallback-"));
 const HOME = join(TMP, "home");
@@ -423,4 +427,101 @@ echo '{"result":{"agents":[{"pane_id":"w5:pK","agent":"agy","agent_status":"work
 	writeFileSync(cfg.paths.heavy_owner, `Idle-Helper | raw spec | since 2026-11-29 16:00:00 | pid ${process.pid}\n`);
 	expect(liveHerdrSubagents(env, cfg)).toEqual(["e2p413impl6", "idle-helper"]);
 	rmSync(cfg.paths.heavy_owner, { force: true });
+});
+
+function recoveryFixture(enabled: boolean) {
+	const agentDir = join(HOME, ".config/neurastream");
+	const repoDir = join(HOME, "repo");
+	const planFile = join(repoDir, "docs/plans/20261129_fallback.md");
+	mkdirSync(dirname(planFile), { recursive: true });
+	mkdirSync(join(repoDir, "src"), { recursive: true });
+	mkdirSync(join(agentDir, "notes"), { recursive: true });
+	mkdirSync(join(agentDir, "blockers"), { recursive: true });
+	mkdirSync(join(HOME, ".local/state/queue"), { recursive: true });
+	writeFileSync(join(agentDir, "blockers/no-push"), "#!/usr/bin/env bash\nexit 0\n");
+	chmodSync(join(agentDir, "blockers/no-push"), 0o755);
+	writeFileSync(join(repoDir, "src/a.ts"), "export const a = 1;\n");
+	spawnSync("git", ["init", "-q"], { cwd: repoDir });
+	spawnSync("git", ["add", "-A"], { cwd: repoDir });
+	spawnSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"], { cwd: repoDir });
+	writeFileSync(planFile, ["# Fallback Plan", "Worktree: -", "Branch: feat/fb", "## Goal", "- Test fallback.", "## Forbidden", "- None.", "## Blockers", "- no-push", "## Phases", "- [ ] P1 do it — verify: `bun test`", "## Done check", "`bun test`", "## Code read by Main", "- src/a.ts", "## Progress", "Status: open", "- 2026-11-29 10:00 Main: ready"].join("\n") + "\n");
+	spawnSync("git", ["add", "-A"], { cwd: repoDir });
+	spawnSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "plan"], { cwd: repoDir });
+	writeFileSync(join(agentDir, "notes/subagents.md"), "## Allowed\n\n- `fable`\n");
+	writeFileSync(join(agentDir, "CANCELLED.md"), "");
+	writeFileSync(join(agentDir, "INDEX.md"), planFile + "\n");
+	writeConfig(["harness: omp", "review:", "  agents: []", "  plan: false", "spawn:", "  recovery_enabled: " + String(enabled), "  profiles:", "    fable:", "      harness: omp", "      fallback_harness: claude"].join("\n") + "\n");
+	const cfg = loadConfig({ home: HOME });
+	const head = spawnSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+	const brief = ["Plan: " + planFile, "MR: none open", "Worktree: -", "Never push.", "Stop and report within ~40 calls.", "Run P1."].join("\n");
+	appendRunRow(cfg, { agent: "fable", model: "m", plan: planFile, cwd: repoDir, start: 111, profile: "fable", briefHash: briefHashOf(brief), revision: head, callBudget: 40, timeoutMs: 600000 });
+	endRunRow(cfg, "fable", 111, { exit: 1, final: false, tail: "boom" });
+	mkdirSync(cfg.paths.queue_state, { recursive: true });
+	fileClaimStore(cfg.paths.queue_state, () => nowSec(), cfg.queue.claim_ttl_min).claim(planFile, process.env.NEURASTREAM_MAIN_ID ?? "main");
+	return { cfg, planFile, repoDir, brief };
+}
+function recoveryRunner(starts: string[]): AgentRunner {
+	const runner: AgentRunner = {
+		name: "herdr",
+		async start(spec) {
+			starts.push(spec.kind);
+			if (spec.kind === "omp") throw new Error("omp startup timeout");
+			return { runner: "herdr", target: spec.name, name: spec.name, paneId: "pane-rec-1", kind: spec.kind, cwd: spec.cwd };
+		},
+		async send() { return { state: "done" }; },
+		async wait() { return { state: "done" }; },
+		async read() { return "recovered output"; },
+		async list() { return []; },
+		async stop() {},
+	};
+	return runner;
+}
+async function runRecoverySpawn(f: { cfg: Config; planFile: string; repoDir: string; brief: string }, starts: string[], extraEnv?: NodeJS.ProcessEnv) {
+	const out: string[] = [];
+	const err: string[] = [];
+	const code = await runSpawn(["--agent", "fable", "--plan", f.planFile, "--brief", f.brief, "--recover-root", "111", "--json"], {
+		loadConfig: () => f.cfg,
+		getAdapter,
+		allAdapters,
+		getRunner: () => recoveryRunner(starts),
+		knownRunners: () => ["herdr"],
+		cwd: () => f.repoDir,
+		env: extraEnv ?? process.env,
+		out: (line) => void out.push(line),
+		err: (line) => void err.push(line),
+	});
+	return { code, out: out.join("\n"), err: err.join("\n") };
+}
+test("bounded recovery: fallback inside the reservation, accepted replacement, dedupe on retry", async () => {
+	const f = recoveryFixture(true);
+	const starts: string[] = [];
+	const first = await runRecoverySpawn(f, starts);
+	expect(first.out).toContain("recovered output");
+	expect(first.code).toBe(0);
+	expect(starts).toEqual(["omp", "claude"]);
+	const key = recoveryKey("fable", 111);
+	const res = readRecoveryReservations(f.cfg)[key];
+	expect(res?.state).toBe("dispatched");
+	expect(res?.replacementName).toBe("fable");
+	expect(recoveryAccepted(f.cfg, key)).toBe(true);
+	starts.length = 0;
+	const again = await runRecoverySpawn(f, starts);
+	expect(again.code).toBe(2);
+	expect(starts).toEqual([]);
+});
+test("bounded recovery: disabled mode refuses before any start", async () => {
+	const f = recoveryFixture(false);
+	const starts: string[] = [];
+	const r = await runRecoverySpawn(f, starts);
+	expect(r.code).toBe(2);
+	expect(starts).toEqual([]);
+	expect(readRecoveryReservations(f.cfg)[recoveryKey("fable", 111)]).toBeUndefined();
+});
+test("bounded recovery: a cancelled retry (sub role) charges nothing", async () => {
+	const f = recoveryFixture(true);
+	const starts: string[] = [];
+	const r = await runRecoverySpawn(f, starts, { ...process.env, NEURASTREAM_ROLE: "sub" });
+	expect(r.code).toBe(2);
+	expect(starts).toEqual([]);
+	expect(readRecoveryReservations(f.cfg)[recoveryKey("fable", 111)]).toBeUndefined();
 });
