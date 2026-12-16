@@ -40,6 +40,7 @@ import { runLabels } from "./labels.ts";
 import { runRules } from "./rules.ts";
 import { runDiffCheck } from "./diff-check.ts";
 import { runSpawn } from "./spawn.ts";
+import { runFreeModels } from "./free-models.ts";
 
 export function helpText(): string {
 	return [
@@ -339,6 +340,7 @@ export async function run(cmd: string, args: string[]): Promise<number> {
 		return runGuard(args[0] ?? "");
 	}
 	if (cmd === "agents") return runAgents(args);
+	if (cmd === "free-models") return await runFreeModels(args);
 	if ((PORTED as readonly string[]).includes(cmd)) {
 		try {
 			loadConfig();

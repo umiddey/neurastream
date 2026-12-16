@@ -4,6 +4,7 @@ import type { Row } from "./agent-score.ts";
 import { nowSec } from "./clock.ts";
 import type { Config } from "./config.ts";
 import { isObj } from "./pyjson.ts";
+import { outUntil } from "./provider-state.ts";
 
 export interface FreeModel {
 	id: string;
@@ -15,6 +16,17 @@ export interface FreeCache {
 	provider: string;
 	models: FreeModel[];
 }
+/** Configuration plus the kept out-state is the only availability signal; never inspect keys. */
+export function freeFallbackProblem(cfg: Config, now = nowSec()): string | null {
+	const { enabled, provider } = cfg.free_fallback;
+	if (!enabled) return "free-models: disabled (set free_fallback.enabled true to opt in)";
+	if (!cfg.ledger.providers.includes(provider) && !Object.values(cfg.spawn.profiles).some(p => p.provider === provider)) {
+		return `free-models: provider ${provider} is not configured`;
+	}
+	if (outUntil(cfg, provider, now) !== null) return `free-models: provider ${provider} is out; free models are blocked too`;
+	return null;
+}
+
 export type CatalogFetch = (url: string, init: RequestInit) => Promise<Response>;
 export const utcDate = (now: number): string => new Date(now * 1000).toISOString().slice(0, 10);
 

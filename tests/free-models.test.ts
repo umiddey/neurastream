@@ -1,8 +1,11 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Row } from "../src/core/agent-score.ts";
-import { loadConfig } from "../src/core/config.ts";
+import { loadConfig, type Config } from "../src/core/config.ts";
+import type { Run, RunSource } from "../src/core/adapter.ts";
+import { runFreeModels } from "../src/cli/free-models.ts";
+import { recordOut } from "../src/core/provider-state.ts";
 import { daysUntil, fetchFreeModels, freshFreeCache, parseFreeModels, rankFreeCandidates, readFreeCache, writeFreeCache, type FreeModel } from "../src/core/free-models.ts";
 
 const HOME = mkdtempSync("/tmp/neurastream-home-free-models-");
@@ -65,6 +68,95 @@ test("ranking uses zero-cost accepted points/hour, provider-anchored ids and hon
 		["v/fast", "proven", 20], ["v/slow", "proven", 0], ["v/tried", "tried", 100], ["v/new", "unproven", 0], ["v/foreign", "unproven", 0],
 	]);
 	expect(ranked[0]!.row!.ppd).toBeNull();
+});
+
+function cliConfig(name: string) {
+	const home = join(HOME, name);
+	mkdirSync(home, { recursive: true });
+	const file = join(home, "config.yml");
+	writeFileSync(file, "free_fallback:\n  enabled: true\n  provider: router\nledger:\n  providers: [router]\n");
+	return loadConfig({ home, file, env: {} });
+}
+const emptySource: RunSource = { listRuns: () => [], mainSession: () => null };
+const failedFetch = async (): Promise<Response> => { throw new Error("offline"); };
+async function captureCli(args: string[], config: Config, source = emptySource, fetchFn = async () => Response.json({ data: [catalog()] })) {
+	const lines: string[] = [];
+	const original = console.log;
+	const originalError = console.error;
+	const originalNow = process.env.NEURASTREAM_NOW;
+	console.log = console.error = (...values: unknown[]) => { lines.push(values.join(" ")); };
+	process.env.NEURASTREAM_NOW = String(NOW);
+	try { return { code: await runFreeModels(args, config, source, fetchFn), text: lines.join("\n") }; }
+	finally {
+		console.log = original;
+		console.error = originalError;
+		if (originalNow === undefined) delete process.env.NEURASTREAM_NOW;
+		else process.env.NEURASTREAM_NOW = originalNow;
+	}
+}
+test("CLI gates disabled, unconfigured and spent providers before fetch", async () => {
+	const config = cliConfig("gates");
+	let calls = 0;
+	const fetchFn = async () => { calls++; return Response.json({ data: [] }); };
+	config.free_fallback.enabled = false;
+	expect((await captureCli([], config, emptySource, fetchFn)).text).toContain("disabled");
+	config.free_fallback.enabled = true;
+	config.ledger.providers = [];
+	expect((await captureCli([], config, emptySource, fetchFn)).text).toContain("not configured");
+	config.spawn.profiles["configured"] = { provider: "router" };
+	recordOut(config, "router", NOW + 86400, "spent", NOW, true);
+	expect((await captureCli([], config, emptySource, fetchFn)).text).toContain("free models are blocked too");
+	expect(calls).toBe(0);
+});
+test("CLI cache, refresh, failure and role validation keep unproven models unsuggested", async () => {
+	const config = cliConfig("cache-cli");
+	let calls = 0;
+	const fetchFn = async () => { calls++; return Response.json({ data: [catalog()] }); };
+	expect((await captureCli([], config, emptySource, fetchFn)).text).toContain("unproven (no local history)");
+	expect((await captureCli([], config, emptySource, fetchFn)).text).not.toContain("suggested:");
+	expect(calls).toBe(1);
+	expect((await captureCli(["--refresh"], config, emptySource, fetchFn)).code).toBe(0);
+	expect(calls).toBe(2);
+	expect((await captureCli(["--refresh"], config, emptySource, failedFetch)).text).toContain("using fresh cache");
+	writeFreeCache(config, { provider: "router", fetched_at: NOW - 48 * 3600, models: [] });
+	expect((await captureCli([], config, emptySource, failedFetch)).code).toBe(1);
+	expect((await captureCli(["--role", "invalid"], config)).code).toBe(2);
+	expect((await captureCli(["--role"], config)).code).toBe(2);
+});
+test("CLI joins score events and tokens, prints exact quoted commands and never writes setup", async () => {
+	const config = cliConfig("suggest");
+	const run: Run = { id: "worker", kind: "sub", model: "router/vendor/model:free", scoreModel: "router/vendor/model:free", calls: 2, tokens: 123, cacheRead: 0, cost: 0, inputTokens: 60, prefillTokens: 60, status: "done", statusDetail: "done", startedAt: NOW - 3600, lastWriteAt: NOW, endedAt: NOW, messages: [], scoreCost: 0, scoreHours: 1, scoreRunning: false, scoreSurvived: true, scoreEnd: "done" };
+	const source: RunSource = { listRuns: () => [run], mainSession: () => null };
+	mkdirSync(config.paths.score_state, { recursive: true });
+	writeFileSync(join(config.paths.score_state, "events.jsonl"), `${JSON.stringify({ ts: NOW, type: "accept", agent: "worker", model: run.scoreModel, weight: 4 })}\n`);
+	recordOut(config, "paid", NOW + 3600, "quota", NOW);
+	const before = readFileSync(config.file!, "utf8");
+	const result = await captureCli([], config, source);
+	expect(result.code).toBe(0);
+	expect(result.text).toContain("suggested: vendor/model:free");
+	expect(result.text).toContain("pts/hour=4, survival=1, first-pass=1, tokens=123");
+	expect(result.text).toContain("neurastream agents allow 'vendor-model-free'");
+	for (const [key, value] of Object.entries({ harness: config.harness, runner: config.spawn.default_runner, provider: "router", model: run.model, role: "implementer" })) {
+		expect(result.text).toContain(`neurastream config set spawn.profiles.vendor-model-free.${key} '${JSON.stringify(value)}'`);
+	}
+	expect(result.text).toContain("Pin file: create by hand");
+	expect(readFileSync(config.file!, "utf8")).toBe(before);
+	expect(existsSync(config.paths.subagents)).toBe(false);
+	config.spawn.profiles["vendor-model-free"] = { model: "different" };
+	const collision = await captureCli([], config, source);
+	expect(collision.text).toContain("slug vendor-model-free is taken");
+	expect(collision.text).not.toContain("neurastream agents allow");
+	expect((await captureCli(["--role", "planner"], config, source)).text).not.toContain("suggested:");
+	writeFileSync(join(config.paths.score_state, "events.jsonl"), `${JSON.stringify({ ts: NOW, type: "plan", agent: "worker", model: run.scoreModel, weight: 3, first_pass: true })}\n`);
+	delete config.spawn.profiles["vendor-model-free"];
+	expect((await captureCli(["--role", "planner"], config, source)).text).toContain("proven local planner evidence");
+});
+test("fallback config rejects invalid slugs, days and unsafe URLs", () => {
+	for (const yaml of ["provider: Bad/slug", "warn_days: -1", "warn_days: 1.5", "url: http://example.test", "url: https://user:pass@example.test", 'enabled: "true"']) {
+		const file = join(HOME, "invalid.yml");
+		writeFileSync(file, `free_fallback:\n  ${yaml}\n`);
+		expect(() => loadConfig({ home: HOME, file, env: {} })).toThrow(/free_fallback/);
+	}
 });
 
 test("ties use survival, first pass, tokens; unproven uses context and expiry", () => {
