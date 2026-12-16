@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { dirname, join } from "node:path";
 import type { SpawnEvent, ToolEvent } from "../src/core/adapter.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
-import { checkSpawn, checkTool } from "../src/core/guards.ts";
+import { checkSpawn, checkTool, explainRefusal } from "../src/core/guards.ts";
 import { writeLevels, type RuleLevels } from "../src/core/rule-levels.ts";
 
 const REPO = dirname(dirname(import.meta.path));
@@ -159,6 +159,26 @@ test("spawn: corrupt levels file blocks, and a blocked spawn writes no BLOCK lin
 		.map(p => readFileSync(p, "utf8"))
 		.join("\n");
 	expect(logged).not.toContain(`rule=${SPAWN_RULE}`);
+});
+
+// explainRefusal is tuned()'s offline twin (P2): same verdict as the live check, with the cause.
+test("explainRefusal agrees with the live tool outcome at every level cause", () => {
+	const cases = [
+		{ rules: { [RELATIVE]: entry("tell") }, use: on, want: { configured: "tell", effective: "tell", cause: "configured" } },
+		{ rules: { [RELATIVE]: entry("off") }, use: on, want: { configured: "off", effective: "off", cause: "configured" } },
+		{ rules: { [RELATIVE]: entry("block") }, use: on, want: { configured: "block", effective: "block", cause: "configured" } },
+		{ rules: {}, use: on, want: { configured: null, effective: "block", cause: "missing" } },
+		{ rules: { [RELATIVE]: entry("tell") }, use: cfg, want: { configured: "tell", effective: "block", cause: "disabled" } },
+	] as const;
+	for (const { rules, use, want } of cases) {
+		levelsWith(rules);
+		const live = checkTool(shellPlanWrite(), use);
+		const ex = explainRefusal(RELATIVE, use);
+		expect(ex).toEqual({ id: RELATIVE, ...want });
+		expect(live.allow).toBe(want.effective !== "block");
+	}
+	levelsWith({ "tool.protected": entry("tell") });
+	expect(explainRefusal("tool.protected", on)).toEqual({ id: "tool.protected", configured: "tell", effective: "block", cause: "pinned" });
 });
 
 test("tuning.guards on, corrupt levels file: every id blocks", () => {

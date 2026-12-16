@@ -11,6 +11,16 @@ import { isObj } from "./pyjson.ts";
 
 export type Level = "block" | "tell" | "off";
 
+/** Why `level` is what it is, in precedence order: pinned beats corrupt beats the stored entry. */
+export type LevelCause = "pinned" | "corrupt" | "configured" | "missing" | "invalid";
+
+export interface LevelResolution {
+	level: Level;
+	cause: LevelCause;
+	/** The level stored for this id, or null when there is none to read (missing, corrupt, invalid). A pinned id keeps its stored level here even though `level` is block. */
+	configured: Level | null;
+}
+
 export interface RuleEntry {
 	level: Level;
 	prev?: Level;
@@ -108,15 +118,24 @@ export function readLevels(cfg: Config): RuleLevels {
 }
 
 /**
- * The only read path. Absent, corrupt, pinned, or an inherited name (`constructor`,
- * `__proto__`) is block. Callers must not index `levels.rules` themselves.
+ * Level and cause in one read, the single resolution every reader shares. Pinned precedence is
+ * first (a pinned id blocks even on a corrupt file); then corrupt; then the stored entry.
+ * Absent, corrupt, pinned, or an inherited name (`constructor`, `__proto__`) resolves to block.
+ * Callers must not index `levels.rules` themselves.
  */
+export function resolveLevel(levels: RuleLevels, id: string): LevelResolution {
+	const own = Object.hasOwn(levels.rules, id) ? levels.rules[id] : undefined;
+	const configured = own && isLevel(own.level) ? own.level : null;
+	if ((PINNED as readonly string[]).includes(id)) return { level: "block", cause: "pinned", configured };
+	if (levels.corrupt) return { level: "block", cause: "corrupt", configured: null };
+	if (!Object.hasOwn(levels.rules, id)) return { level: "block", cause: "missing", configured: null };
+	if (configured === null) return { level: "block", cause: "invalid", configured: null };
+	return { level: configured, cause: "configured", configured };
+}
+
+/** The level-only accessor. Absent, corrupt, pinned, or an inherited name is block. */
 export function levelFor(levels: RuleLevels, id: string): Level {
-	if ((PINNED as readonly string[]).includes(id)) return "block";
-	if (levels.corrupt) return "block";
-	if (!Object.hasOwn(levels.rules, id)) return "block";
-	const entry = levels.rules[id];
-	return entry && isLevel(entry.level) ? entry.level : "block";
+	return resolveLevel(levels, id).level;
 }
 
 /** Writes the levels file. The in-memory `corrupt` flag is never stored. */
