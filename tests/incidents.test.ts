@@ -110,6 +110,20 @@ test("after a resolution the same fingerprint opens a new incident", () => {
 	expect(b.incident.fingerprint).toBe(a.incident.fingerprint);
 });
 
+test("a resolved incident re-reported with the same evidence opens nothing; new evidence reopens", () => {
+	const s = { source: "realtime" as const, kind: "block-loop", summary: "the same guard block fired 126× in 60m: x", fingerprint: "block-loop:x" };
+	const a = addIncident(cfg, { ...s, evidence: "126 BLOCK lines between T0 and T1" }, NOW7);
+	expect(dismissIncident(cfg, a.incident.id, "the looping helper is gone")).toBe(null);
+	const again = addIncident(cfg, { ...s, evidence: "126 BLOCK lines between T0 and T1" }, NOW7 + 60);
+	expect(again.deduped).toBe(true);
+	expect(again.incident.id).toBe(a.incident.id);
+	expect(again.incident.resolution).not.toBe(null);
+	expect(openIncidents(cfg).filter(v => v.fingerprint === "block-loop:x")).toHaveLength(0);
+	const later = addIncident(cfg, { ...s, evidence: "130 BLOCK lines between T2 and T3" }, NOW7 + 120);
+	expect(later.deduped).toBe(false);
+	expect(later.incident.id).not.toBe(a.incident.id);
+});
+
 test("incident plan refusals: unknown id, missing file, missing citation, not in the main index", () => {
 	const { incident } = addIncident(cfg, { source: "realtime", kind: "k", summary: "s" }, NOW4);
 	const id = incident.id;
