@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.80
+
+### Added
+
+- Guard decisions: tuned outcomes are traced for tool, spawn and change guards, every refusal maps to one level and cause, and `rules explain` shows why (#159).
+- Routine compliance: `main-start` discharges the session-start machine and WIP checks, and a spawn reads the open incidents once (#160).
+- Quota economics: provider snapshots can carry capacity observations; nominal usage, recorded charges and fixed fees are kept apart; an advisory names the tightest quota window (#161).
+- Watch attention budget: routine alerts are grouped into shared-budget posts and a daily digest, while urgent incidents and owner decisions still post at once (#163).
+- Watch worker intervention: one recommendation per stalled run, and an offer of the next eligible worker on reassignment (#164).
+- Results execution timeline: each chain shows assignment, review, integration, incidents and later fixes, deduplicated, charged once and redacted (#165).
+- Spawn bounded recovery: a stuck helper is retried through the guarded path at most a bounded number of times, without duplicate workers or refreshed budgets (#166).
+
+### Fixed
+
+- A block loop already reported by a resolved incident no longer re-opens under a new id on every watch pass (#168).
+- `queue-close` runs the done check against the real `origin/main` sha, not the repo's stale local `main` (#168).
+
 ## 0.3.79
 
 ### Fixed
