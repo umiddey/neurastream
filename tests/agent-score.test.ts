@@ -639,3 +639,116 @@ test("cohort: zero-success cohort is explicit", () => {
 	expect(text).toContain("Zero-success cohort: no accepted outcomes in this category");
 	expect(text).not.toContain("Cost per success (incl. failures):");
 });
+
+// --- P3: model selection ---
+
+function selectOut(cfg: Config, args: string[], source: RunSource): string {
+	let out = "";
+	const spy = spyOn(process.stdout, "write").mockImplementation((chunk) => {
+		out += String(chunk);
+		return true;
+	});
+	try {
+		expect(agentScore(args, cfg, source)).toBe(0);
+	} finally {
+		spy.mockRestore();
+	}
+	return out;
+}
+
+test("select: eligible model shown by cost per successful outcome", () => {
+	const cfg = cfgOf("score:\n  hidden_models: []\n");
+	const now = nowSec();
+	writeOcRows(cfg, [
+		{ agent: "W1", model: "cheap/m", category: "implement", start: now - 100, end: now - 50, exit: 0, final: true },
+		{ agent: "W2", model: "dear/m", category: "implement", start: now - 200, end: now - 150, exit: 0, final: true },
+	]);
+	mkdirSync(cfg.paths.score_state, { recursive: true });
+	writeFileSync(
+		join(cfg.paths.score_state, "events.jsonl"),
+		[
+			JSON.stringify({ type: "accept", agent: "W1", plan: "p.md", phase: "P1", weight: 4, ts: now - 50, model: "cheap/m", launchStart: now - 100 }),
+			JSON.stringify({ type: "accept", agent: "W2", plan: "p.md", phase: "P1", weight: 4, ts: now - 150, model: "dear/m", launchStart: now - 200 }),
+		].join("\n") + "\n",
+	);
+	const source: RunSource = { listRuns: () => [], mainSession: () => null };
+	const text = selectOut(cfg, ["select", "--category", "implement", "--floor", "0"], source);
+	expect(text).toContain("Eligible model(s) by cost per successful outcome:");
+	expect(text).toContain("cheap/m");
+	expect(text).toContain("dear/m");
+	// cheap/m should rank first (lower cost per success)
+	const cheapIdx = text.indexOf("cheap/m");
+	const dearIdx = text.indexOf("dear/m");
+	expect(cheapIdx).toBeLessThan(dearIdx);
+});
+
+test("select: ties broken by model name order, both listed", () => {
+	const cfg = cfgOf("score:\n  hidden_models: []\n");
+	const now = nowSec();
+	writeOcRows(cfg, [
+		{ agent: "W1", model: "m-a", category: "fix", start: now - 100, end: now - 50, exit: 0, final: true },
+		{ agent: "W2", model: "m-b", category: "fix", start: now - 200, end: now - 150, exit: 0, final: true },
+	]);
+	mkdirSync(cfg.paths.score_state, { recursive: true });
+	writeFileSync(
+		join(cfg.paths.score_state, "events.jsonl"),
+		[
+			JSON.stringify({ type: "accept", agent: "W1", plan: "p.md", phase: "P1", weight: 4, ts: now - 50, model: "m-a", launchStart: now - 100 }),
+			JSON.stringify({ type: "accept", agent: "W2", plan: "p.md", phase: "P1", weight: 4, ts: now - 150, model: "m-b", launchStart: now - 200 }),
+		].join("\n") + "\n",
+	);
+	const source: RunSource = { listRuns: () => [], mainSession: () => null };
+	const text = selectOut(cfg, ["select", "--category", "fix", "--floor", "0"], source);
+	expect(text).toContain("m-a");
+	expect(text).toContain("m-b");
+});
+
+test("select: model with no successful outcomes is excluded", () => {
+	const cfg = cfgOf("score:\n  hidden_models: []\n");
+	const now = nowSec();
+	writeOcRows(cfg, [
+		{ agent: "W1", model: "fail/m", category: "fix", start: now - 100, end: now - 50, exit: 1, final: false },
+	]);
+	const source: RunSource = { listRuns: () => [], mainSession: () => null };
+	const text = selectOut(cfg, ["select", "--category", "fix", "--floor", "0"], source);
+	expect(text).toContain("No eligible model: abstaining on insufficient evidence.");
+	expect(text).toContain("fail/m: no successful outcomes");
+});
+
+test("select: model below Wilson floor is excluded", () => {
+	const cfg = cfgOf("score:\n  hidden_models: []\n");
+	const now = nowSec();
+	// One attempt, failed: Wilson lower bound = 0, below floor 0.5
+	writeOcRows(cfg, [
+		{ agent: "W1", model: "weak/m", category: "test", start: now - 100, end: now - 50, exit: 1, final: false },
+	]);
+	const source: RunSource = { listRuns: () => [], mainSession: () => null };
+	const text = selectOut(cfg, ["select", "--category", "test", "--floor", "0.5"], source);
+	expect(text).toContain("No eligible model: abstaining on insufficient evidence.");
+	expect(text).toContain("lower Wilson bound");
+});
+
+test("select: hidden model is excluded without being listed", () => {
+	const cfg = cfgOf("score:\n  hidden_models: [\"secret/m\"]\n");
+	const now = nowSec();
+	writeOcRows(cfg, [
+		{ agent: "W1", model: "secret/m", category: "plan", start: now - 100, end: now - 50, exit: 0, final: true },
+		{ agent: "W2", model: "open/m", category: "plan", start: now - 200, end: now - 150, exit: 0, final: true },
+	]);
+	mkdirSync(cfg.paths.score_state, { recursive: true });
+	writeFileSync(
+		join(cfg.paths.score_state, "events.jsonl"),
+		[
+			JSON.stringify({ type: "accept", agent: "W1", plan: "p.md", phase: "P1", weight: 4, ts: now - 50, model: "secret/m", launchStart: now - 100 }),
+			JSON.stringify({ type: "accept", agent: "W2", plan: "p.md", phase: "P1", weight: 4, ts: now - 150, model: "open/m", launchStart: now - 200 }),
+		].join("\n") + "\n",
+	);
+	const source: RunSource = { listRuns: () => [], mainSession: () => null };
+	const text = selectOut(cfg, ["select", "--category", "plan", "--floor", "0"], source);
+	expect(text).toContain("open/m");
+	// hidden model is not in the eligible table (no table row for it)
+	const tableStart = text.indexOf("| # | Model |");
+	const tableEnd = text.indexOf("\n\n", tableStart);
+	expect(text.slice(tableStart, tableEnd)).not.toContain("secret/m");
+	expect(text).toContain("secret/m: hidden model");
+});

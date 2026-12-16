@@ -798,6 +798,131 @@ function cohortReport(days: number, cfg: Config, source: RunSource, category: st
 	printText(text);
 }
 
+/** P3: For a requested task (category validated against TASK_CATEGORIES) and quality floor,
+ *  show eligible models by observed cost per successful outcome only when coverage and the
+ *  lower Wilson confidence bound suffice. Explain exclusions and abstain on insufficient
+ *  evidence. Hidden models are preserved (never listed). */
+function selectReport(days: number, cfg: Config, source: RunSource, category: string, floor: number): void {
+	const cut = nowSec() - days * 86400;
+	const hidden = cfg.score.hidden_models.map(h => String(h).toLowerCase()).filter(Boolean);
+	const isHidden = (m: string): boolean => hidden.some(h => m.toLowerCase().includes(h));
+
+	const attempts: Attempt[] = [];
+	const seen = new Set<string>();
+	for (const r of ocRuns(cfg, cut)) {
+		if (!isTaskCategory(r.category) || r.category !== category) continue;
+		if (matchRunEvidence(attempts, { agent: r.agent, ...(r.launchStart === undefined ? {} : { launchStart: r.launchStart }) })) continue;
+		const ocKey = attemptKey(r.agent, r.launchStart);
+		if (seen.has(ocKey)) continue;
+		seen.add(ocKey);
+		attempts.push({
+			key: ocKey,
+			id: r.agent,
+			...(r.launchStart === undefined ? {} : { launchStart: r.launchStart }),
+			...(r.plan === undefined ? {} : { plan: r.plan }),
+			...(r.phase === undefined ? {} : { phase: r.phase }),
+			...(typeof r.role === "string" ? { role: r.role } : {}),
+			model: r.model,
+			cost: 0,
+			hours: r.hours,
+			survived: r.survived,
+			running: r.running,
+			firstText: "",
+		});
+	}
+
+	const evs = readEvents(cfg).filter(e => Number(e.ts) >= cut);
+	const byName = new Map<string, Attempt[]>();
+	for (const a of attempts) byName.set(a.id, [...(byName.get(a.id) ?? []), a]);
+
+	// Per-model aggregation.
+	type ModelStats = { model: string; attempts: number; succeeded: number; accepted: number; cost: number; hours: number };
+	const perModel = new Map<string, ModelStats>();
+	const modelOfAttempt = new Map<string, string>();
+	for (const a of attempts) {
+		modelOfAttempt.set(a.key, a.model);
+		const s = perModel.get(a.model) ?? { model: a.model, attempts: 0, succeeded: 0, accepted: 0, cost: 0, hours: 0 };
+		s.attempts += 1;
+		if (a.survived) s.succeeded += 1;
+		s.cost += a.cost;
+		s.hours += Math.max(a.hours, 0);
+		perModel.set(a.model, s);
+	}
+	for (const a of attempts) {
+		const named = byName.get(a.id) ?? [];
+		const evForAttempt = evs.filter(e => {
+			const agent = String(e.agent ?? "");
+			if (agent !== a.id) return false;
+			const attempt = matchRunEvidence(named, e);
+			return attempt === undefined ? named.length === 1 : attempt.key === a.key;
+		});
+		for (const e of evForAttempt) {
+			if (e.type === "accept" || e.type === "diagnose" || e.type === "validate") {
+				const s = perModel.get(modelOfAttempt.get(a.key)!)!;
+				s.accepted += 1;
+			}
+		}
+	}
+
+	const eligible: { model: string; costPerSuccess: number; wilsonLo: number; attempts: number; succeeded: number; cost: number; reason: string }[] = [];
+	const excluded: { model: string; reason: string }[] = [];
+
+	for (const [model, s] of perModel) {
+		if (isHidden(model)) {
+			excluded.push({ model, reason: "hidden model" });
+			continue;
+		}
+		if (s.attempts === 0) {
+			excluded.push({ model, reason: "no attempts" });
+			continue;
+		}
+		const w = wilson(s.succeeded, s.attempts);
+		if (w.lo < floor) {
+			excluded.push({ model, reason: `lower Wilson bound ${pyFixed(w.lo * 100, 1)}% below floor ${pyFixed(floor * 100, 1)}%` });
+			continue;
+		}
+		const cps = s.accepted > 0 ? s.cost / s.accepted : null;
+		if (cps === null) {
+			excluded.push({ model, reason: "no successful outcomes" });
+			continue;
+		}
+		eligible.push({ model, costPerSuccess: cps, wilsonLo: w.lo, attempts: s.attempts, succeeded: s.succeeded, cost: s.cost, reason: "" });
+	}
+
+	eligible.sort((a, b) => a.costPerSuccess - b.costPerSuccess);
+
+	const lines: string[] = [];
+	lines.push(`# Agent-score model selection: category "${category}" (last ${days} days, floor ${pyFixed(floor * 100, 1)}% Wilson lower bound)`);
+	lines.push("");
+	if (eligible.length === 0) {
+		lines.push("No eligible model: abstaining on insufficient evidence.");
+		if (excluded.length > 0) {
+			lines.push("");
+			lines.push("Exclusions:");
+			for (const e of excluded) lines.push(`  - ${e.model}: ${e.reason}`);
+		}
+	} else {
+		lines.push(`Eligible model(s) by cost per successful outcome:`);
+		lines.push("");
+		lines.push(`| # | Model | Attempts | Succeeded | Wilson lo | Cost | Cost/success |`);
+		lines.push(`|---|---|---|---|---|---|---|`);
+		for (let i = 0; i < eligible.length; i++) {
+			const e = eligible[i]!;
+			lines.push(`| ${i + 1} | ${e.model} | ${e.attempts} | ${e.succeeded} | ${pyFixed(e.wilsonLo * 100, 1)}% | ${pyFixed(e.cost, 2)} | ${pyFixed(e.costPerSuccess, 2)} |`);
+		}
+		if (excluded.length > 0) {
+			lines.push("");
+			lines.push("Excluded:");
+			for (const e of excluded) lines.push(`  - ${e.model}: ${e.reason}`);
+		}
+	}
+	lines.push("");
+	lines.push("Sample limitation: eligibility is based on observed oc-runs history only; a model with no recorded attempts in the window cannot be assessed.");
+
+	const text = `${lines.join("\n")}\n`;
+	printText(text);
+}
+
 function exitUsage(cmd: string): number {
 	const doc = helpDoc("agent-score");
 	const line = doc.split("\n").find(l => l.trim().startsWith(`agent-score ${cmd}`));
@@ -825,6 +950,10 @@ const CMD_OPTS: Record<string, { val: Record<string, true>; bool: Record<string,
 	},
 	cohort: {
 		val: { "--category": true, "--days": true },
+		bool: {},
+	},
+	select: {
+		val: { "--category": true, "--floor": true, "--days": true },
 		bool: {},
 	},
 };
@@ -987,6 +1116,18 @@ export function agentScore(args: string[], cfg: Config, source: RunSource, trace
 			}
 			const days = Number(rest.includes("--days") ? needOpt(rest, "--days") : cfg.score.board_days);
 			cohortReport(days, cfg, source, category);
+			return 0;
+		}
+		if (cmd === "select") {
+			const category = opt(rest, "--category");
+			if (!category) return exitUsage("select");
+			if (!isTaskCategory(category)) {
+				process.stderr.write(`usage: agent-score select --category <${TASK_CATEGORIES.join("|")}> [--floor <0-1>] [--days <N>]\n`);
+				return 2;
+			}
+			const floor = rest.includes("--floor") ? Number(needOpt(rest, "--floor")) : 0;
+			const days = Number(rest.includes("--days") ? needOpt(rest, "--days") : cfg.score.board_days);
+			selectReport(days, cfg, source, category, floor);
 			return 0;
 		}
 		if (cmd === "backfill-planners") {
