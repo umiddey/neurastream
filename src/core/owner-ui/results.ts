@@ -8,7 +8,9 @@ import type { Config } from "../config.ts";
 import { readEvents } from "../agent-score.ts";
 import { readMetricEvents } from "../metrics.ts";
 import { gitTop, type QueuePaths } from "../queue/lib.ts";
-import { featuresReport, gatherTags, incompleteReasons, loadPlans, prepareLedger, releasesReport, type FeaturesReport, type ReleaseRow, type ReleaseSideStats, type ReleasesReport } from "../results.ts";
+import { chainTimeline, featuresReport, gatherTags, incompleteReasons, loadPlans, prepareLedger, releasesReport, type ChainTimeline, type FeaturesReport, type ReleaseRow, type ReleaseSideStats, type ReleasesReport, type TimelineEvent } from "../results.ts";
+import { readIncidents } from "../incidents.ts";
+import { loadKnownSecrets, redactSecrets } from "../secret-redact.ts";
 import { esc, na } from "./auth.ts";
 
 export interface ResultsData {
@@ -16,6 +18,40 @@ export interface ResultsData {
 	features: FeaturesReport;
 	/** Per release, the N-day before/after windows: the chart's series and the table's rows. */
 	releases: ReleasesReport;
+	/** Bounded, redacted per-chain timelines for the feature rows; absent in caches saved before timelines existed. */
+	timelines?: ResultsTimeline[];
+}
+
+/** One cached timeline: events capped and redacted at build time, with omitted/confidence counts so the tab never reads history itself. */
+export interface ResultsTimeline {
+	stem: string;
+	repo: string;
+	kind: ChainTimeline["kind"];
+	plans: string[];
+	closed: boolean;
+	closedAt: number | null;
+	total: number | null;
+	events: TimelineEvent[];
+	omitted: number;
+	confidence: { [key: string]: number };
+	unknowns: string[];
+}
+
+const MAX_TIMELINES = 20;
+const MAX_TIMELINE_EVENTS = 50;
+const TIMELINE_LABEL_MAX = 240;
+
+function boundedTimeline(tl: ChainTimeline, cfg: Config, known: string[]): ResultsTimeline {
+	const confidence: { [key: string]: number } = {};
+	for (const e of tl.events) confidence[e.confidence] = (confidence[e.confidence] ?? 0) + 1;
+	const clean = (text: string): string => (cfg.secrets.redact ? redactSecrets(text, known, cfg.secrets.extra_patterns).text : text).slice(0, TIMELINE_LABEL_MAX);
+	const events = tl.events.slice(0, MAX_TIMELINE_EVENTS).map(e => ({
+		id: e.id, source: e.source, kind: e.kind, stem: e.stem, repo: e.repo, ts: e.ts,
+		label: clean(e.label), model: e.model, phase: e.phase, outcome: e.outcome,
+		rationale: e.rationale ? clean(e.rationale) : undefined,
+		evidence: e.evidence.map(x => clean(x).slice(0, 80)), commits: e.commits, confidence: e.confidence,
+	}));
+	return { ...tl, events, omitted: Math.max(0, tl.events.length - events.length), confidence, unknowns: tl.unknowns.map(u => clean(u)) };
 }
 
 /** The tab as the page sees it: the last saved numbers (if any), when they were saved, and whether a build runs now. */
@@ -46,10 +82,23 @@ export function computeResults(cfg: Config, source: RunSource, now: number): Res
 	const events = readMetricEvents(cfg);
 	const runs = source.listRuns(0);
 	const plans = loadPlans(cfg);
-	const ledger = prepareLedger(runs, plans, selfRepo, readEvents(cfg));
+	const scoreEvents = readEvents(cfg);
+	const ledger = prepareLedger(runs, plans, selfRepo, scoreEvents);
+	const features = featuresReport(runs, plans, selfRepo, now - cfg.metrics.report_days * 86400, now, ledger);
+	// Timelines are built here, in the background build only: the tab reads the cache and
+	// never reads session/plan history synchronously. Bounds and redaction live in
+	// boundedTimeline so a cached timeline is safe to render as-is.
+	const incidents = readIncidents(cfg);
+	const known = cfg.secrets.redact ? loadKnownSecrets(cfg) : [];
+	const rowKeys = new Set(features.rows.map(r => `${r.kind}/${r.stem}`));
+	const timelines = ledger.chains
+		.filter(c => rowKeys.has(`${c.kind}/${c.stem}`))
+		.slice(0, MAX_TIMELINES)
+		.map(c => boundedTimeline(chainTimeline(c, plans, { runs, scoreEvents, metricEvents: events, incidents, ledger, until: now }), cfg, known));
 	return {
-		features: featuresReport(runs, plans, selfRepo, now - cfg.metrics.report_days * 86400, now, ledger),
+		features,
 		releases: releasesReport(runs, plans, selfRepo, days, now, tags, events, ledger),
+		timelines,
 	};
 }
 
@@ -107,7 +156,7 @@ function productMetrics(releases: ReleasesReport): YMetric[] {
 	const clashes: Record<string, number> = {};
 	for (const { name } of pairs.values()) clashes[name] = (clashes[name] ?? 0) + 1;
 	return [...pairs.values()]
-		.sort((a, b) => (a.name + a.repo).localeCompare(b.name + b.repo))
+		.toSorted((a, b) => (a.name + a.repo).localeCompare(b.name + b.repo))
 		.map(({ repo, name }) => {
 			const clash = (clashes[name] ?? 0) > 1;
 			return {
@@ -258,6 +307,24 @@ function resultsFeaturesTable(features: FeaturesReport): string {
 	return `<div class="tscroll"><table><thead>${head}</thead><tbody>${body}</tbody></table></div>`;
 }
 
+function timelineConf(t: ResultsTimeline): string {
+	return Object.entries(t.confidence).map(([k, v]) => `${k} ${v}`).join(" · ");
+}
+
+function timelineEventHtml(e: TimelineEvent): string {
+	const when = e.ts === null ? "undated" : strftime(e.ts, "%m-%d %H:%M");
+	const bits = [e.model, e.phase, e.outcome].filter(Boolean).join(" · ");
+	const refs = [...e.evidence, ...e.commits.map(c => c.slice(0, 10))].join(" ");
+	return `\u003cli\u003e${esc(when)} \u003cb\u003e${esc(e.kind)}\u003c/b\u003e ${esc(e.label)}${bits ? ` \u003cspan class="note"\u003e${esc(bits)}\u003c/span\u003e` : ""}${refs ? ` \u003cspan class="note"\u003e${esc(refs)}\u003c/span\u003e` : ""}\u003c/li\u003e`;
+}
+
+function resultsTimelinesHtml(d: ResultsData): string {
+	const tls = d.timelines;
+	if (!tls || tls.length === 0) return "";
+	const body = tls.map(t => `\u003cdetails\u003e\u003csummary\u003e${esc(t.stem)} — ${t.plans.length} plan(s) · $${(t.total ?? 0).toFixed(2)} · ${esc(timelineConf(t))}${t.omitted > 0 ? ` · ${t.omitted} omitted` : ""}\u003c/summary\u003e\u003cul\u003e${t.events.map(timelineEventHtml).join("")}\u003c/ul\u003e${t.unknowns.length ? `\u003cp class="sub"\u003eUnknown: ${esc(t.unknowns.join("; "))}\u003c/p\u003e` : ""}\u003c/details\u003e`).join("");
+	return `\u003ch2\u003eTimelines\u003c/h2\u003e${body}`;
+}
+
 export function resultsTabHtml(view: ResultsView | null | undefined, params: URLSearchParams): string {
 	const d = view?.data;
 	if (!d) {
@@ -266,9 +333,9 @@ export function resultsTabHtml(view: ResultsView | null | undefined, params: URL
 	}
 	if (!d.releases.rows.length) {
 		if (!d.features.rows.length) {
-			return `<h1>Results</h1><div class="card"><p class="empty">No finished features yet</p></div>${resultsCoverageHtml(d.features)}<p class="sub">${RESULTS_CAVEAT}</p>`;
+			return `<h1>Results</h1><div class="card"><p class="empty">No finished features yet</p></div>${resultsCoverageHtml(d.features)}${resultsTimelinesHtml(d)}<p class="sub">${RESULTS_CAVEAT}</p>`;
 		}
-		return `<h1>Results</h1><div class="card"><p class="empty">No releases recorded yet</p></div><h2>Features <small>last ${d.features.days} days</small></h2><div class="card">${resultsFeaturesTable(d.features)}</div>${resultsCoverageHtml(d.features)}<p class="sub">${RESULTS_CAVEAT}</p>`;
+		return `<h1>Results</h1><div class="card"><p class="empty">No releases recorded yet</p></div><h2>Features <small>last ${d.features.days} days</small></h2><div class="card">${resultsFeaturesTable(d.features)}</div>${resultsCoverageHtml(d.features)}${resultsTimelinesHtml(d)}<p class="sub">${RESULTS_CAVEAT}</p>`;
 	}
 	const x = params.get("x") === "feature" ? "feature" : "time";
 	const all = [...LEDGER_METRICS, ...productMetrics(d.releases)];
@@ -284,6 +351,6 @@ ${resultsChart(d.releases, y, x)}
 <div class="card">
 ${resultsTable(d.releases, all)}
 </div>
-${resultsCoverageHtml(d.features)}
+${resultsCoverageHtml(d.features)}${resultsTimelinesHtml(d)}
 <p class="sub">${RESULTS_CAVEAT}</p>`;
 }

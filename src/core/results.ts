@@ -3,24 +3,33 @@
 // discovery reuses the queue's walkers (no new path config); all functions here are pure over
 // their arguments — the CLI passes the run source, the window and the self repo.
 
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import type { Run } from "./adapter.ts";
 import type { Config } from "./config.ts";
 import { buildEpisodes, matchRunEvidence, type EpisodeScoreEvent } from "./episodes.ts";
 import { MultiRunSource } from "./adapter.ts";
 import type { Ev } from "./metrics.ts";
-import { gitTop, parsePlan } from "./queue/lib.ts";
+import type { IncidentView } from "./incidents.ts";
+import { gitTop, parsePlan, realish } from "./queue/lib.ts";
 import { repoRoots, walkMd } from "./queue-finished.ts";
 
 const HOUR = 3600;
 const DAY = 86400;
 const STEM = /^\d{8}_\d{4}_/;
 
+/** One dated or undated `## Progress` bullet: the recorded text, kept verbatim for the timeline join. */
+export interface PlanProgressEntry {
+	ts: number | null;
+	text: string;
+}
+
 export interface PlanNode {
 	stem: string;
 	file: string;
 	repo: string;
+	/** Dated/undated Progress bullets in file order; absent only on hand-built nodes (timeline unknown). */
+	progress?: PlanProgressEntry[];
 	/** Earlier stems this plan's Goal names that exist in the same repo. */
 	parents: string[];
 	/** Goal stems only other repos hold: real links loadPlans cannot resolve locally, flagged rather than followed. */
@@ -45,6 +54,26 @@ export interface Chain {
 const DATED = /^- (\d{4})-(\d{2})-(\d{2})(?: (\d{2}):(\d{2}))?(?: \(?(CEST|CET)\)?)?/gm;
 const ZONE_OFFSET: Record<string, number> = { CEST: 120, CET: 60 };
 
+/** Unix seconds for one dated Progress line, or null when the line has no readable stamp. */
+function entryTime(line: string): number | null {
+	const m = /^- (\d{4})-(\d{2})-(\d{2})(?: (\d{2}):(\d{2}))?(?: \(?(CEST|CET)\)?)?/.exec(line);
+	if (!m) return null;
+	const [, Y, M, D, h = "0", min = "0", zone] = m as RegExpExecArray & string[];
+	const utc = Date.UTC(Number(Y), Number(M) - 1, Number(D), Number(h), Number(min)) / 1000;
+	return zone ? utc - ZONE_OFFSET[zone]! * 60 : new Date(Number(Y), Number(M) - 1, Number(D), Number(h), Number(min)).getTime() / 1000;
+}
+
+/** The `## Progress` bullets (dated or not) in file order, each with its parsed stamp or null. */
+function progressEntries(text: string): PlanProgressEntry[] {
+	const start = text.search(/^## Progress[ \t]*$/m);
+	if (start === -1) return [];
+	const rest = text.slice(start);
+	const body = rest.slice(rest.indexOf("\n"));
+	const end = body.search(/^## /m);
+	const section = end === -1 ? body : body.slice(0, end);
+	return section.split("\n").filter(l => l.startsWith("- ")).map(l => ({ ts: entryTime(l), text: l.trim() }));
+}
+
 /** Newest dated Progress entry as unix seconds; null when the text has none. */
 export function closeTime(text: string): number | null {
 	let best: number | null = null;
@@ -55,15 +84,6 @@ export function closeTime(text: string): number | null {
 		if (best === null || ts > best) best = ts;
 	}
 	return best;
-}
-
-/** git writes a worktree's gitdir through symlinks resolved (macOS /var → /private/var), so a repo path is compared in its real form. */
-function realRepo(p: string): string {
-	try {
-		return realpathSync(p);
-	} catch {
-		return p;
-	}
 }
 
 /** Every dated plan under docs/plans/** of each repo the queue knows (work_roots plus one level of children). A git worktree carries a copy of docs/plans and gitTop maps it to the main checkout, so one node per (canonical repo, stem) survives: an archived or closed copy beats an open one, else the newest mtime wins. */
@@ -91,12 +111,13 @@ export function loadPlans(cfg: Config): PlanNode[] {
 			const node: PlanNode = {
 				stem: base.slice(0, -3),
 				file,
-				repo: realRepo(gitTop(file)?.repo ?? repo),
+				repo: realish(gitTop(file)?.repo ?? repo),
 				parents: [],
 				ambiguous: [],
 				archived,
 				closed: archived || status === "complete" || status === "cancelled",
 				closedAt: closeTime(text),
+				progress: progressEntries(text),
 			};
 			const key = `${node.repo}/${node.stem}`;
 			const cur = best.get(key);
@@ -131,7 +152,7 @@ export function loadPlans(cfg: Config): PlanNode[] {
 
 /** Connected chains: B joins A when B's Goal names A's stem and both live in one repo; the root is the oldest member. Nodes are keyed by canonical repo + stem, so the same stem in two repos is never a join; an edge whose parent the caller dropped, or one that would close a cycle, is not followed. */
 export function chains(plans: PlanNode[], selfRepo: string | null): Chain[] {
-	if (selfRepo !== null) selfRepo = realRepo(selfRepo);
+	if (selfRepo !== null) selfRepo = realish(selfRepo);
 	const key = (p: PlanNode): string => `${p.repo}/${p.stem}`;
 	const up = new Map<string, string>();
 	const find = (k: string): string => {
@@ -152,8 +173,8 @@ export function chains(plans: PlanNode[], selfRepo: string | null): Chain[] {
 		members.set(root, [...(members.get(root) ?? []), p]);
 	}
 	const out: Chain[] = [];
-	for (const group of members.values()) {
-		group.sort((a, b) => (a.stem < b.stem ? -1 : 1));
+	for (let group of members.values()) {
+		group = group.toSorted((a, b) => (a.stem < b.stem ? -1 : 1));
 		const closed = group.every(p => p.closed);
 		const closedAt = group.reduce<number | null>((best, p) => (p.closedAt !== null && (best === null || p.closedAt > best) ? p.closedAt : best), null);
 		out.push({
@@ -232,7 +253,7 @@ function namedStems(text: string, stems: string[]): string[] {
 		const at = text.indexOf(s);
 		if (at >= 0) hits.push([s, at]);
 	}
-	return hits.sort((a, b) => a[1] - b[1]).map(([s]) => s);
+	return hits.toSorted((a, b) => a[1] - b[1]).map(([s]) => s);
 }
 
 /**
@@ -399,7 +420,7 @@ export interface PreparedLedger {
 
 /** Chains and charges once: `featuresReport` sums each window over the same prepared ledger. */
 export function prepareLedger(runs: Run[], plans: PlanNode[], selfRepo: string | null, events: EpisodeScoreEvent[] = []): PreparedLedger {
-	if (selfRepo !== null) selfRepo = realRepo(selfRepo);
+	if (selfRepo !== null) selfRepo = realish(selfRepo);
 	const all = chains(plans, selfRepo);
 	// One cost key per stem: a stem several repos hold prices the self repo's copy, else the
 	// lexicographically first repo's; the other copies stay unpriced so costs never merge
@@ -434,7 +455,7 @@ export function featuresReport(runs: Run[], plans: PlanNode[], selfRepo: string 
 			first: attTo.byPlan.get(`${c.repo}/${c.stem}`) ?? 0,
 			closedAt: c.closedAt!,
 		}))
-		.sort((a, b) => a.closedAt - b.closedAt);
+		.toSorted((a, b) => a.closedAt - b.closedAt);
 	const summaries = KINDS.map(kind => {
 		const mine = rows.filter(r => r.kind === kind);
 		const finished = mine.length;
@@ -601,22 +622,22 @@ interface ProductRow {
  * in metrics.jsonl shows its last value before vs its first value after the release.
  */
 export function releasesReport(runs: Run[], plans: PlanNode[], selfRepo: string | null, days: number, now: number, tags: ReleaseTag[], events: Ev[], sharedLedger?: PreparedLedger): ReleasesReport {
-	if (selfRepo !== null) selfRepo = realRepo(selfRepo);
+	if (selfRepo !== null) selfRepo = realish(selfRepo);
 	const span = days * DAY;
 	const products: ProductRow[] = [];
 	const merges: { repo: string; mr: string; ts: number }[] = [];
 	for (const e of events) {
 		if (e.type === "product" && typeof e.repo === "string" && typeof e.name === "string" && typeof e.value === "number" && typeof e.ts === "number") {
 			products.push({ repo: e.repo, name: e.name, value: e.value, ts: e.ts });
-		} else if (e.type === "ci" && typeof e.repo === "string" && typeof e.ts === "number" && realRepo(e.repo) !== selfRepo) {
+		} else if (e.type === "ci" && typeof e.repo === "string" && typeof e.ts === "number" && realish(e.repo) !== selfRepo) {
 			merges.push({ repo: e.repo, mr: String(e.mr), ts: e.ts });
 		}
 	}
-	const keys = [...new Set(products.map(p => `${p.repo}|${p.name}`))].sort();
+	const keys = [...new Set(products.map(p => `${p.repo}|${p.name}`))].toSorted();
 	const releases = [
 		...tags.map(t => ({ name: t.name, kind: "neurastream" as const, repo: selfRepo ?? "", ts: t.ts })),
 		...merges.map(m => ({ name: `${path.basename(m.repo)}#${m.mr}`, kind: "product" as const, repo: m.repo, ts: m.ts })),
-	].sort((a, b) => a.ts - b.ts);
+	].toSorted((a, b) => a.ts - b.ts);
 	// Chains, episode matches and dated charges once; each release's two windows apply them
 	// separately below (plan 20261213_0302 P3/P4).
 	const ledger = sharedLedger ?? prepareLedger(runs, plans, selfRepo);
@@ -624,8 +645,8 @@ export function releasesReport(runs: Run[], plans: PlanNode[], selfRepo: string 
 		const productValues = (before: boolean): ProductValue[] =>
 			keys.map((k) => {
 				const [repo, name] = k.split("|") as [string, string];
-				const mine = products.filter(p => p.repo === repo && p.name === name).sort((a, b) => a.ts - b.ts);
-				const hit = before ? (mine.filter(p => p.ts < r.ts).at(-1) ?? null) : (mine.find(p => p.ts >= r.ts) ?? null);
+				const mine = products.filter(p => p.repo === repo && p.name === name).toSorted((a, b) => a.ts - b.ts);
+				const hit = before ? (mine.findLast(p => r.ts > p.ts) ?? null) : (mine.find(p => p.ts >= r.ts) ?? null);
 				return { repo, name, value: hit?.value ?? null };
 			});
 		const before = releaseSide(r.kind, runs, ledger, r.ts - span, r.ts);
@@ -655,4 +676,180 @@ export function releasesReport(runs: Run[], plans: PlanNode[], selfRepo: string 
 		rows,
 		coverage: { historyFrom, missingPrices: attNow.missingPrices, unknownBeginnings },
 	};
+}
+// ---- execution timeline (plan 20261213_0503): recorded joins only, unknowns preserved ----
+
+export type TimelineConfidence = "recorded" | "estimated" | "ambiguous" | "unknown";
+
+export interface TimelineEvent {
+	id: string;
+	source: "plan" | "progress" | "run" | "review" | "accept" | "correction" | "ci" | "incident" | "fix";
+	kind: string;
+	stem: string;
+	repo: string;
+	ts: number | null;
+	label: string;
+	model?: string;
+	phase?: string;
+	outcome?: string | null;
+	rationale?: string;
+	evidence: string[];
+	commits: string[];
+	confidence: TimelineConfidence;
+}
+
+export interface ChainTimeline {
+	stem: string;
+	repo: string;
+	kind: Chain["kind"];
+	plans: string[];
+	closed: boolean;
+	closedAt: number | null;
+	/** 3B-attributed $ for the whole chain before inputs.until; null without a ledger. */
+	total: number | null;
+	events: TimelineEvent[];
+	unknowns: string[];
+}
+
+export interface TimelineInputs {
+	runs?: Run[];
+	scoreEvents?: EpisodeScoreEvent[];
+	metricEvents?: Ev[];
+	incidents?: IncidentView[];
+	ledger?: PreparedLedger;
+	until?: number;
+}
+function stemOfPlan(p: string): string {
+	return path.basename(p, ".md");
+}
+
+function repoOfPlan(p: string): string {
+	const at = p.indexOf("/docs/plans/");
+	return at === -1 ? "" : p.slice(0, at);
+}
+
+/**
+ * One chain's recorded timeline: its plans and Progress bullets, episodes matched by explicit
+ * plan evidence (run/review/accept/correction — acceptance is never labelled a merge), CI
+ * records naming a plan stem, and incidents whose resolution names a chain plan. Same-stem
+ * plans in other repos never join; unlinked CI merges and mention-only incidents stay
+ * unknowns/ambiguous instead of being attributed.
+ */
+export function chainTimeline(chain: Chain, plans: PlanNode[], inputs: TimelineInputs = {}): ChainTimeline {
+	const events: TimelineEvent[] = [];
+	const unknowns: string[] = [];
+	const seenUnknown = new Set();
+	const unknown = (s: string): void => {
+		if (!seenUnknown.has(s)) {
+			seenUnknown.add(s);
+			unknowns.push(s);
+		}
+	};
+	// realish, not realpath: episodes canonicalize a missing plan path through its nearest real parent (macOS /tmp → /private/tmp).
+	const repo = realish(chain.repo);
+	for (const node of plans) {
+		if (node.stem === chain.stem || chain.stems.includes(node.stem)) {
+			if (realish(node.repo) !== repo) continue;
+		} else continue;
+		const start = stemTime(node.stem);
+		events.push({
+			id: `plan:${node.repo}/${node.stem}`, source: "plan", kind: "plan", stem: node.stem, repo: node.repo,
+			ts: start, label: node.stem, outcome: node.closed ? "closed" : "open", evidence: [node.stem], commits: [],
+			confidence: start === null ? "unknown" : "recorded",
+		});
+		if (node.progress === undefined) unknown(`progress unavailable for ${node.stem}`);
+		else {
+			let undated = 0;
+			node.progress.forEach((entry, i) => {
+				if (entry.ts === null) undated += 1;
+				events.push({
+					id: `progress:${node.repo}/${node.stem}:${i}`, source: "progress", kind: "progress", stem: node.stem, repo: node.repo,
+					ts: entry.ts, label: entry.text, evidence: [node.stem], commits: [], confidence: "recorded",
+				});
+			});
+			if (undated > 0) unknown(`${undated} undated progress entr${undated === 1 ? "y" : "ies"} in ${node.stem}`);
+		}
+	}
+	const runs = new MultiRunSource([{ listRuns: () => inputs.runs ?? [], mainSession: () => null }]).listRuns(0);
+	for (const ep of buildEpisodes(runs, inputs.scoreEvents ?? [], [], 0, true)) {
+		const stem = stemOfPlan(ep.plan);
+		if (!chain.stems.includes(stem)) continue;
+		if (realish(ep.repo) !== repo) continue;
+		const run = matchRunEvidence(runs, { runId: ep.runId, launchStart: ep.launchStart, plan: ep.plan, phase: ep.phase });
+		const firstUser = run?.messages.find(m => m.role === "user");
+		const runTs = firstUser?.ts ?? run?.startedAt ?? run?.launchStart ?? null;
+		events.push({
+			id: `run:${ep.id}`, source: "run", kind: "run", stem, repo: chain.repo, ts: runTs,
+			label: ep.phase ? `${ep.agent} · ${ep.phase}` : ep.agent, model: ep.model, phase: ep.phase || undefined,
+			outcome: run?.status ?? null, evidence: ep.briefRef ? [ep.briefRef] : [], commits: [], confidence: "recorded",
+		});
+		if (ep.reviewedCommit) events.push({
+			id: `review:${ep.id}:${ep.reviewedCommit}`, source: "review", kind: "review", stem, repo: chain.repo, ts: ep.acceptedAt,
+			label: `reviewed ${ep.reviewedCommit.slice(0, 10)}`, phase: ep.phase || undefined, evidence: [], commits: [ep.reviewedCommit], confidence: "recorded",
+		});
+		if (ep.acceptedAt !== null || ep.commits.length > 0) events.push({
+			id: `accept:${ep.id}`, source: "accept", kind: "accept", stem, repo: chain.repo, ts: ep.acceptedAt,
+			label: ep.phase ? `accepted · ${ep.phase}` : "accepted", phase: ep.phase || undefined, outcome: "accepted",
+			evidence: [], commits: ep.commits, confidence: "recorded",
+		});
+		if (ep.rework || (ep.fixes && ep.fixes.length > 0)) events.push({
+			id: `correction:${ep.id}`, source: "correction", kind: "correction", stem, repo: chain.repo, ts: ep.acceptedAt,
+			label: ep.rework ? "rework recorded" : "fixes recorded", phase: ep.phase || undefined,
+			evidence: (ep.fixes ?? []).map(stemOfPlan), commits: [], confidence: "recorded",
+		});
+	}
+	for (const inc of inputs.incidents ?? []) {
+		const res = inc.resolution;
+		if (res && (res.type === "plan" || res.type === "fixed")) {
+			const stem = stemOfPlan(res.plan);
+			const rRepo = repoOfPlan(res.plan);
+			if (chain.stems.includes(stem) && rRepo !== "" && realish(rRepo) === repo) {
+				events.push({
+					id: `${res.type === "fixed" ? "fix" : "incident"}:${inc.id}`, source: res.type === "fixed" ? "fix" : "incident",
+					kind: res.type === "fixed" ? "fix" : "incident-plan", stem, repo: chain.repo,
+					ts: res.type === "fixed" && typeof res.ts === "number" ? res.ts : null, label: inc.summary,
+					outcome: res.type, evidence: [inc.id], commits: [], confidence: "recorded",
+				});
+				continue;
+			}
+		}
+		const mentioned = chain.stems.find(s => inc.summary.includes(s) || inc.evidence.includes(s));
+		if (mentioned) events.push({
+			id: `incident:${inc.id}:${mentioned}`, source: "incident", kind: "incident", stem: mentioned, repo: chain.repo,
+			ts: inc.ts, label: inc.summary, evidence: [inc.id], commits: [], confidence: "ambiguous",
+		});
+	}
+	let unlinkedCi = 0;
+	for (const e of inputs.metricEvents ?? []) {
+		if (e.type !== "ci" || typeof e.repo !== "string" || realish(e.repo) !== repo) continue;
+		const stem = typeof e.stem === "string" ? e.stem : typeof e.plan === "string" ? stemOfPlan(e.plan) : null;
+		if (stem !== null && chain.stems.includes(stem)) {
+			events.push({
+				id: `ci:${e.repo}#${String(e.mr)}`, source: "ci", kind: "ci", stem, repo: chain.repo,
+				ts: typeof e.ts === "number" ? e.ts : null, label: `MR ${String(e.mr)} · ${String(e.tries)} tries`,
+				outcome: typeof e.outcome === "string" ? e.outcome : null, evidence: [`mr:${String(e.mr)}`], commits: [], confidence: "recorded",
+			});
+		} else unlinkedCi += 1;
+	}
+	if (unlinkedCi > 0) unknown(`${unlinkedCi} CI merge(s) in this repo have no recorded plan link`);
+	// Dedup by source + stable event identity: a duplicated input row/record repeats the
+	// same id and is dropped; retries keep distinct ids (run id + launchStart in the
+	// episode id), so a failed attempt and its later repair both survive.
+	const byId: { [id: string]: TimelineEvent } = {};
+	for (const e of events) if (!(e.id in byId)) byId[e.id] = e;
+	const rank = { plan: 0, progress: 1, run: 2, review: 3, accept: 4, correction: 5, ci: 6, incident: 7, fix: 8 } as const;
+	const ordered = Object.values(byId).toSorted((a, b) => {
+		if (a.ts === null && b.ts !== null) return 1;
+		if (a.ts !== null && b.ts === null) return -1;
+		if (a.ts !== null && b.ts !== null && a.ts !== b.ts) return a.ts - b.ts;
+		if (rank[a.source] !== rank[b.source]) return rank[a.source] - rank[b.source];
+		return a.id === b.id ? 0 : a.id > b.id ? 1 : -1;
+	});
+	// Charge once through 3B: one attribution over the ledger, summed over chain stems.
+	let total: number | null = null;
+	if (inputs.ledger) {
+		const att = attributeWindow(inputs.ledger.costs, -Infinity, inputs.until ?? Infinity);
+		total = chain.stems.reduce((sum, s) => sum + (att.byPlan.get(`${chain.repo}/${s}`) ?? 0), 0);
+	}
+	return { stem: chain.stem, repo: chain.repo, kind: chain.kind, plans: [...chain.stems], closed: chain.closed, closedAt: chain.closedAt, total, events: ordered, unknowns };
 }
