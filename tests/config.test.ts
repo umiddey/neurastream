@@ -48,6 +48,21 @@ describe("loadConfig", () => {
 		expect(cfg.rollover.exit_grace_s).toBe(20);
 	});
 
+	test("quota economics defaults are neutral: nominal USD, no accounts, and no advisory (P3)", () => {
+		const cfg = loadConfig({ file: "/tmp/neurastream-home-config/missing.yml", home, env: {} });
+		expect(cfg.quota.nominal_currency).toBe("USD");
+		expect(cfg.quota.accounts).toEqual({});
+	});
+	test("quota accounts load subscription terms and reject overlapping periods, bad fees and currencies", () => {
+		const ok = withFile('quota:\n  nominal_currency: "EUR"\n  accounts:\n    shared:\n      currency: "EUR"\n      fixed_fee: 20\n      periods:\n        - { from: 100, to: 200 }\n        - { from: 200, to: 300 }\n');
+		const cfg = loadConfig({ file: ok, home, env: {} });
+		expect(cfg.quota.accounts["shared"]).toEqual({ currency: "EUR", fixed_fee: 20, periods: [{ from: 100, to: 200 }, { from: 200, to: 300 }] });
+		expect(() => loadConfig({ file: withFile('quota:\n  accounts:\n    shared: { currency: "EUR", fixed_fee: 20, periods: [{ from: 100, to: 250 }, { from: 200, to: 300 }] }\n'), home, env: {} })).toThrow(/quota\.accounts\.shared\.periods/);
+		expect(() => loadConfig({ file: withFile('quota:\n  accounts:\n    shared: { currency: "EUR", fixed_fee: -1, periods: [] }\n'), home, env: {} })).toThrow(/quota\.accounts\.shared/);
+		expect(() => loadConfig({ file: withFile('quota:\n  accounts:\n    shared: { currency: "eur", fixed_fee: 1, periods: [] }\n'), home, env: {} })).toThrow(/quota\.accounts\.shared/);
+		expect(() => loadConfig({ file: withFile('quota:\n  nominal_currency: "US"\n'), home, env: {} })).toThrow(/nominal_currency/);
+	});
+
 	test("user file merges one object level and replaces arrays", () => {
 		const file = withFile("score:\n  penalties:\n    false-claim: 9\nledger:\n  providers: [one]\n");
 		const cfg = loadConfig({ file, home, env: {} });

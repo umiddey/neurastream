@@ -124,7 +124,7 @@ export function m2(inp: Inputs, w: Window): M2 {
 	);
 	const top = idle
 		.map((r) => ({ id: r.id, calls: r.calls }))
-		.sort((a, b) => b.calls - a.calls || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+		.toSorted((a, b) => b.calls - a.calls || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
 		.slice(0, 3);
 	return { calls: idle.reduce((s, r) => s + r.calls, 0), top };
 }
@@ -204,9 +204,7 @@ export function m4(runs: Run[], w: Window, patterns: RegExp[]): M4 {
 				const own = ownerText(text);
 				if (own !== undefined && patterns.some((p) => p.test(own))) out.corrections++;
 			} else if (m.role === "assistant") {
-				const last = blocks(m.text)
-					.filter((b) => b.type === "text")
-					.at(-1);
+				const last = blocks(m.text).findLast((b) => b.type === "text");
 				if (last?.text.trimEnd().endsWith("?")) out.questions++;
 			}
 		}
@@ -260,13 +258,13 @@ export interface M5 {
 }
 
 /** M5: BLOCK lines in the window, false-alarm events in the window, and the 3 most common reasons. */
-export function m5(blocks: GuardBlock[], events: Ev[], w: Window): M5 {
-	const inBlocks = blocks.filter((b) => inWindow(b.ts, w));
+export function m5(allBlocks: GuardBlock[], events: Ev[], w: Window): M5 {
+	const inBlocks = allBlocks.filter((b) => inWindow(b.ts, w));
 	const counts = new Map<string, number>();
 	for (const b of inBlocks) counts.set(b.reason, (counts.get(b.reason) ?? 0) + 1);
 	const top = [...counts]
 		.map(([reason, count]) => ({ reason, count }))
-		.sort((a, b) => b.count - a.count || (a.reason < b.reason ? -1 : a.reason > b.reason ? 1 : 0))
+		.toSorted((a, b) => b.count - a.count || (a.reason < b.reason ? -1 : a.reason > b.reason ? 1 : 0))
 		.slice(0, 3);
 	return {
 		blocks: inBlocks.length,
@@ -294,7 +292,7 @@ export interface DailyCheck {
  * The ranked daily numbers: M1-M5 for the last 24h against the 7 days before. Count metrics
  * become daily means (÷7); M1 per merge and M3 mean tries are averages already.
  */
-export function dailyChecks(cfg: Config, inp: Inputs, blocks: GuardBlock[], now: number): DailyCheck[] {
+export function dailyChecks(cfg: Config, inp: Inputs, allBlocks: GuardBlock[], now: number): DailyCheck[] {
 	const cur = windows(now, 1).cur;
 	const before = { from: now - 8 * DAY, to: now - DAY };
 	const patterns = cfg.metrics.correction_patterns.map(p => new RegExp(p, "i"));
@@ -303,24 +301,23 @@ export function dailyChecks(cfg: Config, inp: Inputs, blocks: GuardBlock[], now:
 		m2: m2(inp, cur),
 		m3: m3(inp.events, cur),
 		m4: m4(inp.runs, cur, patterns),
-		m5: m5(blocks, inp.events, cur),
+		m5: m5(allBlocks, inp.events, cur),
 	};
 	const b = {
 		m1: m1(inp, before),
 		m2: m2(inp, before),
 		m3: m3(inp.events, before),
 		m4: m4(inp.runs, before, patterns),
-		m5: m5(blocks, inp.events, before),
+		m5: m5(allBlocks, inp.events, before),
 	};
-	const perDay = (v: number) => v / 7;
 	const floor = (key: string) => cfg.incidents.daily_floor[key] ?? 0;
 	return [
 		{ key: "m1", label: "M1 cost per merge", cur: a.m1.perMerge, mean: b.m1.perMerge, floor: floor("m1") },
-		{ key: "m2", label: "M2 idle calls", cur: a.m2.calls, mean: perDay(b.m2.calls), floor: floor("m2") },
+		{ key: "m2", label: "M2 idle calls", cur: a.m2.calls, mean: b.m2.calls / 7, floor: floor("m2") },
 		{ key: "m3", label: "M3 mean CI tries", cur: a.m3.mean, mean: b.m3.mean, floor: floor("m3") },
-		{ key: "m4_corrections", label: "M4 owner corrections", cur: a.m4.corrections, mean: perDay(b.m4.corrections), floor: floor("m4_corrections") },
-		{ key: "m4_questions", label: "M4 Main questions", cur: a.m4.questions, mean: perDay(b.m4.questions), floor: floor("m4_questions") },
-		{ key: "m5", label: "M5 guard blocks", cur: a.m5.blocks, mean: perDay(b.m5.blocks), floor: floor("m5") },
+		{ key: "m4_corrections", label: "M4 owner corrections", cur: a.m4.corrections, mean: b.m4.corrections / 7, floor: floor("m4_corrections") },
+		{ key: "m4_questions", label: "M4 Main questions", cur: a.m4.questions, mean: b.m4.questions / 7, floor: floor("m4_questions") },
+		{ key: "m5", label: "M5 guard blocks", cur: a.m5.blocks, mean: b.m5.blocks / 7, floor: floor("m5") },
 	];
 }
 

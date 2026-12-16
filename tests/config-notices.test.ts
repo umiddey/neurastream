@@ -32,6 +32,8 @@ test("a top-level glm: section loads as quota: with a rename notice", () => {
 		reset_tz: "Asia/Shanghai",
 		reset_pattern: String.raw`reset at (\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?)\s*(Z|UTC|GMT|[+-]\d{2}:?\d{2}|[A-Z]{2,5}\b)?`,
 		label: "GLM",
+		nominal_currency: "USD",
+		accounts: {},
 	});
 	expect(loaded.notices).toEqual([`config "glm:" is now "quota:"; rename it in ${file}`]);
 });

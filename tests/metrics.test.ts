@@ -2,7 +2,7 @@ import { afterAll, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type { Run, RunSource } from "../src/core/adapter.ts";
+import type { Run, RunSource, TraceEvent } from "../src/core/adapter.ts";
 import { loadConfig } from "../src/core/config.ts";
 import {
 	appendMetric,
@@ -15,10 +15,12 @@ import {
 	m5,
 	parseBlocks,
 	readMetricEvents,
+	spendEconomics,
+	spendLines,
 	windows,
 	type Inputs,
 } from "../src/core/metrics.ts";
-import { featuresCmd, recordCi, recordFalseAlarm, recordRule, releasesCmd, reportCmd } from "../src/cli/metrics.ts";
+import { featuresCmd, recordCharge, recordCi, recordFalseAlarm, recordRule, releasesCmd, reportCmd } from "../src/cli/metrics.ts";
 import { buildReport, m6 } from "../src/core/report.ts";
 import type { IncidentView } from "../src/core/incidents.ts";
 import { buildHandoff, noteRequest } from "../src/core/rollover.ts";
@@ -533,4 +535,101 @@ test("featuresCmd and releasesCmd call listRuns(0), label coverage/incomplete hi
 	expect(jsonOut.coverage.unknownBeginnings).toBe(1);
 	expect(jsonOut.coverage.totals).toEqual({ product: 7, maintenance: 0, overhead: 1.5 });
 	expect(out[2]!).toContain("coverage:");
+});
+
+// Quota economics P2: nominal schedule value, recorded charges and configured fixed fees stay
+// separate (currency, provenance); a fixed fee lands once per period and account, never per model.
+function usageEvent(model: string, ts: number | null, input = 1_000_000): TraceEvent {
+	return { kind: "usage", ts, runId: "r", model, usage: { input, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: input, cost: 999 } };
+}
+function spendCfg(home: string) {
+	const cfg = cfgWith(home, "");
+	cfg.traces.provider.prices = {
+		"model-a": { input: 2, output: 6, cache_read: 0, cache_write: 0 },
+		"model-b": { input: 2, output: 6, cache_read: 0, cache_write: 0 },
+		free: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
+	};
+	cfg.quota.accounts = { shared: { currency: "EUR", fixed_fee: 20, periods: [{ from: cur.from + 10, to: cur.to + 10 }] } };
+	return cfg;
+}
+
+test("spendEconomics: overlapping models on one subscription share one fixed fee; charges keep currency and source", () => {
+	const cfg = spendCfg(join(TMP, "home-spend1"));
+	const events = [
+		{ type: "charge", id: "inv1", account: "shared", amount: 3.5, currency: "EUR", source: "invoice-1", ts: cur.from + 100, kind: "marginal" },
+		{ type: "charge", id: "free1", account: "other", amount: 0, currency: "USD", source: "receipt-0", ts: cur.from + 100, kind: "marginal" },
+		{ type: "charge", id: "bad", account: "shared", amount: -5, currency: "EUR", source: "nope", ts: cur.from + 100, kind: "marginal" },
+		{ type: "charge", id: "old", account: "shared", amount: 9, currency: "EUR", source: "invoice-0", ts: cur.from - 100, kind: "marginal" },
+	];
+	const view = spendEconomics(cfg, [usageEvent("p/model-a", cur.from + 50), usageEvent("model-b", cur.from + 60, 500_000)], events, cur);
+	expect(view.nominal).toMatchObject({ amount: 3, currency: "USD", priced: 2, missing: 0, undated: 0, source: "traces.provider.prices" });
+	expect(view.fixed).toEqual([{ account: "shared", from: cur.from + 10, to: cur.to + 10, amount: 20, currency: "EUR", source: "quota.accounts", partial: true }]);
+	expect(view.charges.map((e) => e.id)).toEqual(["inv1", "free1"]);
+	const lines = spendLines(view);
+	expect(lines[0]).toContain("USD 3.000000");
+	expect(lines).toContain("Recorded marginal spend: EUR 3.50 account shared (invoice-1; id inv1)");
+	expect(lines).toContain("Recorded marginal spend: USD 0.00 account other (receipt-0; id free1)");
+	expect(lines.some((l) => l.startsWith("Configured fixed expense: EUR 20.00"))).toBe(true);
+	expect(lines.at(-1)).toContain("invoice coverage unknown");
+});
+
+test("spendEconomics: missing prices and undated usage stay explicit; all-missing nominal is unknown, free usage is 0", () => {
+	const cfg = spendCfg(join(TMP, "home-spend2"));
+	const mixed = spendEconomics(cfg, [usageEvent("model-a", cur.from + 1), usageEvent("no-price", cur.from + 1), usageEvent("model-a", null)], [], cur);
+	expect(mixed.nominal).toMatchObject({ amount: 2, priced: 1, missing: 1, undated: 1 });
+	const none = spendEconomics(cfg, [usageEvent("no-price", cur.from + 1)], [], cur);
+	expect(none.nominal.amount).toBeNull();
+	expect(spendLines(none)[0]).toContain("unknown");
+	const free = spendEconomics(cfg, [usageEvent("free", cur.from + 1)], [], cur);
+	expect(free.nominal).toMatchObject({ amount: 0, priced: 1, missing: 0 });
+});
+
+test("spendEconomics: a recorded fixed charge replaces the configured fee; a pre-window period is partial with no proration", () => {
+	const cfg = spendCfg(join(TMP, "home-spend3"));
+	cfg.quota.accounts = { shared: { currency: "EUR", fixed_fee: 20, periods: [{ from: cur.from - 1000, to: cur.from + 1000 }] } };
+	const partial = spendEconomics(cfg, [], [], cur);
+	expect(partial.fixed).toEqual([{ account: "shared", from: cur.from - 1000, to: cur.from + 1000, amount: 0, currency: "EUR", source: "quota.accounts", partial: true }]);
+	expect(spendLines(partial).some((l) => l.includes("partial period; no proration"))).toBe(true);
+	const recorded = spendEconomics(cfg, [], [
+		{ type: "charge", id: "fix1", account: "shared", amount: 20, currency: "EUR", source: "bank", ts: cur.from + 5, kind: "fixed", from: cur.from - 1000, to: cur.from + 1000 },
+	], cur);
+	expect(recorded.fixed).toEqual([]);
+	expect(recorded.charges.map((e) => e.id)).toEqual(["fix1"]);
+});
+
+test("spendEconomics: the newest record per charge id wins", () => {
+	const cfg = spendCfg(join(TMP, "home-spend4"));
+	const view = spendEconomics(cfg, [], [
+		{ type: "charge", id: "dup", account: "a", amount: 1, currency: "USD", source: "first", ts: cur.from + 1, kind: "marginal" },
+		{ type: "charge", id: "dup", account: "a", amount: 2, currency: "USD", source: "correction", ts: cur.from + 2, kind: "marginal" },
+	], cur);
+	expect(view.charges).toHaveLength(1);
+	expect(view.charges[0]).toMatchObject({ amount: 2, source: "correction" });
+});
+
+test("metrics charge records explicit evidence (incl. zero) and refuses incomplete flags without appending", () => {
+	const cfg = spendCfg(join(TMP, "home-charge"));
+	const log = spyOn(console, "log").mockImplementation(() => {});
+	const err = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		expect(recordCharge(cfg, ["--id", "z", "--account", "shared", "--amount", "0", "--currency", "USD", "--source", "receipt"], cur.from + 1)).toBe(0);
+		expect(recordCharge(cfg, ["--id", "x", "--account", "shared", "--currency", "USD", "--source", "receipt"], cur.from + 1)).toBe(2);
+		expect(recordCharge(cfg, ["--id", "f", "--account", "shared", "--amount", "20", "--currency", "EUR", "--source", "bank", "--fixed", "--from", "1"], cur.from + 1)).toBe(2);
+	} finally {
+		log.mockRestore();
+		err.mockRestore();
+	}
+	const recorded = readMetricEvents(cfg).filter((e) => e.type === "charge");
+	expect(recorded).toHaveLength(1);
+	expect(recorded[0]).toMatchObject({ id: "z", amount: 0, kind: "marginal" });
+});
+
+test("report carries recorded charges through the spend fallback when no usage source is supplied", () => {
+	const cfg = spendCfg(join(TMP, "home-spendreport"));
+	cfg.metrics.report_days = DAYS;
+	appendMetric(cfg, { type: "charge", id: "inv9", account: "shared", amount: 4, currency: "EUR", source: "invoice-9", ts: NOW - 100, kind: "marginal" });
+	const source = { listRuns: () => [], mainSession: () => null } as unknown as RunSource;
+	const r = buildReport(cfg, source, DAYS, NOW);
+	expect(r.text).toContain("Recorded marginal spend: EUR 4.00 account shared (invoice-9; id inv9)");
+	expect(r.text).toContain("Nominal usage: unknown");
 });
