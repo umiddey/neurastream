@@ -9,11 +9,13 @@ import type { Config } from "../src/core/config.ts";
 import { loadConfig } from "../src/core/config.ts";
 import {
 	harnessProviderLines,
+	capacityEvidence,
 	outUntil,
 	readOut,
 	recordOut,
 	syncHarnessOut,
 	type ProviderStatus,
+	type QuotaWindow,
 } from "../src/core/provider-state.ts";
 
 const roots: string[] = [];
@@ -196,6 +198,58 @@ test("harnessProviderLines reports each provider-state change, and partial never
 	expect(harnessProviderLines(partialOnly, [status("charlie", { partial: [{ scope: "pool:api", until: SAME_DAY }] })], NOW + 60)).toEqual([
 		"harness providers: ready 1: charlie · partly blocked: charlie pool:api until 10:02",
 	]);
+});
+
+test("quota windows survive snapshots without changing partial blocks or manual lockouts", () => {
+	const cfg = sandbox();
+	const resetAt = Date.parse("2026-11-05T00:00:00+08:00") / 1000;
+	const windows: QuotaWindow[] = [
+		{ window: "short", account: "shared", scope: "*", remaining: 20, total: 100, unit: "requests", resetAt, source: "adapter", observedAt: NOW },
+		{ window: "weekly", account: "shared", scope: "model:small", remaining: 500, total: 1000, unit: "tokens", resetAt: resetAt + 86400, source: "adapter", observedAt: NOW },
+	];
+	const row = { ...status("alpha", { partial: [{ scope: "pool:api", until: SAME_DAY }] }), windows };
+	recordOut(cfg, "alpha", OTHER_DAY, "quota-reset", NOW);
+	syncHarnessOut(cfg, [row], NOW);
+	harnessProviderLines(cfg, [row], NOW);
+	expect(JSON.parse(readFileSync(snapPath(cfg), "utf8")).providers[0].windows).toEqual(windows);
+	expect(capacityEvidence(row, NOW).map(e => e.remaining)).toEqual([20, 500]);
+	expect(outUntil(cfg, "alpha", NOW)).toBe(OTHER_DAY);
+	expect(harnessProviderLines(cfg, [row], NOW + 1)).toEqual([
+		"harness providers: ready 1: alpha · partly blocked: alpha pool:api until 10:02",
+	]);
+	// A partial feed outage cannot erase either store.
+	syncHarnessOut(cfg, null, NOW + 2);
+	harnessProviderLines(cfg, null, NOW + 2);
+	expect(JSON.parse(readFileSync(snapPath(cfg), "utf8")).providers[0].windows).toEqual(windows);
+	expect(outUntil(cfg, "alpha", NOW + 2)).toBe(OTHER_DAY);
+});
+
+test("capacity is unknown for legacy, stale, absent or inconsistent observations", () => {
+	const cfg = sandbox();
+	const window: QuotaWindow = {
+		window: "short", account: "shared", scope: "*", remaining: 0, total: 100,
+		unit: "requests", resetAt: NOW + 3600, source: "adapter", observedAt: NOW,
+	};
+	expect(capacityEvidence(status("legacy"), NOW)).toEqual([]);
+	expect(capacityEvidence({ ...status("alpha"), windows: [window] }, NOW)[0]?.remaining).toBe(0);
+	const cases: [Partial<QuotaWindow>, number, string][] = [
+		[{}, NOW + 300, "stale"],
+		[{ resetAt: NOW + 10 }, NOW + 10, "stale"],
+		[{ remaining: undefined }, NOW, "incomplete"],
+		[{ total: undefined }, NOW, "incomplete"],
+		[{ source: undefined }, NOW, "incomplete"],
+		[{ remaining: 101 }, NOW, "inconsistent"],
+		[{ remaining: -1 }, NOW, "inconsistent"],
+		[{ observedAt: NOW + 1 }, NOW, "inconsistent"],
+		[{ resetAt: NOW - 1 }, NOW, "inconsistent"],
+	];
+	for (const [patch, at, reason] of cases) {
+		const row = { ...status("alpha"), windows: [{ ...window, ...patch }] };
+		expect(capacityEvidence(row, at)[0]).toMatchObject({ remaining: null, reason });
+	}
+	// Legacy snapshots remain readable for change detection.
+	harnessProviderLines(cfg, [status("legacy")], NOW);
+	expect(harnessProviderLines(cfg, [status("legacy", { blockedUntil: SAME_DAY })], NOW + 1)[1]).toContain("legacy blocked");
 });
 
 test("a null list prints unreadable and leaves the snapshot untouched", () => {

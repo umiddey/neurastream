@@ -566,6 +566,33 @@ export function resetEpochFromText(text: string, rule: { pattern: string; zone: 
 	return parseIsoResetEpoch(text) ?? parseRelativeResetEpoch(text, now) ?? parseHumanResetEpoch(text, now);
 }
 
+/** Optional provider observations, never inferred from a lockout or reset time. Times are epoch seconds. */
+export interface QuotaWindow {
+	window: string;
+	account?: string;
+	scope?: string;
+	remaining?: number;
+	total?: number;
+	unit?: string;
+	resetAt?: number;
+	source?: string;
+	observedAt?: number;
+}
+
+/** A missing or expired observation is unknown, not an empty or replenished quota. */
+export function capacityEvidence(status: ProviderStatus, now = nowSec(), maxAge = 300): { window: QuotaWindow; remaining: number | null; reason: string | null }[] {
+	return (status.windows ?? []).map(window => {
+		let reason: string | null = null;
+		if (!window.account || !window.scope || !window.unit || !window.source ||
+			window.remaining === undefined || window.total === undefined || window.observedAt === undefined || window.resetAt === undefined) reason = "incomplete";
+		else if (![window.remaining, window.total, window.observedAt, window.resetAt].every(Number.isFinite) ||
+			window.remaining < 0 || window.total <= 0 || window.remaining > window.total ||
+			window.observedAt > now || window.resetAt <= window.observedAt) reason = "inconsistent";
+		else if (now - window.observedAt >= maxAge || window.resetAt <= now) reason = "stale";
+		return { window, remaining: reason === null ? window.remaining! : null, reason };
+	});
+}
+
 /** What a harness reports for one provider. `partial` is display-only and never an out-until. */
 export interface ProviderStatus {
 	provider: string;
@@ -574,6 +601,7 @@ export interface ProviderStatus {
 	/** Epoch seconds nothing is routed here until; null = not blocked. */
 	blockedUntil: number | null;
 	partial: { scope: string; until: number }[];
+	windows?: QuotaWindow[];
 }
 
 interface HarnessSnapshot {
@@ -698,6 +726,18 @@ function isProviderStatus(v: unknown): v is ProviderStatus {
 		const until = (part as Record<string, unknown>).until;
 		if (typeof scope !== "string" || typeof until !== "number" || !Number.isFinite(until)) return false;
 	}
+	if (row.windows !== undefined) {
+		if (!Array.isArray(row.windows)) return false;
+		for (const window of row.windows) {
+			if (window === null || typeof window !== "object" || typeof window.window !== "string") return false;
+			for (const key of ["account", "scope", "unit", "source"]) {
+				if (window[key] !== undefined && typeof window[key] !== "string") return false;
+			}
+			for (const key of ["remaining", "total", "resetAt", "observedAt"]) {
+				if (window[key] !== undefined && typeof window[key] !== "number") return false;
+			}
+		}
+	}
 	return true;
 }
 
@@ -719,6 +759,7 @@ function readHarnessSnapshot(cfg: Config): HarnessSnapshot | null {
 				unusable: item.unusable,
 				blockedUntil: item.blockedUntil,
 				partial: item.partial.map(part => ({ scope: part.scope, until: part.until })),
+				...(item.windows === undefined ? {} : { windows: item.windows }),
 			});
 		}
 		return { at: parsed.at, providers };
