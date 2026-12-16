@@ -13,6 +13,7 @@ import type { Run, RunMessage } from "../src/core/adapter.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
 import { attributeCosts, chainTimeline, chains, closeTime, featuresReport, gatherTags, loadPlans, prepareLedger, registryTags, releasesReport, type PlanNode } from "../src/core/results.ts";
 import { appendMetric, type Ev } from "../src/core/metrics.ts";
+import { realish } from "../src/core/queue/lib.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "ns-results-"));
 const HOME = join(TMP, "home");
@@ -736,8 +737,9 @@ function tlNode(stem: string, repo: string, progress: { ts: number | null; text:
 }
 
 test("P1 timeline: recorded joins only; equal stems in another repo, untimed progress and mention-only incidents stay unjoined", () => {
-	const repoA = "/tmp/tl-a";
-	const repoB = "/tmp/tl-b";
+	// Canonical repos, as loadPlans yields them (macOS: /tmp → /private/tmp).
+	const repoA = realish("/tmp/tl-a");
+	const repoB = realish("/tmp/tl-b");
 	const S = "20261213_0503_feature";
 	const F = "20261214_0600_fix_feature";
 	const nodes = [
@@ -783,7 +785,7 @@ test("P1 timeline: loadPlans carries dated and undated progress entries", () => 
 	expect(gamma.progress).toEqual([{ ts: null, text: "- still going" }]);
 });
 test("P2 timeline: dedup by stable id, deterministic ties, retries and later repair preserved, charge counted once", () => {
-	const repo = "/tmp/tl-p2";
+	const repo = realish("/tmp/tl-p2");
 	const S = "20261213_0302_feature";
 	const planPath = `${repo}/docs/plans/${S}.md`;
 	const nodes = [tlNode(S, repo, [{ ts: 100, text: "- 2026-12-13 Main: started" }])];

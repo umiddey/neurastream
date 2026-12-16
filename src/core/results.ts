@@ -3,7 +3,7 @@
 // discovery reuses the queue's walkers (no new path config); all functions here are pure over
 // their arguments — the CLI passes the run source, the window and the self repo.
 
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import type { Run } from "./adapter.ts";
 import type { Config } from "./config.ts";
@@ -11,7 +11,7 @@ import { buildEpisodes, matchRunEvidence, type EpisodeScoreEvent } from "./episo
 import { MultiRunSource } from "./adapter.ts";
 import type { Ev } from "./metrics.ts";
 import type { IncidentView } from "./incidents.ts";
-import { gitTop, parsePlan } from "./queue/lib.ts";
+import { gitTop, parsePlan, realish } from "./queue/lib.ts";
 import { repoRoots, walkMd } from "./queue-finished.ts";
 
 const HOUR = 3600;
@@ -86,15 +86,6 @@ export function closeTime(text: string): number | null {
 	return best;
 }
 
-/** git writes a worktree's gitdir through symlinks resolved (macOS /var → /private/var), so a repo path is compared in its real form. */
-function realRepo(p: string): string {
-	try {
-		return realpathSync(p);
-	} catch {
-		return p;
-	}
-}
-
 /** Every dated plan under docs/plans/** of each repo the queue knows (work_roots plus one level of children). A git worktree carries a copy of docs/plans and gitTop maps it to the main checkout, so one node per (canonical repo, stem) survives: an archived or closed copy beats an open one, else the newest mtime wins. */
 export function loadPlans(cfg: Config): PlanNode[] {
 	const best = new Map<string, { node: PlanNode; mtime: number }>();
@@ -120,7 +111,7 @@ export function loadPlans(cfg: Config): PlanNode[] {
 			const node: PlanNode = {
 				stem: base.slice(0, -3),
 				file,
-				repo: realRepo(gitTop(file)?.repo ?? repo),
+				repo: realish(gitTop(file)?.repo ?? repo),
 				parents: [],
 				ambiguous: [],
 				archived,
@@ -161,7 +152,7 @@ export function loadPlans(cfg: Config): PlanNode[] {
 
 /** Connected chains: B joins A when B's Goal names A's stem and both live in one repo; the root is the oldest member. Nodes are keyed by canonical repo + stem, so the same stem in two repos is never a join; an edge whose parent the caller dropped, or one that would close a cycle, is not followed. */
 export function chains(plans: PlanNode[], selfRepo: string | null): Chain[] {
-	if (selfRepo !== null) selfRepo = realRepo(selfRepo);
+	if (selfRepo !== null) selfRepo = realish(selfRepo);
 	const key = (p: PlanNode): string => `${p.repo}/${p.stem}`;
 	const up = new Map<string, string>();
 	const find = (k: string): string => {
@@ -429,7 +420,7 @@ export interface PreparedLedger {
 
 /** Chains and charges once: `featuresReport` sums each window over the same prepared ledger. */
 export function prepareLedger(runs: Run[], plans: PlanNode[], selfRepo: string | null, events: EpisodeScoreEvent[] = []): PreparedLedger {
-	if (selfRepo !== null) selfRepo = realRepo(selfRepo);
+	if (selfRepo !== null) selfRepo = realish(selfRepo);
 	const all = chains(plans, selfRepo);
 	// One cost key per stem: a stem several repos hold prices the self repo's copy, else the
 	// lexicographically first repo's; the other copies stay unpriced so costs never merge
@@ -631,14 +622,14 @@ interface ProductRow {
  * in metrics.jsonl shows its last value before vs its first value after the release.
  */
 export function releasesReport(runs: Run[], plans: PlanNode[], selfRepo: string | null, days: number, now: number, tags: ReleaseTag[], events: Ev[], sharedLedger?: PreparedLedger): ReleasesReport {
-	if (selfRepo !== null) selfRepo = realRepo(selfRepo);
+	if (selfRepo !== null) selfRepo = realish(selfRepo);
 	const span = days * DAY;
 	const products: ProductRow[] = [];
 	const merges: { repo: string; mr: string; ts: number }[] = [];
 	for (const e of events) {
 		if (e.type === "product" && typeof e.repo === "string" && typeof e.name === "string" && typeof e.value === "number" && typeof e.ts === "number") {
 			products.push({ repo: e.repo, name: e.name, value: e.value, ts: e.ts });
-		} else if (e.type === "ci" && typeof e.repo === "string" && typeof e.ts === "number" && realRepo(e.repo) !== selfRepo) {
+		} else if (e.type === "ci" && typeof e.repo === "string" && typeof e.ts === "number" && realish(e.repo) !== selfRepo) {
 			merges.push({ repo: e.repo, mr: String(e.mr), ts: e.ts });
 		}
 	}
@@ -754,10 +745,11 @@ export function chainTimeline(chain: Chain, plans: PlanNode[], inputs: TimelineI
 			unknowns.push(s);
 		}
 	};
-	const repo = realRepo(chain.repo);
+	// realish, not realpath: episodes canonicalize a missing plan path through its nearest real parent (macOS /tmp → /private/tmp).
+	const repo = realish(chain.repo);
 	for (const node of plans) {
 		if (node.stem === chain.stem || chain.stems.includes(node.stem)) {
-			if (realRepo(node.repo) !== repo) continue;
+			if (realish(node.repo) !== repo) continue;
 		} else continue;
 		const start = stemTime(node.stem);
 		events.push({
@@ -782,7 +774,7 @@ export function chainTimeline(chain: Chain, plans: PlanNode[], inputs: TimelineI
 	for (const ep of buildEpisodes(runs, inputs.scoreEvents ?? [], [], 0, true)) {
 		const stem = stemOfPlan(ep.plan);
 		if (!chain.stems.includes(stem)) continue;
-		if (realRepo(ep.repo) !== repo) continue;
+		if (realish(ep.repo) !== repo) continue;
 		const run = matchRunEvidence(runs, { runId: ep.runId, launchStart: ep.launchStart, plan: ep.plan, phase: ep.phase });
 		const firstUser = run?.messages.find(m => m.role === "user");
 		const runTs = firstUser?.ts ?? run?.startedAt ?? run?.launchStart ?? null;
@@ -811,7 +803,7 @@ export function chainTimeline(chain: Chain, plans: PlanNode[], inputs: TimelineI
 		if (res && (res.type === "plan" || res.type === "fixed")) {
 			const stem = stemOfPlan(res.plan);
 			const rRepo = repoOfPlan(res.plan);
-			if (chain.stems.includes(stem) && rRepo !== "" && realRepo(rRepo) === repo) {
+			if (chain.stems.includes(stem) && rRepo !== "" && realish(rRepo) === repo) {
 				events.push({
 					id: `${res.type === "fixed" ? "fix" : "incident"}:${inc.id}`, source: res.type === "fixed" ? "fix" : "incident",
 					kind: res.type === "fixed" ? "fix" : "incident-plan", stem, repo: chain.repo,
@@ -829,7 +821,7 @@ export function chainTimeline(chain: Chain, plans: PlanNode[], inputs: TimelineI
 	}
 	let unlinkedCi = 0;
 	for (const e of inputs.metricEvents ?? []) {
-		if (e.type !== "ci" || typeof e.repo !== "string" || realRepo(e.repo) !== repo) continue;
+		if (e.type !== "ci" || typeof e.repo !== "string" || realish(e.repo) !== repo) continue;
 		const stem = typeof e.stem === "string" ? e.stem : typeof e.plan === "string" ? stemOfPlan(e.plan) : null;
 		if (stem !== null && chain.stems.includes(stem)) {
 			events.push({
