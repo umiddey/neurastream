@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { ompRunSource } from "../src/adapters/omp/sessions.ts";
 import type { Run, RunMessage } from "../src/core/adapter.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
-import { attributeCosts, chains, closeTime, featuresReport, gatherTags, loadPlans, prepareLedger, registryTags, releasesReport } from "../src/core/results.ts";
+import { attributeCosts, chainTimeline, chains, closeTime, featuresReport, gatherTags, loadPlans, prepareLedger, registryTags, releasesReport, type PlanNode } from "../src/core/results.ts";
 import { appendMetric, type Ev } from "../src/core/metrics.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "ns-results-"));
@@ -171,8 +171,12 @@ test("P3: an absent price stays null on the message; an explicit zero keeps its 
 
 // --- P2: close times ---
 
+function datedBody(lines: string[]): string {
+	return `## Progress\nStatus: complete\n${lines.join("\n")}\n`;
+}
+
 test("closeTime reads the newest dated Progress entry; CEST/CET are zone offsets, a bare stamp is local", () => {
-	const body = (lines: string[]) => `## Progress\nStatus: complete\n${lines.join("\n")}\n`;
+	const body = datedBody;
 	expect(closeTime(body(["- 2026-10-25 09:00 X: b", "- 2026-10-26 12:00 CEST X: a"]))).toBe(Date.UTC(2026, 9, 26, 12) / 1000 - 7200);
 	expect(closeTime(body(["- 2026-10-27 12:00 CET X: a"]))).toBe(Date.UTC(2026, 9, 26 + 1, 12) / 1000 - 3600);
 	expect(closeTime(body(["- 2026-10-26 10:00 X: a"]))).toBe(new Date(2026, 9, 26, 10, 0).getTime() / 1000);
@@ -183,8 +187,8 @@ test("closeTime reads the newest dated Progress entry; CEST/CET are zone offsets
 // --- P2: chains and the ledger ---
 
 test("plans are discovered in docs/plans and archive; progress archives and unstamped files are not plans", () => {
-	const stems = loadPlans(CFG).map(p => p.stem).sort();
-	expect(stems).toEqual([ALPHA, FIX, GAMMA, NS, OLD].sort());
+	const stems = loadPlans(CFG).map(p => p.stem).toSorted();
+	expect(stems).toEqual([ALPHA, FIX, GAMMA, NS, OLD].toSorted());
 });
 
 test("a two-plan chain closes only when its fix closes", () => {
@@ -408,9 +412,11 @@ test("P3: direct + estimated + unattributed equal the window spend once; overhea
 const BASE = Math.floor(Date.now() / 1000);
 const HOUR = 3600;
 /** Local `YYYY-MM-DD HH:MM`, the stamp closeTime parses (bare = local time). */
+function two(n: number): string {
+	return String(n).padStart(2, "0");
+}
 const stamp = (ts: number): string => {
 	const d = new Date(ts * 1000);
-	const two = (n: number) => String(n).padStart(2, "0");
 	return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
 };
 const iso = (ts: number): string => new Date(ts * 1000).toISOString();
@@ -722,4 +728,57 @@ test("P4: pre-window attempt + in-window fix sums retained work < to, keeps over
 		writeFileSync(fixPath, fixKeep);
 		writeFileSync(ns2Path, ns2Keep);
 	}
+});
+// --- P1: execution timeline join (plan 20261213_0503) ---
+
+function tlNode(stem: string, repo: string, progress: { ts: number | null; text: string }[], parents: string[] = []): PlanNode {
+	return { stem, file: `${repo}/docs/plans/${stem}.md`, repo, parents, ambiguous: [], archived: false, closed: true, closedAt: null, progress };
+}
+
+test("P1 timeline: recorded joins only; equal stems in another repo, untimed progress and mention-only incidents stay unjoined", () => {
+	const repoA = "/tmp/tl-a";
+	const repoB = "/tmp/tl-b";
+	const S = "20261213_0503_feature";
+	const F = "20261214_0600_fix_feature";
+	const nodes = [
+		tlNode(S, repoA, [{ ts: 100, text: "- 2026-12-13 Main: started" }, { ts: null, text: "- still going" }]),
+		tlNode(F, repoA, [{ ts: 500, text: "- 2026-12-14 Main: fix shipped" }], [S]),
+		tlNode(S, repoB, [{ ts: 120, text: "- other repo, same stem" }]),
+	];
+	const chain = chains(nodes, null).find(c => c.repo === repoA && c.stem === S)!;
+	const planPath = `${repoA}/docs/plans/${S}.md`;
+	const run = { ...fakeRun("w1", "sub", 3, [msg("user", 0, 110, "build it")]), plan: planPath, phase: "P1", launchStart: 100, startedAt: 100, model: "m-test" };
+	const scoreEvents = [{ type: "accept", agent: "w1", runId: "w1", launchStart: 100, plan: planPath, phase: "P1", ts: 300, commits: ["abc1234567890"], reviewedCommit: "abc1234567890", fixes: [`${repoA}/docs/plans/${F}.md`] }];
+	const inc = (id: string, summary: string, resolution: unknown, ts: number) => ({ id, fingerprint: id, source: "main" as const, kind: "bug", summary, evidence: "", ts, count: 1, lastSeen: ts, resolution, proposal: null });
+	const incidents = [
+		inc("I-FIX", "widget leaked", { type: "fixed", id: "I-FIX", plan: `${repoA}/docs/plans/${F}.md`, ts: 400 }, 350),
+		inc("I-MEN", `worry about ${S}`, null, 250),
+	] as never[];
+	const metricEvents: Ev[] = [
+		{ type: "ci", mr: "7", repo: repoA, stem: S, tries: 2, ts: 350 },
+		{ type: "ci", mr: "8", repo: repoA, tries: 1, ts: 360 },
+	];
+	const tl = chainTimeline(chain, nodes, { runs: [run], scoreEvents: scoreEvents as never[], metricEvents, incidents });
+	const bySource = (s: string) => tl.events.filter(e => e.source === s);
+	expect(tl.plans).toEqual([S, F]);
+	expect(tl.events.every(e => e.repo === repoA)).toBe(true);
+	expect(bySource("plan").map(e => e.stem)).toEqual([S, F]);
+	expect(bySource("progress").some(e => e.ts === null && e.label.includes("still going"))).toBe(true);
+	expect(tl.unknowns.some(u => u.includes("undated progress"))).toBe(true);
+	expect(bySource("run")[0]).toMatchObject({ model: "m-test", phase: "P1", ts: 110, confidence: "recorded" });
+	expect(bySource("review")[0]?.commits).toEqual(["abc1234567890"]);
+	expect(bySource("accept")[0]?.commits).toEqual(["abc1234567890"]);
+	expect(tl.events.some(e => e.source === "merge")).toBe(false);
+	expect(bySource("correction")[0]?.evidence).toEqual([F]);
+	expect(bySource("fix")[0]).toMatchObject({ ts: 400, outcome: "fixed", confidence: "recorded" });
+	expect(bySource("ci")[0]).toMatchObject({ ts: 350, confidence: "recorded" });
+	expect(tl.events.find(e => e.evidence.includes("I-MEN"))?.confidence).toBe("ambiguous");
+	expect(tl.unknowns.some(u => u.includes("no recorded plan link"))).toBe(true);
+});
+
+test("P1 timeline: loadPlans carries dated and undated progress entries", () => {
+	const alpha = loadPlans(CFG).find(p => p.stem === ALPHA)!;
+	expect(alpha.progress?.some(e => e.text.includes("alpha shipped") && e.ts !== null)).toBe(true);
+	const gamma = loadPlans(CFG).find(p => p.stem === GAMMA)!;
+	expect(gamma.progress).toEqual([{ ts: null, text: "- still going" }]);
 });
