@@ -174,6 +174,23 @@ test("Main: the queue inject is unchanged while no repo is touched", async () =>
 	expect(msg.content).not.toContain("Repo rules (");
 });
 
+test("Main: the queue summary is sent once per context, not on machine turns", async () => {
+	fresh();
+	const { emit } = adapter();
+	const queueOf = async (prompt: string) => {
+		const hit = (await emit("before_agent_start", { prompt }, mainCtx())).find(o => typeof o === "object" && o !== null && "message" in o);
+		return hit ? messageOf(hit).content : undefined;
+	};
+	expect(await queueOf("hi")).toContain("INDEX.md");
+	// A helper-done notice or stop nudge: no summary at all.
+	expect(await queueOf("main-guard: helper x (pane p1) is done")).toBeUndefined();
+	// The owner again, queue unchanged: one line.
+	expect(await queueOf("hi again")).toBe("Queue unchanged since the last summary.");
+	// After compaction the summary left the context: the whole list again.
+	await emit("session.compacting", {}, mainCtx());
+	expect(await queueOf("hi")).toContain("INDEX.md");
+});
+
 // --- P3: Main ---
 
 test("Main: first touch of a repo hands its rules over once, and again only after the file changes", async () => {

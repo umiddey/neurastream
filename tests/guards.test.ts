@@ -541,7 +541,7 @@ test("inject: the guard's own stop continuation keeps the idle streak (no endles
 	expect(owner.d.state).toEqual({ callsSinceStop: 0, idleStops: 0 });
 	const nudge = guardCli("inject", { prompt: "main-guard: the queue has 3 open items and no subagent is running to wake you.", agent: "main" });
 	expect(nudge.code).toBe(0);
-	expect(nudge.d.inject).toContain("main-guard: read");
+	expect(nudge.d.inject).not.toContain("main-guard: read"); // machine turns carry no queue summary
 	expect(nudge.d.state).toBeUndefined();
 });
 

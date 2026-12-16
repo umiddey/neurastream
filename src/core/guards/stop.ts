@@ -118,11 +118,15 @@ export function checkInject(e: InjectEvent, cfg: Config, runnerSession?: string 
 	const mayNote = ` Main may edit Status/WAITING/Waits on/False positive lines. Test before saying "cannot".`;
 	const editLimit = continuation ? "" : `\nautonomy: ${tier} — ${tierNote}${mayNote}${unlockNote}`;
 	const card = continuation ? "" : `\n${toolsCard(cfg, tier, open, runnerSession).join("\n")}`;
+	// A continuation (helper-done notice, stop nudge) carries no queue summary: Main already has it from
+	// the last owner prompt, and re-sending it every machine turn was ~37% of Main's context. Open
+	// incidents still show, since they block spawns.
+	if (continuation) return { allow: true, reason: "", inject: incidentText.trimStart() };
 	return {
 		allow: true,
 		reason: "",
 		inject: `${summary}\n(main-guard: read ${cfg.paths.queue_index}; the listed plans are summarised above; work the open plans, close finished ones with queue-close.)${editLimit}${card}${cancel}${incidentText}`,
-		...(continuation ? {} : { state: { callsSinceStop: 0, idleStops: 0 } }),
+		state: { callsSinceStop: 0, idleStops: 0 },
 	};
 }
 

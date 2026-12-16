@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.81
+
+### Added
+
+- Model capabilities: `neurastream spawn --category <plan|implement|fix|test|review|research|ops|other>` records the task type on the run; the agent-score board can filter by it, with denominators, first-pass success and eventual acceptance (#170).
+
+### Changed
+
+- Main's queue summary is sent only on owner messages, and only as one line ("Queue unchanged since the last summary.") when nothing changed since the last one; helper-done notices and stop nudges carry no summary. It used to repeat on every machine turn (~37% of Main's context) (#171).
+
 ## 0.3.80
 
 ### Added
