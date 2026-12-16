@@ -49,6 +49,7 @@ Every `watch.interval_min` (default 15), `watch` checks:
 2. Failed systemd user units matching `watch.units`.
 3. CI status for active-plan repos (`ci-red-main`, `ci-red-mr` past `watch.ci_red_hours`, M3 records for newly merged MRs, `ci-flaky` metrics).
 4. Gated incident detectors and per-release verdicts.
+5. Stalled workers: an active implementer's newest `watch.stall_window_calls` trace calls; `watch.stall_min_bad` consecutive failures/refusals/waste with no successful progress opens one `worker-stall` incident naming counts and one recommendation (missing context, split the phase, diagnose, or reassign). A reassignment stall names the next eligible worker through the existing score, provider-out and provider-cap checks; when none is eligible the incident says `no eligible worker` and Main intervenes manually — there is no auto-retry or termination. Sustained progress or exit closes it.
 
 Each new problem opens one incident (posting at most `watch.max_posts_per_run`, default 3, plus a `+N more` line) and auto-closes on recovery. `main-start` opens a `watch:not-running` incident if the watcher itself stops beating for 3 intervals.
 

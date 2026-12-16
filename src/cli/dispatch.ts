@@ -7,6 +7,7 @@ import { helpDoc } from "../core/help.ts";
 import { watchOnce, systemUnitLister, watchDoctorLine, watchHealth, timerStaffedPlans } from "../core/watch.ts";
 import { runRecall } from "./recall.ts";
 import { defaultGather } from "../core/main-start.ts";
+import { activeWorkerStalls } from "../core/worker-intervention.ts";
 import { gatherReleaseTags } from "../core/results.ts";
 import { nowSec } from "../core/clock.ts";
 import { postReply } from "../core/notify.ts";
@@ -286,6 +287,7 @@ export async function run(cmd: string, args: string[]): Promise<number> {
 					now: nowSec,
 					listUnits: systemUnitLister,
 					gather: defaultGather(cfg, getAdapter(cfg)),
+					stalls: () => activeWorkerStalls(cfg, getAdapter(cfg).runSource(cfg), getAdapter(cfg).scoreTraces(cfg)),
 					// P11: the self repo's tags and the session source feed the release verdict; no tags — no verdicts.
 					source: getAdapter(cfg).runSource(cfg),
 					tags: gatherReleaseTags(gitTop(import.meta.dir)?.repo ?? null).filter(t => t.ts > nowSec() - 7 * 86400),

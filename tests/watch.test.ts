@@ -18,6 +18,8 @@ import { releaseVerdicts, watchDoctorLine, watchHealth, watchOnce, watchUnitPath
 import type { CommandRunner } from "../src/core/mr-sweep.ts";
 import { registryTags, type ReleaseTag } from "../src/core/results.ts";
 import { appendMetric, readMetricEvents } from "../src/core/metrics.ts";
+import { nextEligibleWorker, type StallAdvice, type WorkerStall } from "../src/core/worker-intervention.ts";
+import { recordOut } from "../src/core/provider-state.ts";
 
 const DIRS: string[] = [];
 afterAll(() => { for (const d of DIRS) rmSync(d, { recursive: true, force: true }); });
@@ -156,6 +158,122 @@ test("a healthy system opens nothing", () => {
 	expect(report.closed).toHaveLength(0);
 	expect(report.detectors).toHaveLength(0);
 	expect(openIncidents(cfg)).toHaveLength(0);
+});
+
+function stallFixture(agent: string, attempt: string, advice: StallAdvice): WorkerStall {
+	return { agent, attempt, plan: "docs/plans/p.md", advice, calls: 40, cap: 100, remaining: 60, bad: 6, failures: 6, refusals: 0, byRule: { "repeat-read": 0, "repeat-fail": 5, "failed-edit": 0, "guard-repeat": 0, poll: 0 }, windowCalls: 40 };
+}
+function stallDeps(at: number, stalls: WorkerStall[]): WatchDeps {
+	return { ...deps(at), stalls: () => stalls };
+}
+
+test("worker stall (P2): one watch recommendation across repeated scans, cleared when progress returns", () => {
+	const cfg = tempCfg("stall");
+	healthy(cfg);
+	const stalls = [stallFixture("W1", "W1@1", "diagnostic-review")];
+	const first = watchOnce(cfg, stallDeps(nowSec(), stalls));
+	expect(first.opened).toHaveLength(1);
+	expect(first.opened[0]!.source).toBe("watch");
+	expect(first.opened[0]!.kind).toBe("worker-stall");
+	expect(first.opened[0]!.fingerprint).toBe("watch:worker-stall:W1@1");
+	expect(first.opened[0]!.summary).toContain("diagnostic-review");
+	expect(first.opened[0]!.summary).toContain("6 bad calls");
+	expect(first.opened[0]!.summary).toContain("diagnose the repeated failure");
+	const again = watchOnce(cfg, stallDeps(nowSec() + 60, stalls));
+	expect(again.opened).toHaveLength(0);
+	expect(again.deduped).toHaveLength(1);
+	expect(openIncidents(cfg)).toHaveLength(1);
+	expect(openIncidents(cfg)[0]!.count).toBe(2);
+	const cleared = watchOnce(cfg, stallDeps(nowSec() + 120, []));
+	expect(cleared.closed).toHaveLength(1);
+	expect(openIncidents(cfg)).toHaveLength(0);
+});
+
+test("worker stall (P2): a reused name's two attempts open two incidents", () => {
+	const cfg = tempCfg("stall-reused");
+	healthy(cfg);
+	const stalls = [stallFixture("W1", "W1@1", "missing-context"), stallFixture("W1", "W1@2", "too-broad")];
+	const report = watchOnce(cfg, stallDeps(nowSec(), stalls));
+	expect(report.opened).toHaveLength(2);
+	expect(new Set(openIncidents(cfg).map(i => i.fingerprint)).size).toBe(2);
+});
+
+test("worker stall (P2): two workers on one plan each get their own recommendation", () => {
+	const cfg = tempCfg("stall-two");
+	healthy(cfg);
+	const stalls = [stallFixture("W1", "W1@1", "reassignment"), stallFixture("W2", "W2@1", "missing-context")];
+	const report = watchOnce(cfg, stallDeps(nowSec(), stalls));
+	expect(report.opened).toHaveLength(2);
+	const byAgent = new Map(report.opened.map(i => [i.summary.split(" ")[0], i.summary]));
+	expect(byAgent.get("W1")).toContain("reassign the phase");
+	expect(byAgent.get("W2")).toContain("missing context");
+});
+function handoffCfg(label: string): Config {
+	const cfg = tempCfg(label);
+	cfg.ledger.prefer = ["Busy1", "Free1", "Capped1"];
+	cfg.spawn.profiles = { Busy1: { provider: "p1", model: "p1/m1" }, Free1: { provider: "p2", model: "p2/m2" }, Capped1: { provider: "p3", model: "p3/m3" } };
+	mkdirSync(cfg.paths.queue_state, { recursive: true });
+	writeFileSync(join(cfg.paths.queue_state, "staffing.json"), JSON.stringify({ "docs/plans/p.md": { names: ["W1"], at: nowSec() } }));
+	return cfg;
+}
+function liveRun(id: string, model: string, at: number): Run {
+	return { ...mainRun(0, at), id, kind: "sub", model, status: "running", lastWriteAt: at };
+}
+
+test("handoff (P3): a busy provider is skipped and the free worker is offered", () => {
+	const cfg = handoffCfg("handoff-busy");
+	recordOut(cfg, "p1", nowSec() + 3600, "test");
+	const stall = stallFixture("W1", "W1@1", "reassignment");
+	const out = nextEligibleWorker(cfg, stall, { runs: [], now: nowSec(), current: [stall] });
+	expect(out.agent).toBe("Free1");
+	expect(out.text).toContain("next eligible: Free1");
+});
+
+test("handoff (P3): a provider at its ledger cap is skipped", () => {
+	const cfg = handoffCfg("handoff-cap");
+	recordOut(cfg, "p1", nowSec() + 3600, "test");
+	const now = nowSec();
+	const runs = [liveRun("Free1", "p2/m2", now), liveRun("Free1b", "p2/other", now)];
+	const stall = stallFixture("W1", "W1@1", "reassignment");
+	const out = nextEligibleWorker(cfg, stall, { runs, now, current: [stall] });
+	expect(out.agent).toBe("Capped1");
+});
+test("handoff (P3): a worker recovering before action gets no offer", () => {
+	const cfg = handoffCfg("handoff-recovered");
+	const stall = stallFixture("W1", "W1@1", "reassignment");
+	const out = nextEligibleWorker(cfg, stall, { runs: [], now: nowSec(), current: [] });
+	expect(out.agent).toBeNull();
+	expect(out.text).toContain("recovered or exited");
+});
+
+test("handoff (P3): no eligible worker reads the manual fallback", () => {
+	const cfg = handoffCfg("handoff-none");
+	recordOut(cfg, "p1", nowSec() + 3600, "test");
+	recordOut(cfg, "p2", nowSec() + 3600, "test");
+	recordOut(cfg, "p3", nowSec() + 3600, "test");
+	const stall = stallFixture("W1", "W1@1", "reassignment");
+	const out = nextEligibleWorker(cfg, stall, { runs: [], now: nowSec(), current: [stall] });
+	expect(out.agent).toBeNull();
+	expect(out.text).toContain("no eligible worker");
+	expect(out.text).toContain("Main intervenes manually");
+});
+
+test("handoff (P3): the score ranking orders reachable candidates when available", () => {
+	const cfg = handoffCfg("handoff-ranked");
+	const stall = stallFixture("W1", "W1@1", "reassignment");
+	const out = nextEligibleWorker(cfg, stall, { runs: [], now: nowSec(), ranked: ["p3/m3", "p2/m2"], current: [stall] });
+	expect(out.agent).toBe("Capped1");
+});
+
+test("handoff (P3): watch names the next eligible worker on a reassignment stall", () => {
+	const cfg = handoffCfg("handoff-watch");
+	healthy(cfg);
+	recordOut(cfg, "p1", nowSec() + 3600, "test");
+	const stall = stallFixture("W1", "W1@1", "reassignment");
+	const wdeps: WatchDeps = { ...stallDeps(nowSec(), [stall]), source: vsrc([]) };
+	const report = watchOnce(cfg, wdeps);
+	expect(report.opened).toHaveLength(1);
+	expect(report.opened[0]!.summary).toContain("next eligible: Free1");
 });
 
 // P4 (plan 20261027_1430): the doctor line. Not installed and never beaten: `watch: off, last run

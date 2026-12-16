@@ -16,8 +16,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Glob } from "bun";
 import type { Config } from "./config.ts";
-import type { RunSource } from "./adapter.ts";
-import { readEvents } from "./agent-score.ts";
+import type { Run, RunSource } from "./adapter.ts";
+import { rankedWorkerModels, readEvents } from "./agent-score.ts";
 import { strftime } from "./clock.ts";
 import { readBeats, type Heartbeat } from "./heartbeat.ts";
 import { runDetectorsGated, suppressedByLevel, type GatedInputs } from "./incident-detectors.ts";
@@ -34,6 +34,7 @@ import type { CommandRunner } from "./mr-sweep.ts";
 import type { ReleaseTag } from "./results.ts";
 import { levelFor, readLevels, writeLevels, type Level, type RuleLevels } from "./rule-levels.ts";
 import { decideStep, nextBar, scoreGuards, scoreKinds, TUNER } from "./rule-tuning.ts";
+import { nextEligibleWorker, type StallAdvice, type WorkerStall } from "./worker-intervention.ts";
 
 /** One failed user unit, as the lister reports it. */
 export interface FailedUnit {
@@ -239,6 +240,8 @@ export interface WatchDeps {
 	listUnits: UnitLister;
 	/** Expensive detector inputs; the same gather mainDetectors uses (src/core/main-start.ts). */
 	gather: () => GatedInputs;
+	/** Stalled active implementers for this pass (worker-intervention P1); absent reads as none. */
+	stalls?: () => WorkerStall[];
 	/** The chat notifier, e.g. a fire-and-forget postReply — injected so tests never post for
 	 *  real. Called at most watch.max_posts_per_run times per run plus one overflow line, and
 	 *  only when a notify provider is configured. It may return a promise (the digest awaits
@@ -340,6 +343,33 @@ function beatProblems(cfg: Config, beats: Record<string, Heartbeat>, now: number
 	return out;
 }
 
+/** The one recommendation text per advice kind (P2): what Main should do, with no raw tool content. */
+function stallAdviceText(advice: StallAdvice): string {
+	if (advice === "missing-context") return "give it the missing context or files, then let it continue";
+	if (advice === "too-broad") return "split the phase smaller or point it at the exact files";
+	if (advice === "diagnostic-review") return "stop and diagnose the repeated failure before more calls";
+	return "reassign the phase to another worker";
+}
+
+/** (d) stalled workers (worker-intervention P1/P2): one watch problem per stalled attempt; absent from a later pass (progress or exit) closes it via recovery. Counts only, never raw tool content. */
+function stallProblems(stalls: WorkerStall[], now: number, handoff: (s: WorkerStall) => string): WatchProblem[] {
+	const at = new Date(now * 1000).toISOString();
+	return stalls.map(s => {
+		const counts = `${s.bad} bad calls in last ${s.windowCalls}, ${s.failures} failures, ${s.refusals} refusals, ${s.calls}/${s.cap} calls (${s.remaining} left)`;
+		const advice = `${s.advice}: ${stallAdviceText(s.advice)}`;
+		const extra = handoff(s);
+		return {
+			fingerprint: `watch:worker-stall:${s.attempt}`,
+			kind: "worker-stall",
+			job: s.agent,
+			at,
+			line: `${counts}; ${advice}${extra ? `; ${extra}` : ""}`,
+			summary: `${s.agent} stalled (${s.advice}): ${counts} — ${stallAdviceText(s.advice)}${extra ? `; ${extra}` : ""}`,
+			evidence: `${counts}; ${advice}${extra ? `; ${extra}` : ""}; attempt ${s.attempt}${s.plan ? `; plan ${s.plan}` : ""}`,
+		};
+	});
+}
+
 /** (c) failed units from the injected lister, filtered by the watch.units globs. */
 function unitProblems(cfg: Config, listUnits: UnitLister, now: number): WatchProblem[] {
 	const globs = cfg.watch.units.map(p => new Glob(p));
@@ -368,7 +398,13 @@ export function watchOnce(cfg: Config, deps: WatchDeps): WatchReport {
 	for (const s of ci.skipped) log(cfg.paths.guard_log, `ci: skipped ${s}`);
 	if (ci.recorded) log(cfg.paths.guard_log, `ci: recorded M3 for ${ci.recorded} merged MR(s)`);
 	if (ci.flaky) log(cfg.paths.guard_log, `ci: recorded ${ci.flaky} flaky commit(s)`);
-	const problems = [...beatProblems(cfg, readBeats(cfg), now), ...unitProblems(cfg, deps.listUnits, now), ...ci.problems];
+	const stalls = deps.stalls?.() ?? [];
+	let stallRuns: Run[] = [];
+	try { stallRuns = deps.source ? deps.source.listRuns(now - 172800) : []; } catch { stallRuns = []; }
+	let ranked: string[] | undefined;
+	try { ranked = deps.source ? rankedWorkerModels(cfg, deps.source) : undefined; } catch { ranked = undefined; }
+	const handoff = (s: WorkerStall): string => s.advice === "reassignment" ? nextEligibleWorker(cfg, s, { runs: stallRuns, now, ranked, current: stalls }).text : "";
+	const problems = [...beatProblems(cfg, readBeats(cfg), now), ...unitProblems(cfg, deps.listUnits, now), ...stallProblems(stalls, now, handoff), ...ci.problems];
 	// A ci-red-mr a staffed plan held back is still red: it stays open, it is not dismissed as recovered.
 	const current = new Set([...problems.map(p => p.fingerprint), ...ci.held]);
 
