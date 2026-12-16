@@ -5,6 +5,7 @@ import { nowSec } from "./clock.ts";
 import type { Config } from "./config.ts";
 import { isObj } from "./pyjson.ts";
 import { outUntil } from "./provider-state.ts";
+import { log } from "./guards/state.ts";
 
 export interface FreeModel {
 	id: string;
@@ -83,6 +84,32 @@ export async function fetchFreeModels(url: string, fetchFn: CatalogFetch = fetch
 		return parseFreeModels(payload, today);
 	} catch { return null; }
 }
+/** Daily refresh is best effort; failed fetches never destroy usable historical expiry data. */
+export async function refreshFreeModelsCache(cfg: Config, fetchFn: CatalogFetch = fetch, now = nowSec()): Promise<FreeCache | null> {
+	const cache = readFreeCache(cfg);
+	if (freeFallbackProblem(cfg, now) !== null) return cache;
+	const { provider, url } = cfg.free_fallback;
+	const today = utcDate(now);
+	if (cache?.provider === provider && cache.fetched_at <= now && utcDate(cache.fetched_at) === today) return cache;
+	const models = await fetchFreeModels(url, fetchFn, today);
+	if (models === null) {
+		log(cfg.paths.guard_log, "free-models: daily catalog refresh failed; keeping old cache");
+		return cache;
+	}
+	const next = { fetched_at: now, provider, models };
+	writeFreeCache(cfg, next);
+	return next;
+}
+
+/** Expired since fetch is still actionable even when the refresh failed and the cache is stale. */
+export function freeExpiryLine(cache: FreeCache | null, warnDays: number, now = nowSec()): string | null {
+	if (!cache || cache.fetched_at > now) return null;
+	const today = utcDate(now);
+	const fetched = utcDate(cache.fetched_at);
+	const expiring = cache.models.filter(m => m.expiresOn !== null && m.expiresOn >= fetched && daysUntil(m.expiresOn, today) <= warnDays);
+	return expiring.length ? `free-model expiry (${cache.provider}, fetched ${fetched}): ${expiring.map(m => `${m.id} ${m.expiresOn! < today ? "expired" : "expires"} ${m.expiresOn}`).join("; ")}` : null;
+}
+
 export interface FreeCandidate extends FreeModel {
 	tier: "proven" | "tried" | "unproven";
 	tokens: number;

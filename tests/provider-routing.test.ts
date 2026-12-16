@@ -13,6 +13,7 @@ import { buildContinuitySnapshot, buildSessionStartContext } from "../src/adapte
 import { runConfigKeys } from "../src/cli/config-set.ts";
 import { runSpawn } from "../src/cli/spawn.ts";
 import { strftime } from "../src/core/clock.ts";
+import { utcDate, writeFreeCache } from "../src/core/free-models.ts";
 import { ConfigError, configFile, loadConfig, type Config } from "../src/core/config.ts";
 import { checkSpawn, preferProblem, providerOutProblem, spawnProblem, taskLaunch } from "../src/core/guards.ts";
 import { agentProvider, outUntil, providersLine, quotaAdvisories, reachableAgentsLine, readOut, recordOut, resetEpochFromText } from "../src/core/provider-state.ts";
@@ -374,6 +375,36 @@ test("providerOutProblem blocks out-provider spawns in checkSpawn and taskLaunch
 		"main",
 	);
 	expect(geminiTask).toBeNull();
+});
+
+test("out-provider guard offers at most three unranked cached free models only without reachable alternatives", () => {
+	const sb = createRoutingSandbox("free-cache-guard");
+	sb.cfg.free_fallback = { ...sb.cfg.free_fallback, enabled: true, provider: "openrouter" };
+	const cache = { provider: "openrouter", fetched_at: NOW, models: ["one", "two", "three", "four"].map(id => ({ id: `vendor/${id}`, contextLength: 1000, expiresOn: utcDate(NOW) })) };
+	writeFreeCache(sb.cfg, cache);
+	recordOut(sb.cfg, "anthropic", NOW + 3600, "out", NOW);
+	expect(providerOutProblem("haiku", "", sb.cfg, NOW)).not.toContain("Free models");
+	recordOut(sb.cfg, "google-antigravity", NOW + 3600, "out", NOW);
+	recordOut(sb.cfg, "zai", NOW + 3600, "out", NOW);
+	const problem = providerOutProblem("haiku", "", sb.cfg, NOW);
+	expect(problem).toContain("Free models (unranked): vendor/one");
+	expect(problem).toContain(`expires ${utcDate(NOW)}`);
+	expect(problem).toContain("vendor/three");
+	expect(problem).not.toContain("vendor/four");
+	expect(problem).toContain("neurastream free-models --role implementer");
+	expect(problem).not.toContain("suggested:");
+	writeFreeCache(sb.cfg, { ...cache, fetched_at: NOW - 48 * 3600 });
+	expect(providerOutProblem("haiku", "", sb.cfg, NOW)).not.toContain("Free models");
+	writeFreeCache(sb.cfg, { ...cache, provider: "other" });
+	expect(providerOutProblem("haiku", "", sb.cfg, NOW)).not.toContain("Free models");
+	writeFreeCache(sb.cfg, cache);
+	recordOut(sb.cfg, "openrouter", NOW + 3600, "spent", NOW, true);
+	const blocked = providerOutProblem("haiku", "", sb.cfg, NOW);
+	expect(blocked).not.toContain("Free models (unranked)");
+	expect(blocked).toContain("free models are blocked too");
+	sb.cfg.free_fallback.enabled = false;
+	expect(providerOutProblem("haiku", "", sb.cfg, NOW)).not.toContain("free-models");
+	expect(providerOutProblem("haiku", "Pick note: explicit retry", sb.cfg, NOW)).toBeNull();
 });
 
 test("buildContinuitySnapshot and agy SessionStart inject providers and reachable agents even when panes/runs/turns are empty", () => {

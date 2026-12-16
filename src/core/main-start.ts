@@ -18,6 +18,7 @@ import { WIP_EVIDENCE_ENV } from "./main-health.ts";
 import { mrSweep } from "./mr-sweep.ts";
 import { watchHealth } from "./watch.ts";
 import { wipAlerts } from "./wip-alerts.ts";
+import { freeExpiryLine, refreshFreeModelsCache } from "./free-models.ts";
 
 function bin(name: string, cfg: Config): string {
 	return join(cfg.paths.home, ".local/bin", name);
@@ -207,6 +208,16 @@ export async function mainStartText(args: string[], cfg: Config, opts: { inherit
 	if (deps.providers !== undefined) syncHarnessOut(cfg, deps.providers);
 	const providers = providersLine(cfg);
 	if (providers) say(providers);
+	if (cfg.free_fallback.enabled && (cfg.ledger.providers.includes(cfg.free_fallback.provider)
+		|| Object.values(cfg.spawn.profiles).some(p => p.provider === cfg.free_fallback.provider))) {
+		try {
+			const cache = await refreshFreeModelsCache(cfg);
+			const line = cache?.provider === cfg.free_fallback.provider ? freeExpiryLine(cache, cfg.free_fallback.warn_days) : null;
+			if (line) say(line);
+		} catch (err) {
+			logGuard(cfg.paths.guard_log, `free-models refresh failed: ${err instanceof Error ? err.message : String(err)}`);
+		}
+	}
 	if (deps.providers !== undefined) {
 		for (const line of harnessProviderLines(cfg, deps.providers)) say(line);
 	}

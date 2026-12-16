@@ -6,7 +6,7 @@ import { loadConfig, type Config } from "../src/core/config.ts";
 import type { Run, RunSource } from "../src/core/adapter.ts";
 import { runFreeModels } from "../src/cli/free-models.ts";
 import { recordOut } from "../src/core/provider-state.ts";
-import { daysUntil, fetchFreeModels, freshFreeCache, parseFreeModels, rankFreeCandidates, readFreeCache, writeFreeCache, type FreeModel } from "../src/core/free-models.ts";
+import { daysUntil, fetchFreeModels, freeExpiryLine, freshFreeCache, parseFreeModels, rankFreeCandidates, readFreeCache, refreshFreeModelsCache, writeFreeCache, type FreeModel } from "../src/core/free-models.ts";
 
 const HOME = mkdtempSync("/tmp/neurastream-home-free-models-");
 const TODAY = "2026-12-16";
@@ -151,6 +151,41 @@ test("CLI joins score events and tokens, prints exact quoted commands and never 
 	delete config.spawn.profiles["vendor-model-free"];
 	expect((await captureCli(["--role", "planner"], config, source)).text).toContain("proven local planner evidence");
 });
+test("daily refresh skips today's cache, refreshes once, retains old data and logs failure", async () => {
+	const config = cliConfig("daily");
+	const old = { provider: "router", fetched_at: NOW - 86400, models: [model("v/old", TODAY)] };
+	writeFreeCache(config, old);
+	expect(await refreshFreeModelsCache(config, failedFetch, NOW)).toEqual(old);
+	expect(readFreeCache(config)).toEqual(old);
+	expect(readFileSync(config.paths.guard_log, "utf8")).toContain("daily catalog refresh failed");
+	let calls = 0;
+	const fetchFn = async () => { calls++; return Response.json({ data: [catalog()] }); };
+	const fresh = await refreshFreeModelsCache(config, fetchFn, NOW);
+	expect(fresh?.models).toEqual([model("vendor/model:free")]);
+	expect(await refreshFreeModelsCache(config, fetchFn, NOW + 1)).toEqual(fresh);
+	expect(calls).toBe(1);
+	recordOut(config, "router", NOW + 2 * 86400, "out", NOW);
+	expect(await refreshFreeModelsCache(config, fetchFn, NOW + 86400)).toEqual(fresh);
+	expect(calls).toBe(1);
+	config.free_fallback.enabled = false;
+	expect(await refreshFreeModelsCache(config, fetchFn, NOW + 86400)).toEqual(fresh);
+	expect(calls).toBe(1);
+});
+test("expiry line warns at boundary, on expiry day, and expired since fetch, not before fetch", () => {
+	const cache = { provider: "router", fetched_at: NOW - 86400, models: [model("v/today", TODAY), model("v/soon", "2026-12-23"), model("v/later", "2026-12-24"), model("v/expired", "2026-12-15"), model("v/pre-fetch", "2026-12-14"), model("v/no-expiry")] };
+	const line = freeExpiryLine(cache, 7, NOW);
+	expect(line).toContain("fetched 2026-12-15");
+	expect(line).toContain("v/today expires 2026-12-16");
+	expect(line).toContain("v/soon expires 2026-12-23");
+	expect(line).toContain("v/expired expired 2026-12-15");
+	expect(line).not.toContain("v/later");
+	expect(line).not.toContain("v/pre-fetch");
+	expect(line).not.toContain("v/no-expiry");
+	expect(freeExpiryLine({ ...cache, models: [model("v/later", "2026-12-24")] }, 7, NOW)).toBeNull();
+	expect(freeExpiryLine(null, 7, NOW)).toBeNull();
+	expect(freeExpiryLine({ ...cache, fetched_at: NOW + 1 }, 7, NOW)).toBeNull();
+});
+
 test("fallback config rejects invalid slugs, days and unsafe URLs", () => {
 	for (const yaml of ["provider: Bad/slug", "warn_days: -1", "warn_days: 1.5", "url: http://example.test", "url: https://user:pass@example.test", 'enabled: "true"']) {
 		const file = join(HOME, "invalid.yml");
