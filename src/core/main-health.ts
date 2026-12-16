@@ -4,10 +4,18 @@ import type { RunSource } from "./adapter.ts";
 import { pyFixed } from "./pyfmt.ts";
 import { cmd } from "./proc.ts";
 
+/** Private child-only marker main-start sets so this helper can report nested WIP evidence
+ *  (ok / over-limit / unknown) on stdout; existing code cannot do this without changing
+ *  standalone main-health output or exit. Consumed (deleted) before the nested wip-check runs. */
+export const WIP_EVIDENCE_ENV = "NEURASTREAM_WIP_EVIDENCE";
+
 export function mainHealth(args: string[], cfg: Config, source: RunSource): number {
+	const wantEvidence = process.env[WIP_EVIDENCE_ENV] === "1";
+	if (wantEvidence) delete process.env[WIP_EVIDENCE_ENV];
 	const sess = source.mainSession(args[0]);
 	if (!sess) {
 		process.stderr.write("no main session\n");
+		if (wantEvidence) process.stdout.write("wip-evidence: unknown no main session\n");
 		return 1;
 	}
 	process.stdout.write(`session: ${basename(sess.file)}\n`);
@@ -27,5 +35,12 @@ export function mainHealth(args: string[], cfg: Config, source: RunSource): numb
 	const summary = wip.stdout.split("\n").filter(l => l.startsWith("UNLANDED") || l.startsWith("DIRTY"));
 	const joined = summary.join("; ").slice(0, 200);
 	process.stdout.write(`open work: ${joined || "wip-check gave no summary"}\n`);
+	if (wantEvidence) {
+		const overLimit = wip.stdout.split("\n").some(l => l.startsWith("WIP OVER LIMIT"));
+		const hasSummary = wip.stdout.split("\n").some(l => l.startsWith("UNLANDED")) && wip.stdout.split("\n").some(l => l.startsWith("DIRTY"));
+		if (overLimit) process.stdout.write("wip-evidence: over-limit WIP OVER LIMIT\n");
+		else if (wip.code === 0 && hasSummary) process.stdout.write("wip-evidence: ok\n");
+		else process.stdout.write(`wip-evidence: unknown ${wip.code !== 0 ? `wip-check exited ${wip.code}` : "wip-check gave no valid summary"}\n`);
+	}
 	return 0;
 }
