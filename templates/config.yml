@@ -245,6 +245,9 @@ watch:                       # the watcher (src/core/watch.ts): heartbeats, fail
   routine_window_min: 60   # minutes of the rolling routine-post window
   digest_time: "08:00"   # daily digest "HH:MM"; first watch pass at/after it sends once
   digest_tz: "UTC"   # IANA timezone for digest_time (e.g. "Europe/London"); set to the owner's zone
+  stall_window_calls: 40  # worker-stall watch: newest calls of a running implementer assessed per pass
+  stall_min_bad: 6        # consecutive failed/refused/wasted calls ending that window that mean stalled
+  stall_near_cap: 10      # calls left at/below which a stall reads as reassignment, not a nudge
 
 tuning:                      # the tuner steps existing rules down and back up (src/core/rule-tuning.ts)
   enabled: true              # the daily step runs

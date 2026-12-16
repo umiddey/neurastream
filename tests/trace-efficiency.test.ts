@@ -12,6 +12,7 @@ import { spawnSync } from "node:child_process";
 import type { TraceEvent } from "../src/core/adapter.ts";
 import { ConfigError, loadConfig } from "../src/core/config.ts";
 import { efficiencyRules, runEfficiency, type EfficiencyRules } from "../src/core/trace-efficiency.ts";
+import { assessWorkerStall } from "../src/core/worker-intervention.ts";
 import { runTraces } from "../src/cli/traces.ts";
 
 function rules(over: Partial<EfficiencyRules> = {}): EfficiencyRules {
@@ -574,5 +575,34 @@ describe("agent-score records waste on scored events", () => {
 		const r = scoreRun(h, ["board", "--days", "3"]);
 		expect(r.code).toBe(1);
 		expect(r.stderr).toContain("waste_weight");
+	});
+});
+const stallTh = { windowCalls: 40, minBad: 6, nearCapRemaining: 10 };
+const stallInp = (events: TraceEvent[] | null, calls = 40, cap = 100) => ({ agent: "W1", attempt: "W1@1", calls, cap, events });
+const failPair = () => [call("bash", { command: "bun test" }), result("bash", { isError: true, text: "exit 1" })];
+const stallFails = (n: number) => Array.from({ length: n }, failPair).flat();
+const okEditPair = () => [call("edit", { path: "src/x.ts" }), result("edit")];
+
+describe("worker stall assessment (plan 20261213_0103 P1)", () => {
+	test("sustained loop: six straight failures stall with failure counts", () => {
+		const s = assessWorkerStall(stallInp(stallFails(6)), rules(), stallTh);
+		expect(s?.bad).toBe(6);
+		expect(s?.failures).toBe(6);
+		expect(s?.advice).toBe("diagnostic-review");
+	});
+	test("successful recovery clears the stall", () => {
+		expect(assessWorkerStall(stallInp([...stallFails(6), ...Array.from({ length: 6 }, okEditPair).flat()]), rules(), stallTh)).toBeNull();
+	});
+	test("intermittent errors separated by successful calls do not stall", () => {
+		const alt = Array.from({ length: 4 }, () => [...failPair(), call("read", readArgs), result("read")]).flat();
+		expect(assessWorkerStall(stallInp([...alt, ...failPair()]), rules(), stallTh)).toBeNull();
+	});
+	test("ordinary polling is not a stall", () => {
+		const polls = Array.from({ length: 8 }, () => [call("bash", { command: "sleep 5" }), result("bash")]).flat();
+		expect(assessWorkerStall(stallInp(polls), rules(), stallTh)).toBeNull();
+	});
+	test("missing trace reads as unknown, never stalled", () => {
+		expect(assessWorkerStall(stallInp(null), rules(), stallTh)).toBeNull();
+		expect(assessWorkerStall(stallInp([]), rules(), stallTh)).toBeNull();
 	});
 });

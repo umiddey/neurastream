@@ -270,6 +270,12 @@ export interface Config {
 		/** Daily digest time "HH:MM" in digest_tz; first watch pass at/after it sends once. */
 		digest_time: string;
 		digest_tz: string;
+		/** Worker-stall watch (src/core/worker-intervention.ts): only this many newest calls of a running implementer are assessed per watch pass. */
+		stall_window_calls: number;
+		/** Consecutive bad calls (failures/refusals/non-poll waste) ending that window that mean the worker is stalled. */
+		stall_min_bad: number;
+		/** Calls left in the worker's budget at or below which a stall reads as reassignment, not a nudge. */
+		stall_near_cap: number;
 	};
 	/** Self-pruning (plan 20261110_1746): the tuner steps existing rules down and back up. */
 	tuning: {
@@ -855,6 +861,15 @@ function check(cfg: Config): void {
 	if (!Number.isInteger(cfg.watch.routine_window_min) || !(cfg.watch.routine_window_min >= 1)) throw new ConfigError("watch.routine_window_min must be an integer >= 1");
 	if (typeof cfg.watch.digest_time !== "string" || !/^([01]\d|2[0-3]):[0-5]\d$/.test(cfg.watch.digest_time)) throw new ConfigError("watch.digest_time must be HH:MM 00:00-23:59");
 	try { Intl.DateTimeFormat("en-US", { timeZone: cfg.watch.digest_tz }).resolvedOptions(); } catch { throw new ConfigError("watch.digest_tz must be an IANA timezone name"); } 
+	if (!Number.isInteger(cfg.watch.stall_window_calls) || 1 > cfg.watch.stall_window_calls) {
+		throw new ConfigError("watch.stall_window_calls must be an integer >= 1");
+	}
+	if (!Number.isInteger(cfg.watch.stall_min_bad) || 1 > cfg.watch.stall_min_bad) {
+		throw new ConfigError("watch.stall_min_bad must be an integer >= 1");
+	}
+	if (!Number.isInteger(cfg.watch.stall_near_cap) || 1 > cfg.watch.stall_near_cap) {
+		throw new ConfigError("watch.stall_near_cap must be an integer >= 1");
+	}
 	if (typeof cfg.tuning.enabled !== "boolean") throw new ConfigError("tuning.enabled must be a boolean");
 	if (!Number.isInteger(cfg.tuning.min_fires) || cfg.tuning.min_fires < 1) {
 		throw new ConfigError("tuning.min_fires must be an integer >= 1");
