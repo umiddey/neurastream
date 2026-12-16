@@ -279,7 +279,7 @@ export async function run(cmd: string, args: string[]): Promise<number> {
 			const cfg = loadConfig();
 			// main.ts calls process.exit right after run() returns, so every post is awaited
 			// before the exit; a failed provider lands in guard.log, never crashes the watcher.
-			const sends: Promise<void>[] = [];
+			const sends = [] as unknown[];
 			const code = withHeartbeat(cfg, "watch", () => {
 				const report = watchOnce(cfg, {
 					now: nowSec,
@@ -289,11 +289,14 @@ export async function run(cmd: string, args: string[]): Promise<number> {
 					source: getAdapter(cfg).runSource(cfg),
 					tags: gatherReleaseTags(gitTop(import.meta.dir)?.repo ?? null).filter(t => t.ts > nowSec() - 7 * 86400),
 					notify: text => {
-						sends.push(
-							postReply(text, cfg).then(rs => {
-								for (const r of rs) if (!r.posted) log(cfg.paths.guard_log, `watch notify failed [${r.provider}]: ${r.error}`);
-							}),
-						);
+						// The watch digest confirms delivery from these results (P3): a failed
+						// provider still lands in guard.log, and the promise resolves with them.
+						const sent = postReply(text, cfg).then(rs => {
+							for (const r of rs) if (!r.posted) log(cfg.paths.guard_log, `watch notify failed [${r.provider}]: ${r.error}`);
+							return rs;
+						});
+						sends.push(sent);
+						return sent;
 					},
 					runner: defaultRunner,
 					plans: () => activePlans(cfg.paths),

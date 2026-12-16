@@ -25,6 +25,7 @@ import { log, readStaffingEntries } from "./guards.ts";
 import { appendMetric, inWindow, readBlocks, readMetricEvents, reasonKey, windows, type Window } from "./metrics.ts";
 import { notifyProviders, waitingOwnerMessages } from "./notify.ts";
 import { addIncident, dismissIncident, openIncidents, readIncidents, type IncidentView } from "./incidents.ts";
+import { tryLock } from "./file-lock.ts";
 import { m7, rowsOf, silentFailures, snap } from "./report.ts";
 import { loadKnownSecrets, redactSecrets } from "./secret-redact.ts";
 import { ciScan } from "./ci.ts";
@@ -65,6 +66,9 @@ export interface AttentionReport {
 	/** Grouped reasons this pass (plan 20261213_0502 P2/P3): common-link groups with every
 	 *  incident id, exposed for the 5A UI without new storage. Empty when the budget is off. */
 	groups: { key: string; ids: string[]; reason: string }[];
+	/** Digest outcome this pass (P3): off, none, not-due, locked, queued (handed off, not yet
+	 *  confirmed), or failed. Confirmation lands later as an attention-digest-sent metric. */
+	digest: string;
 }
 /** Per-pass shared attention budget (P2): watch, rule and release notices charge it once per post. */
 export interface AttentionBudget {
@@ -84,6 +88,117 @@ export function budgetedNotify(cfg: Config, send: (text: string) => void, budget
 		budget.charged++;
 		send(clean);
 	};
+}
+/** Lock file serializing digest sends across overlapping watch ticks (P3). */
+export function digestLockPath(cfg: Config): string {
+	return join(cfg.paths.queue_state, "watch-digest.lock");
+}
+/** Pending incidents grouped by their common link (P3): the same grouped reasons 5A reads. */
+export function groupAttentionIncidents(views: IncidentView[]): { key: string; ids: string[]; reason: string }[] {
+	const out: { key: string; ids: string[]; reason: string }[] = [];
+	for (const v of views) {
+		const key = v.group ?? v.fingerprint;
+		const g = out.find(x => x.key === key);
+		if (g) g.ids.push(v.id); else out.push({ key, ids: [v.id], reason: classifyAttention(v.kind) });
+	}
+	return out;
+}
+function digestLocal(now: number, tz: string): { date: string; minutes: number } {
+	const parts = Intl.DateTimeFormat("en-US", { timeZone: tz, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }).formatToParts(new Date(now * 1000));
+	const get = (t: string): string => parts.find(p => p.type === t)?.value ?? "";
+	return { date: `${get("year")}-${get("month")}-${get("day")}`, minutes: (Number(get("hour")) % 24) * 60 + Number(get("minute")) };
+}
+/** The daily digest is due on the first pass at/after digest_time in digest_tz whose local
+ *  date has no confirmed attention-digest-sent metric. Missed days collapse into this one
+ *  digest (bounded catch-up); a clock moved back before the time is simply not due. */
+export function digestDue(cfg: Config, now: number): { due: boolean; date: string } {
+	const local = digestLocal(now, cfg.watch.digest_tz);
+	const hm = cfg.watch.digest_time.split(":");
+	const atOrAfter = local.minutes >= Number(hm[0] ?? 0) * 60 + Number(hm[1] ?? 0);
+	const sent = readMetricEvents(cfg).some(e => (e.type === "attention-digest-sent" ? e.date === local.date : false));
+	return { due: atOrAfter ? !sent : false, date: local.date };
+}
+/** One redacted digest of everything deferred since the last confirmed digest, sent through
+ *  the same notify seam. Queued is not confirmed: only a notifier promise resolving with
+ *  posted results (postReply shape) or true records attention-digest-sent; anything else is
+ *  retried on the next due pass. Overlapping ticks serialize on the digest file lock. */
+function maybeSendDigest(cfg: Config, notify: WatchDeps["notify"], now: number, hasProvider: boolean): string {
+	if (!cfg.watch.attention_enabled) return "off";
+	if (!hasProvider) return "none";
+	const due = digestDue(cfg, now);
+	if (!due.due) return "not-due";
+	const held = tryLock(digestLockPath(cfg));
+	if (!held) return "locked";
+	try {
+		const events = readMetricEvents(cfg);
+		const sentIds: string[] = [];
+		let lastSentTs = 0;
+		for (const e of events) {
+			if (e.type !== "attention-digest-sent") continue;
+			if (Number(e.ts) > lastSentTs) lastSentTs = Number(e.ts);
+			const ids = Array.isArray(e.incidents) ? e.incidents : [];
+			for (const id of ids) sentIds.push(String(id));
+		}
+		const views = readIncidents(cfg);
+		const pending: IncidentView[] = [];
+		const seenIds: string[] = [];
+		for (const e of events) {
+			if (e.type !== "attention-deferred") continue;
+			if (Number(e.ts) > lastSentTs) {
+				const id = String(e.incident ?? "");
+				const skip = id === "" ? true : (seenIds.includes(id) ? true : sentIds.includes(id));
+				if (!skip) {
+					seenIds.push(id);
+					const v = views.find(x => x.id === id);
+					if (v) { if (!v.resolution) pending.push(v); }
+				}
+			}
+		}
+		const notices = events.filter(e => e.type === "attention-deferred-notice").filter(e => Number(e.ts) > lastSentTs).map(e => String(e.text ?? ""));
+		if (pending.length === 0) { if (notices.length === 0) return "none"; }
+		const lines: string[] = [`📰 daily digest ${due.date} — attention budget`];
+		for (const g of groupAttentionIncidents(pending)) lines.push(`group ${g.key} [${g.reason}]: ${g.ids.join(", ")}`);
+		for (const v of pending) lines.push(`- ${v.id} [${v.kind}] ${v.summary}`);
+		for (const t of notices) lines.push(`- notice: ${t}`);
+		const joined = lines.join("\n");
+		const clean = cfg.secrets.redact ? redactSecrets(joined, loadKnownSecrets(cfg), cfg.secrets.extra_patterns).text : joined;
+		const ids = pending.map(v => v.id);
+		let out: unknown;
+		try {
+			out = notify(clean);
+		} catch (err) {
+			log(cfg.paths.guard_log, `watch digest failed for ${due.date}: ${err instanceof Error ? err.message : String(err)}`);
+			return "failed";
+		}
+		let thenable = false;
+		if (out) {
+			if (typeof out === "object" || typeof out === "function") {
+				if ("then" in out) thenable = typeof out.then === "function";
+			}
+		}
+		if (!thenable) {
+			log(cfg.paths.guard_log, `watch digest queued (unconfirmed) for ${due.date}: ${ids.length} incident(s)`);
+			return "queued";
+		}
+		Promise.resolve(out).then(
+			rs => {
+				const ok = rs === true ? true : (Array.isArray(rs) ? rs.every(r => {
+					if (typeof r === "object") {
+						if (r !== null) {
+							if ("posted" in r) return r.posted === true;
+						}
+					}
+					return false;
+				}) : false);
+				if (ok) appendMetric(cfg, { type: "attention-digest-sent", date: due.date, incidents: ids, ts: now });
+				else log(cfg.paths.guard_log, `watch digest unconfirmed for ${due.date}: provider did not confirm`);
+			},
+			() => log(cfg.paths.guard_log, `watch digest unconfirmed for ${due.date}: send rejected`),
+		);
+		return "queued";
+	} finally {
+		held.release();
+	}
 }
 
 /** The last error-looking line of a unit's user journal, or "" when none is readable. */
@@ -126,8 +241,9 @@ export interface WatchDeps {
 	gather: () => GatedInputs;
 	/** The chat notifier, e.g. a fire-and-forget postReply — injected so tests never post for
 	 *  real. Called at most watch.max_posts_per_run times per run plus one overflow line, and
-	 *  only when a notify provider is configured. */
-	notify: (text: string) => void;
+	 *  only when a notify provider is configured. It may return a promise (the digest awaits
+	 *  its posted results to confirm delivery); a plain void return reads as queued-only. */
+	notify: (text: string) => unknown;
 	/** The forge CLI runner the CI check uses (mr-sweep's CommandRunner), so tests never run glab or gh. */
 	runner: CommandRunner;
 	/** The active plans: the CI check reads their repos and the MRs they name. */
@@ -351,14 +467,14 @@ export function watchOnce(cfg: Config, deps: WatchDeps): WatchReport {
 						continue;
 					}
 					routinePosted++;
-					appendMetric(cfg, { type: "attention-routine-post", incident: arr[0].incident.id, incidents: arr.map(e => e.incident.id), group: key, ts: now });
+					appendMetric(cfg, { type: "attention-routine-post", incident: arr[0]?.incident.id ?? "", incidents: arr.map(e => e.incident.id), group: key, ts: now });
 				} else if (overBudget) {
 					overflowCount += arr.length;
 					continue;
 				}
 				budget.charged++;
 				const texts = arr.map(e => e.text);
-				sendRedacted(arr.length === 1 ? texts[0] : `⚠ grouped ${key} (${arr.length}):\n${texts.join("\n")}`);
+				sendRedacted(arr.length === 1 ? texts[0] ?? "" : `⚠ grouped ${key} (${arr.length}):\n${texts.join("\n")}`);
 			}
 			if (overflowCount > 0) sendRedacted(`+${overflowCount} more, see \`neurastream incident list --open\``);
 		}
@@ -393,7 +509,8 @@ export function watchOnce(cfg: Config, deps: WatchDeps): WatchReport {
 	}
 	if (ownerWaits > 0) log(cfg.paths.guard_log, `watch: M8 ${ownerWaits} owner wait(s) past notify.answer_within_min`);
 	counts.decision = ownerWaits;
-	return { opened, deduped, closed, detectors, ownerWaits, attention: { counts, deferred, recovered: closedIds, decisions: ownerWaits, groups: groupsReport } };
+	const digest = maybeSendDigest(cfg, deps.notify, now, hasProvider);
+	return { opened, deduped, closed, detectors, ownerWaits, attention: { counts, deferred, recovered: closedIds, decisions: ownerWaits, groups: groupsReport, digest } };
 }
 
 // ---- P4: the daily rule-tuning step (plan 20261110_1746): the levels move by the scores.

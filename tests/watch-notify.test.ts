@@ -13,10 +13,11 @@ import { loadConfig, type Config } from "../src/core/config.ts";
 import { beat, type Heartbeat } from "../src/core/heartbeat.ts";
 import type { GatedInputs } from "../src/core/incident-detectors.ts";
 import { addIncident, openIncidents, readIncidents } from "../src/core/incidents.ts";
-import { readMetricEvents } from "../src/core/metrics.ts";
+import { appendMetric, readMetricEvents } from "../src/core/metrics.ts";
+import { tryLock } from "../src/core/file-lock.ts";
 import { nowSec } from "../src/core/clock.ts";
 import { clearKnownSecretsCache } from "../src/core/secret-redact.ts";
-import { budgetedNotify, classifyAttention, watchOnce, type AttentionBudget, type FailedUnit, type WatchDeps } from "../src/core/watch.ts";
+import { budgetedNotify, classifyAttention, digestDue, digestLockPath, watchOnce, type AttentionBudget, type FailedUnit, type WatchDeps } from "../src/core/watch.ts";
 
 // The redaction marker spelled in parts (guards.test.ts holds the joined form): the joined
 // literal is the placeholder shape the placeholder guard refuses in every write but
@@ -132,7 +133,7 @@ test("no provider configured: no post, the incident still opens", () => {
 const ATTENTION_ZERO = `  attention_enabled: true
   routine_posts_per_window: 0
   routine_window_min: 60
-  digest_time: "08:00"
+  digest_time: "23:59"
   digest_tz: "UTC"
 `;
 function staleBeat(cfg: Config, name: string): void {
@@ -188,7 +189,7 @@ test("P1 budget one: first routine posts, second in the window defers", () => {
 });
 
 test("P1 config validation: bad digest time, timezone and routine counts refuse", () => {
-	expect(() => sandbox("att-badtime", true, undefined, ATTENTION_ZERO.replace('"08:00"', '"8am"'))).toThrow("watch.digest_time");
+	expect(() => sandbox("att-badtime", true, undefined, ATTENTION_ZERO.replace('"23:59"', '"8am"'))).toThrow("watch.digest_time");
 	expect(() => sandbox("att-badtz", true, undefined, ATTENTION_ZERO.replace('"UTC"', '"Nowhere/Special"'))).toThrow("watch.digest_tz");
 	expect(() => sandbox("att-badcount", true, undefined, ATTENTION_ZERO.replace("routine_posts_per_window: 0", "routine_posts_per_window: -1"))).toThrow("watch.routine_posts_per_window");
 });
@@ -280,6 +281,128 @@ test("P2 group link round-trips through the incident store", () => {
 	const { incident } = addIncident(cfg, { source: "watch", kind: "unit-failed", summary: "s", fingerprint: "watch:unit-failed:x.service", group: "watch:failed-units" });
 	expect(incident.group).toBe("watch:failed-units");
 	expect(readIncidents(cfg)[0]!.group).toBe("watch:failed-units");
+});
+
+const ATTENTION_DIGEST = ATTENTION_ZERO.replace('"23:59"', '"08:00"');
+const D0 = Date.parse("2026-10-31T07:00:00Z") / 1000;
+const D1 = Date.parse("2026-10-31T09:00:00Z") / 1000;
+const D2 = Date.parse("2026-10-31T10:00:00Z") / 1000;
+const flush = async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); };
+function staleAt(cfg: Config, name: string, at: string): void {
+	hbFile(cfg, { name, ok: true, detail: "", at });
+}
+function digestDeps(at: number, posts: string[], ok = true): WatchDeps {
+	return { ...deps(at, posts), notify: async text => { posts.push(text); return [{ provider: "discord", posted: ok, chunks: 1, error: ok ? "" : "fake fail" }]; } };
+}
+
+test("P3 confirmed: first due pass sends one digest and records it; later passes stay silent", async () => {
+	const cfg = sandbox("dig-confirmed", true, undefined, ATTENTION_DIGEST);
+	healthy(cfg);
+	staleAt(cfg, "wip-snapshot", "2026-10-29T07:00:00.000Z");
+	const posts: string[] = [];
+	const early = watchOnce(cfg, digestDeps(D0, posts));
+	expect(early.attention.deferred).toHaveLength(1);
+	expect(early.attention.digest).toBe("not-due");
+	expect(posts).toEqual([]);
+	const dueRun = watchOnce(cfg, digestDeps(D1, posts));
+	expect(dueRun.attention.digest).toBe("queued");
+	expect(posts).toHaveLength(1);
+	expect(posts[0]).toContain("daily digest 2026-10-31");
+	expect(posts[0]).toContain(`group watch:beat-stale:wip-snapshot [routine]: ${early.opened[0]!.id}`);
+	await flush();
+	expect(readMetricEvents(cfg).filter(e => e.type === "attention-digest-sent")).toHaveLength(1);
+	const again = watchOnce(cfg, digestDeps(D2, posts));
+	expect(again.attention.digest).toBe("not-due");
+	expect(posts).toHaveLength(1);
+});
+
+test("P3 queued is not confirmed: a sync notifier retries the digest next pass", () => {
+	const cfg = sandbox("dig-queued", true, undefined, ATTENTION_DIGEST);
+	healthy(cfg);
+	staleAt(cfg, "wip-snapshot", "2026-10-29T07:00:00.000Z");
+	const posts: string[] = [];
+	watchOnce(cfg, deps(D1, posts));
+	expect(posts).toHaveLength(1);
+	expect(readMetricEvents(cfg).filter(e => e.type === "attention-digest-sent")).toHaveLength(0);
+	watchOnce(cfg, deps(D2, posts));
+	expect(posts).toHaveLength(2);
+});
+
+test("P3 provider failure is unconfirmed and retries next pass", async () => {
+	const cfg = sandbox("dig-failed", true, undefined, ATTENTION_DIGEST);
+	healthy(cfg);
+	staleAt(cfg, "wip-snapshot", "2026-10-29T07:00:00.000Z");
+	const posts: string[] = [];
+	watchOnce(cfg, digestDeps(D1, posts, false));
+	await flush();
+	expect(readMetricEvents(cfg).filter(e => e.type === "attention-digest-sent")).toHaveLength(0);
+	watchOnce(cfg, digestDeps(D2, posts, false));
+	expect(posts).toHaveLength(2);
+});
+
+test("P3 overlapping tick: the digest lock skips the second sender", () => {
+	const cfg = sandbox("dig-locked", true, undefined, ATTENTION_DIGEST);
+	healthy(cfg);
+	staleAt(cfg, "wip-snapshot", "2026-10-29T07:00:00.000Z");
+	const posts: string[] = [];
+	watchOnce(cfg, deps(D0, posts));
+	const held = tryLock(digestLockPath(cfg));
+	expect(held).not.toBeNull();
+	const lockedRun = watchOnce(cfg, deps(D1, posts));
+	expect(lockedRun.attention.digest).toBe("locked");
+	expect(posts).toEqual([]);
+	held!.release();
+	watchOnce(cfg, deps(D2, posts));
+	expect(posts).toHaveLength(1);
+});
+
+test("P3 clock shift backwards before digest time is not due", () => {
+	const cfg = sandbox("dig-clock", true, undefined, ATTENTION_DIGEST);
+	healthy(cfg);
+	staleAt(cfg, "wip-snapshot", "2026-10-29T07:00:00.000Z");
+	const posts: string[] = [];
+	watchOnce(cfg, deps(D0, posts));
+	const back = watchOnce(cfg, deps(Date.parse("2026-10-31T06:30:00Z") / 1000, posts));
+	expect(back.attention.digest).toBe("not-due");
+	expect(posts).toEqual([]);
+	watchOnce(cfg, deps(D1, posts));
+	expect(posts).toHaveLength(1);
+});
+
+test("P3 suppression: a deferred incident recovered before the digest stays out of it", () => {
+	const cfg = sandbox("dig-suppressed", true, undefined, ATTENTION_DIGEST);
+	healthy(cfg);
+	staleAt(cfg, "wip-snapshot", "2026-10-29T07:00:00.000Z");
+	const posts: string[] = [];
+	watchOnce(cfg, deps(D0, posts));
+	staleAt(cfg, "wip-snapshot", "2026-10-31T08:30:00.000Z");
+	const run = watchOnce(cfg, deps(D1, posts));
+	expect(run.closed).toHaveLength(1);
+	expect(run.attention.digest).toBe("none");
+	expect(posts).toEqual([]);
+});
+
+test("P3 missed windows are bounded: three days down sends one digest with incidents and notices", async () => {
+	const cfg = sandbox("dig-missed", true, undefined, ATTENTION_DIGEST);
+	healthy(cfg);
+	staleAt(cfg, "wip-snapshot", "2026-10-29T07:00:00.000Z");
+	const posts: string[] = [];
+	const first = watchOnce(cfg, digestDeps(D0, posts));
+	appendMetric(cfg, { type: "attention-deferred-notice", text: "rule tuning: kept rule x", ts: D0 });
+	const nov3 = Date.parse("2026-11-03T09:00:00Z") / 1000;
+	watchOnce(cfg, digestDeps(nov3, posts));
+	expect(posts).toHaveLength(1);
+	expect(posts[0]).toContain(`group watch:beat-stale:wip-snapshot [routine]: ${first.opened[0]!.id}`);
+	expect(posts[0]).toContain("notice: rule tuning: kept rule x");
+	await flush();
+	watchOnce(cfg, digestDeps(nov3 + 3600, posts));
+	expect(posts).toHaveLength(1);
+});
+
+test("P3 due follows digest_tz wall time", () => {
+	const cfg = sandbox("dig-tz", true, undefined, ATTENTION_DIGEST.replace('"UTC"', '"America/New_York"'));
+	expect(digestDue(cfg, Date.parse("2026-10-31T11:30:00Z") / 1000)).toEqual({ due: false, date: "2026-10-31" });
+	expect(digestDue(cfg, Date.parse("2026-10-31T12:30:00Z") / 1000).due).toBe(true);
 });
 
 test("a post carrying a fake token is scrubbed by the existing redaction", () => {
