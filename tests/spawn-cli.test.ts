@@ -896,6 +896,161 @@ test("neurastream spawn writes one oc-runs row per attempt: ended on wait, open 
 	expect(readSweepPanes(cfgLost)).toEqual({});
 });
 
+test("neurastream spawn: --category records a valid category in the oc-runs row", async () => {
+	const cfg = setupSandbox(OC_PROFILE);
+	const { runner } = fakeRunner({ readOutput: "done" });
+	const err: string[] = [];
+	const code = await runSpawn(["--agent", "omp-coder", "--name", "cat1", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1", "--category", "plan"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: () => {},
+		err: (l) => err.push(l),
+	});
+	expect(code).toBe(0);
+	const rows = ocRows(cfg);
+	expect(rows).toHaveLength(1);
+	expect(rows[0]).toMatchObject({ agent: "cat1", category: "plan" });
+});
+
+test("neurastream spawn: --category other is accepted", async () => {
+	const cfg = setupSandbox(OC_PROFILE);
+	const { runner } = fakeRunner({ readOutput: "done" });
+	const code = await runSpawn(["--agent", "omp-coder", "--name", "cat2", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1", "--category", "other"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: () => {},
+		err: () => {},
+	});
+	expect(code).toBe(0);
+	const rows = ocRows(cfg);
+	expect(rows).toHaveLength(1);
+	expect(rows[0]).toMatchObject({ agent: "cat2", category: "other" });
+});
+
+test("neurastream spawn: absent --category omits the field", async () => {
+	const cfg = setupSandbox(OC_PROFILE);
+	const { runner } = fakeRunner({ readOutput: "done" });
+	const code = await runSpawn(["--agent", "omp-coder", "--name", "cat3", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: () => {},
+		err: () => {},
+	});
+	expect(code).toBe(0);
+	const rows = ocRows(cfg);
+	expect(rows).toHaveLength(1);
+	expect(rows[0]!.category).toBeUndefined();
+});
+
+test("neurastream spawn: hostile category bogus is refused pre-launch with exit 2 and no run row", async () => {
+	const cfg = setupSandbox(OC_PROFILE);
+	const { runner, calls } = fakeRunner();
+	const err: string[] = [];
+	const code = await runSpawn(["--agent", "omp-coder", "--name", "badcat", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1", "--category", "bogus"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: () => {},
+		err: (l) => err.push(l),
+	});
+	expect(code).toBe(2);
+	expect(err.join("\n")).toContain("allowed values are");
+	expect(err.join("\n")).not.toContain("bogus");
+	expect(calls).toHaveLength(0);
+	const ocPath = join(cfg.paths.score_state, "oc-runs.jsonl");
+	expect(existsSync(ocPath)).toBe(false);
+});
+
+test("neurastream spawn: hostile category FIX (uppercase) is refused pre-launch with exit 2 and no run row", async () => {
+	const cfg = setupSandbox(OC_PROFILE);
+	const { runner, calls } = fakeRunner();
+	const err: string[] = [];
+	const code = await runSpawn(["--agent", "omp-coder", "--name", "badcat", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1", "--category", "FIX"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: () => {},
+		err: (l) => err.push(l),
+	});
+	expect(code).toBe(2);
+	expect(err.join("\n")).toContain("allowed values are");
+	expect(err.join("\n")).not.toContain("FIX");
+	expect(calls).toHaveLength(0);
+	const ocPath = join(cfg.paths.score_state, "oc-runs.jsonl");
+	expect(existsSync(ocPath)).toBe(false);
+});
+
+test("neurastream spawn: hostile category fix;rm (punctuation) is refused pre-launch with exit 2 and no run row", async () => {
+	const cfg = setupSandbox(OC_PROFILE);
+	const { runner, calls } = fakeRunner();
+	const err: string[] = [];
+	const code = await runSpawn(["--agent", "omp-coder", "--name", "badcat", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1", "--category", "fix;rm"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: () => {},
+		err: (l) => err.push(l),
+	});
+	expect(code).toBe(2);
+	expect(err.join("\n")).toContain("allowed values are");
+	expect(err.join("\n")).not.toContain("fix;rm");
+	expect(calls).toHaveLength(0);
+	const ocPath = join(cfg.paths.score_state, "oc-runs.jsonl");
+	expect(existsSync(ocPath)).toBe(false);
+});
+
+test("neurastream spawn: hostile category ../x is refused pre-launch with exit 2 and no run row", async () => {
+	const cfg = setupSandbox(OC_PROFILE);
+	const { runner, calls } = fakeRunner();
+	const err: string[] = [];
+	const code = await runSpawn(["--agent", "omp-coder", "--name", "badcat", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1", "--category", "../x"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: () => {},
+		err: (l) => err.push(l),
+	});
+	expect(code).toBe(2);
+	expect(err.join("\n")).toContain("allowed values are");
+	expect(err.join("\n")).not.toContain("../x");
+	expect(calls).toHaveLength(0);
+	const ocPath = join(cfg.paths.score_state, "oc-runs.jsonl");
+	expect(existsSync(ocPath)).toBe(false);
+});
+
+test("neurastream spawn: hostile category with newline is refused pre-launch with exit 2 and no run row", async () => {
+	const cfg = setupSandbox(OC_PROFILE);
+	const { runner, calls } = fakeRunner();
+	const err: string[] = [];
+	const code = await runSpawn(["--agent", "omp-coder", "--name", "badcat", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1", "--category", "plan\nimplement"], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: () => {},
+		err: (l) => err.push(l),
+	});
+	expect(code).toBe(2);
+	expect(err.join("\n")).toContain("allowed values are");
+	expect(err.join("\n")).not.toContain("plan\nimplement");
+	expect(calls).toHaveLength(0);
+	const ocPath = join(cfg.paths.score_state, "oc-runs.jsonl");
+	expect(existsSync(ocPath)).toBe(false);
+});
+
+test("neurastream spawn: hostile category 100 chars is refused pre-launch with exit 2 and no run row", async () => {
+	const cfg = setupSandbox(OC_PROFILE);
+	const { runner, calls } = fakeRunner();
+	const err: string[] = [];
+	const bad = "a".repeat(100);
+	const code = await runSpawn(["--agent", "omp-coder", "--name", "badcat", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1", "--category", bad], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: () => {},
+		err: (l) => err.push(l),
+	});
+	expect(code).toBe(2);
+	expect(err.join("\n")).toContain("allowed values are");
+	expect(err.join("\n")).not.toContain(bad);
+	expect(calls).toHaveLength(0);
+	const ocPath = join(cfg.paths.score_state, "oc-runs.jsonl");
+	expect(existsSync(ocPath)).toBe(false);
+});
+
 test("launch identity survives a delayed row write and a later transcript timestamp", async () => {
 	const cfg = setupSandbox(OC_PROFILE);
 	writeFileSync(PLAN, PLAN_TEXT.replaceAll("P1", "P2"));

@@ -120,3 +120,83 @@ test("refuses unknown flag with exit 2, usage, and empty events", () => {
 	expect(rVal.stderr).toContain("usage: agent-score validate <Agent>");
 	expect(events(h)).toEqual([]);
 });
+
+test("cohort refuses missing --category with exit 2, usage, and empty events", () => {
+	const h = home();
+	const r = run(h, ["cohort"]);
+	expect(r.code).toBe(2);
+	expect(r.stderr).toContain("usage: agent-score cohort");
+	expect(events(h)).toEqual([]);
+});
+
+test("cohort refuses unknown category with exit 2, usage naming allowed values, input not echoed", () => {
+	const h = home();
+	const r = run(h, ["cohort", "--category", "bogus"]);
+	expect(r.code).toBe(2);
+	expect(r.stderr).toContain("plan|implement|fix|test|review|research|ops|other");
+	expect(r.stderr).not.toContain("bogus");
+	expect(events(h)).toEqual([]);
+});
+
+test("cohort refuses uppercase category FIX with exit 2, input not echoed", () => {
+	const h = home();
+	const r = run(h, ["cohort", "--category", "FIX"]);
+	expect(r.code).toBe(2);
+	expect(r.stderr).toContain("plan|implement|fix|test|review|research|ops|other");
+	expect(r.stderr).not.toContain("FIX");
+	expect(events(h)).toEqual([]);
+});
+
+test("cohort accepts valid category plan and prints an empty-cohort report with exit 0", () => {
+	const h = home();
+	const r = run(h, ["cohort", "--category", "plan"]);
+	expect(r.code).toBe(0);
+	expect(r.stdout).toContain('category "plan"');
+	expect(r.stdout).toContain("Denominators: 0 attempt(s) total");
+	expect(r.stdout).toContain("95% Wilson interval for success:");
+	expect(events(h)).toEqual([]);
+});
+
+test("cohort accepts valid category other and prints an empty-cohort report with exit 0", () => {
+	const h = home();
+	const r = run(h, ["cohort", "--category", "other"]);
+	expect(r.code).toBe(0);
+	expect(r.stdout).toContain('category "other"');
+	expect(r.stdout).toContain("Denominators: 0 attempt(s) total");
+	expect(events(h)).toEqual([]);
+});
+
+test("select refuses missing --category with exit 2, usage, and empty events", () => {
+	const h = home();
+	const r = run(h, ["select"]);
+	expect(r.code).toBe(2);
+	expect(r.stderr).toContain("usage: agent-score select");
+	expect(events(h)).toEqual([]);
+});
+
+test("select refuses unknown category with exit 2, usage naming allowed values, input not echoed", () => {
+	const h = home();
+	const r = run(h, ["select", "--category", "bogus"]);
+	expect(r.code).toBe(2);
+	expect(r.stderr).toContain("plan|implement|fix|test|review|research|ops|other");
+	expect(r.stderr).not.toContain("bogus");
+	expect(events(h)).toEqual([]);
+});
+
+test("select accepts valid category plan and prints abstention on empty history with exit 0", () => {
+	const h = home();
+	const r = run(h, ["select", "--category", "plan"]);
+	expect(r.code).toBe(0);
+	expect(r.stdout).toContain('category "plan"');
+	expect(r.stdout).toContain("No eligible model: abstaining on insufficient evidence.");
+	expect(events(h)).toEqual([]);
+});
+
+test("select accepts valid category other and prints abstention on empty history with exit 0", () => {
+	const h = home();
+	const r = run(h, ["select", "--category", "other"]);
+	expect(r.code).toBe(0);
+	expect(r.stdout).toContain('category "other"');
+	expect(r.stdout).toContain("No eligible model: abstaining on insufficient evidence.");
+	expect(events(h)).toEqual([]);
+});
