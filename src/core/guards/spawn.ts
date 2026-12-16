@@ -688,8 +688,6 @@ export function taskLaunch(input: Record<string, unknown>, cfg: Config, runningJ
 		log(cfg.paths.guard_log, `BLOCK spawn: ${why}`);
 		return why;
 	}
-	const inc = incidentSpawnProblem("spawn", JSON.stringify(input), files, cfg);
-	if (inc) return inc;
 	const spawned: unknown[] = Array.isArray(input.tasks) ? input.tasks : [];
 	const names = spawned.map((t) => (t as { name?: unknown } | null)?.name);
 	const held = claimGate(files, cfg, {
