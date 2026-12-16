@@ -25,6 +25,7 @@ bun scripts/ui-preview.ts /tmp/preview.html [--tab now|queue|agents|spend|knowle
 - **Spend**: 24h spend tile paired with per-model spend breakdown.
 - **Base (`/?tab=knowledge`)**: Read-only browser for repo-local HTML explainers under `docs/knowledge/<topic>.html` across git repos directly under `knowledge.roots` (default `$HOME/projects`, `$HOME/Work`, cached for `knowledge.max_age_s`, default 300s). Linked worktrees are skipped so each repo appears once.
 - **Results**: Release-over-release line chart and table (`$/feature`, `features/day`, `calls`, `tokens`, `fix rate`, and configured `metrics.product_cmds`).
+- **Results timelines**: under the coverage line, each finished feature in the window expands (`Timelines`) to its recorded events — plan, Progress, run/review/accept, CI and incident/fix records joined by explicit plan evidence — with confidence and omitted counts. Timelines are built only in the background Results build, capped (20 chains, 50 events each, labels truncated) and secret-redacted before caching; the tab reads the cache only, and caches saved before timelines existed render without the section.
 
 ### Security model
 - Serves only a Tailscale peer that is neither loopback nor this machine's own tailnet IP, whose `tailscale whois` login equals `workspace.owner_login`, and whose `Host` header matches this machine's tailnet IP or MagicDNS name + port.

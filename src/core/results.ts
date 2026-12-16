@@ -843,10 +843,10 @@ export function chainTimeline(chain: Chain, plans: PlanNode[], inputs: TimelineI
 	// Dedup by source + stable event identity: a duplicated input row/record repeats the
 	// same id and is dropped; retries keep distinct ids (run id + launchStart in the
 	// episode id), so a failed attempt and its later repair both survive.
-	const byId = new Map();
-	for (const e of events) if (!byId.has(e.id)) byId.set(e.id, e);
+	const byId: { [id: string]: TimelineEvent } = {};
+	for (const e of events) if (!(e.id in byId)) byId[e.id] = e;
 	const rank = { plan: 0, progress: 1, run: 2, review: 3, accept: 4, correction: 5, ci: 6, incident: 7, fix: 8 } as const;
-	const ordered = [...byId.values()].toSorted((a, b) => {
+	const ordered = Object.values(byId).toSorted((a, b) => {
 		if (a.ts === null && b.ts !== null) return 1;
 		if (a.ts !== null && b.ts === null) return -1;
 		if (a.ts !== null && b.ts !== null && a.ts !== b.ts) return a.ts - b.ts;

@@ -768,7 +768,7 @@ test("P1 timeline: recorded joins only; equal stems in another repo, untimed pro
 	expect(bySource("run")[0]).toMatchObject({ model: "m-test", phase: "P1", ts: 110, confidence: "recorded" });
 	expect(bySource("review")[0]?.commits).toEqual(["abc1234567890"]);
 	expect(bySource("accept")[0]?.commits).toEqual(["abc1234567890"]);
-	expect(tl.events.some(e => e.source === "merge")).toBe(false);
+	expect(tl.events.some(e => String(e.source) === "merge")).toBe(false);
 	expect(bySource("correction")[0]?.evidence).toEqual([F]);
 	expect(bySource("fix")[0]).toMatchObject({ ts: 400, outcome: "fixed", confidence: "recorded" });
 	expect(bySource("ci")[0]).toMatchObject({ ts: 350, confidence: "recorded" });

@@ -20,7 +20,7 @@ import { createOmpAdapter, reset as resetAdapter, ownerInboxCursorPath, ownerInb
 import { fileClaimStore } from "../src/core/claims.ts";
 import { tryLock } from "../src/core/file-lock.ts";
 import { recordPublish } from "../src/core/pages-expiry.ts";
-import { inboxPath, agentRows, buildPageData, ciRows, computeResults, dropSlot, edgeScrollStep, incidentRows, machineRow, nowStats, questionRows, queueRows, renderPage, resultsCachePath, scoresData, startOwnerUi, teamSections, type OwnerUiOptions, type OwnerUiServer, type PageData, type QueueRow, type ResultsData } from "../src/core/owner-ui.ts";
+import { inboxPath, agentRows, buildPageData, ciRows, computeResults, dropSlot, edgeScrollStep, incidentRows, machineRow, noopResultsBuild, nowStats, questionRows, queueRows, renderPage, resultsCachePath, resultsView, scoresData, startOwnerUi, teamSections, type OwnerUiOptions, type OwnerUiServer, type PageData, type QueueRow, type ResultsData, type ResultsTimeline } from "../src/core/owner-ui.ts";
 import type { TeamView } from "../src/core/team-client.ts";
 import type { ChainRow, FeaturesReport, ReleaseRow, ReleaseSideStats } from "../src/core/results.ts";
 import { runWorkspace } from "../src/cli/workspace.ts";
@@ -2271,6 +2271,12 @@ test("results tab: unreadable data renders unavailable and never fails the page"
 	expect(html).toContain("<h1>Results</h1>");
 });
 
+function p4Stamp(ts: number): string {
+	const d = new Date(ts * 1000);
+	const two = (n: number) => String(n).padStart(2, "0");
+	return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
+}
+
 test("P4: computeResults calls listRuns(0) once, handles pre-window attempt + in-window fix with no tags, and labels coverage", () => {
 	const dir = mkdtempSync(join(tmpdir(), "owner-p4-"));
 	try {
@@ -2281,11 +2287,7 @@ test("P4: computeResults calls listRuns(0) once, handles pre-window attempt + in
 		const day = 86400;
 		const stem = "20261001_0900_alpha";
 		const fix = "20261028_0900_fix_alpha";
-		const stamp = (ts: number) => {
-			const d = new Date(ts * 1000);
-			const two = (n: number) => String(n).padStart(2, "0");
-			return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
-		};
+		const stamp = p4Stamp;
 		writeFileSync(join(plansDir, `${stem}.md`), `# Alpha\n## Goal\n- build alpha\n## Progress\nStatus: complete\n- ${stamp(now - 20 * day)} Main: initial. Findings: none\n`);
 		writeFileSync(join(plansDir, `${fix}.md`), `# Fix\n## Goal\n- fix ${stem}\n## Progress\nStatus: complete\n- ${stamp(now - 2 * day)} Main: fixed. Findings: none\n`);
 
@@ -2378,6 +2380,61 @@ test("P4: computeResults calls listRuns(0) once, handles pre-window attempt + in
 });
 
 // --- Base lists published pages under their repo (plan 20261029_1436 P2): one card per repo
+test("P3 timeline: escaped labels, omitted and confidence counts, and unknowns render; old-shape data without timelines renders without the section", () => {
+	const lt = String.fromCharCode(60);
+	const gt = String.fromCharCode(62);
+	const data: ResultsData = {
+		...RESULTS,
+		timelines: [{
+			stem: "20261213_0503_feature", repo: TOY, kind: "product", plans: ["20261213_0503_feature"], closed: true, closedAt: nowSec(), total: 4,
+			events: [
+				{ id: "plan:x", source: "plan", kind: "plan", stem: "20261213_0503_feature", repo: TOY, ts: 100, label: `${lt}b${gt}boom${lt}/b${gt}`, evidence: [], commits: [], confidence: "recorded" },
+			] as ResultsTimeline["events"],
+			omitted: 7, confidence: { recorded: 2, ambiguous: 1 }, unknowns: ["1 CI merge(s) in this repo have no recorded plan link"],
+		}],
+	};
+	const html = resultsPage("tab=results", data);
+	expect(html).toContain("Timelines");
+	expect(html).toContain("&lt;b&gt;boom&lt;/b&gt;");
+	expect(html).not.toContain(`${lt}b${gt}boom`);
+	expect(html).toContain("7 omitted");
+	expect(html).toContain("recorded 2");
+	expect(html).toContain("no recorded plan link");
+	const old = resultsPage("tab=results", RESULTS);
+	expect(old).not.toContain("Timelines");
+});
+
+test("P3 timeline: computeResults bounds and redacts cached timelines; a stale old-shape cache still serves", () => {
+	const dir = mkdtempSync(join(tmpdir(), "owner-p3-"));
+	try {
+		const work = join(dir, "work");
+		const plansDir = join(work, "proj", "docs", "plans");
+		mkdirSync(plansDir, { recursive: true });
+		const now = Date.UTC(2026, 9, 30, 12) / 1000;
+		const stem = "20261029_0900_bounded";
+		const lines = Array.from({ length: 60 }, (_, i) => `- ${p4Stamp(now - 86400 + i * 60)} Main: step ${i}. Findings: none`);
+		lines[0] = `- ${p4Stamp(now - 86400)} Main: token=supersecretvalue123 done. Findings: none`;
+		writeFileSync(join(plansDir, `${stem}.md`), `# Bounded\n## Goal\n- bounded timeline\n## Progress\nStatus: complete\n${lines.join("\n")}\n`);
+		const cfg: Config = { ...CFG, paths: { ...CFG.paths, work_roots: [work], queue_state: join(dir, "state"), score_state: join(dir, "score") } };
+		const source = { listRuns: () => [], mainSession: () => null };
+		const data = computeResults(cfg, source, now);
+		expect(data.timelines).toHaveLength(1);
+		const tl = data.timelines![0]!;
+		expect(tl.stem).toBe(stem);
+		expect(tl.events).toHaveLength(50);
+		expect(tl.omitted).toBe(11);
+		expect(tl.events.some(e => e.label.includes("supersecretvalue123"))).toBe(false);
+		expect(tl.events.some(e => e.label.includes("[REDACTED"))).toBe(true);
+		expect(tl.confidence.recorded).toBeGreaterThan(50);
+		mkdirSync(join(dir, "state"), { recursive: true });
+		writeFileSync(resultsCachePath(cfg.paths), JSON.stringify({ at: now, data: { features: data.features, releases: data.releases } }));
+		const view = resultsView(now, noopResultsBuild, cfg.paths);
+		expect(view.data).not.toBeNull();
+		expect(view.data!.timelines).toBeUndefined();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
 // name (a worktree's page sits under the main checkout), the repo view lists knowledge topics
 // and published pages, pages newest first, each linked to the pages server; expired pages gone.
 
