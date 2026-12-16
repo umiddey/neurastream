@@ -5,7 +5,8 @@
 // QUEUE_* and NEURASTREAM_NOW are restored afterAll).
 
 import { afterAll, expect, spyOn, test } from "bun:test";
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import * as fsNs from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Run, RunSource, StopEvent, ToolEvent } from "../src/core/adapter.ts";
@@ -13,7 +14,7 @@ import { agentLedger } from "../src/core/agent-ledger.ts";
 import type { Config } from "../src/core/config.ts";
 import { loadConfig } from "../src/core/config.ts";
 import { checkInject, checkSpawn, checkStop, checkTool } from "../src/core/guards.ts";
-import { addIncident, dismissIncident, planIncident } from "../src/core/incidents.ts";
+import { addIncident, dismissIncident, openIncidents, planIncident } from "../src/core/incidents.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "nsar-incident-guards-"));
 const HOME = join(TMP, "home");
@@ -128,6 +129,8 @@ function toolEvent(input: Record<string, unknown>, tool = "task"): ToolEvent {
 	return { tool, input, cwd: TOY, agent: "main", agentId: "m0", calls: 0, paths: [], command: "" };
 }
 
+const bypassCmd = (plan: string) => `opencode run P1 ${plan}`;
+
 function stop(callsSinceStop: number, idleStops: number, ledgerText: string): StopEvent {
 	return { agent: "main", callsSinceStop, idleStops, ledgerText };
 }
@@ -169,14 +172,13 @@ test("a bypass launch follows the same rule as the task gate", () => {
 	// P2 (plan 20261031_1207): only realtime incidents gate spawns and launches, so the refusal
 	// proof uses a realtime one; daily/weekly sources stay notes.
 	const { incident } = addIncident(cfg, { source: "realtime", kind: "m2", summary: "third toy" }, NOW);
-	const cmd = (plan: string) => `opencode run P1 ${plan}`;
 	// FIX2 is uncited and never spawned on, so planGate passes and the refusal provably comes
 	// from the incident gate (TOY_PLAN's progress hash was spent by the task-gate test above).
-	const blocked = checkTool(toolEvent({ command: cmd(FIX2) }, "bash"), cfg);
+	const blocked = checkTool(toolEvent({ command: bypassCmd(FIX2) }, "bash"), cfg);
 	expect(blocked.allow).toBe(false);
 	expect(blocked.reason).toContain(incident.id);
 	writeFileSync(FIX2, planText(`Fixes INCIDENT ${incident.id}`));
-	expect(checkTool(toolEvent({ command: cmd(FIX2) }, "bash"), cfg)).toMatchObject({ allow: true });
+	expect(checkTool(toolEvent({ command: bypassCmd(FIX2) }, "bash"), cfg)).toMatchObject({ allow: true });
 	// leave nothing open for the tests below
 	expect(planIncident(cfg, incident.id, FIX2)).toBe(null);
 });
@@ -283,6 +285,43 @@ test("--cap alone fails on OVER-BUDGET; with --incident it passes", () => {
 	const withInc = ledger(["--cap", "--incident", "I-20261022-1"], rows);
 	expect(withInc.code).toBe(0);
 	expect(withInc.out).toContain("OVER-BUDGET: ov1");
+});
+
+// P3 (plan 20261213_0204, 2D): spawnProblem already runs the incident gate, so taskLaunch must
+// not read incidents a second time; a realtime incident opened afterwards still refuses the
+// next task before any claim or staffing write.
+test("an allowed task reads incidents once; a new realtime incident refuses before claims and staffing writes", async () => {
+	for (const i of openIncidents(cfg)) {
+		if (i.source === "realtime") expect(dismissIncident(cfg, i.id, "p3 count test setup")).toBe(null);
+	}
+	const fix4 = join(TOY, "docs/plans/20261020_fix4.md");
+	writeFileSync(fix4, planText());
+	appendFileSync(join(AGENT, "INDEX.md"), `${fix4}\n`);
+	const brief = `Work ${fix4} on P1`;
+	const original = fsNs.readFileSync;
+	let reads = 0;
+	const spy = spyOn(fsNs, "readFileSync").mockImplementation(((...args: unknown[]) => {
+		if (args[0] === INCIDENTS) reads++;
+		return (original as (...a: unknown[]) => unknown)(...args);
+	}) as typeof fsNs.readFileSync);
+	try {
+		expect(checkTool(toolEvent(taskInput(brief)), cfg)).toMatchObject({ allow: true });
+	} finally {
+		spy.mockRestore();
+	}
+	expect(reads).toBe(1);
+	const incident = addIncident(cfg, { source: "realtime", kind: "p3-count", summary: "p3 count toy" }, NOW).incident;
+	const staffingPath = join(STATE, "staffing.json");
+	const claimsDir = join(STATE, "claims");
+	const staffingBefore = existsSync(staffingPath) ? readFileSync(staffingPath, "utf8") : "missing";
+	const claimsBefore = existsSync(claimsDir) ? readdirSync(claimsDir).toSorted().map(n => `${n}:${readFileSync(join(claimsDir, n), "utf8")}`).join("\n") : "missing";
+	const refused = checkTool(toolEvent(taskInput(brief)), cfg);
+	expect(refused.allow).toBe(false);
+	expect(refused.reason).toContain(incident.id);
+	const staffingAfter = existsSync(staffingPath) ? readFileSync(staffingPath, "utf8") : "missing";
+	const claimsAfter = existsSync(claimsDir) ? readdirSync(claimsDir).toSorted().map(n => `${n}:${readFileSync(join(claimsDir, n), "utf8")}`).join("\n") : "missing";
+	expect(`${staffingAfter}\n${claimsAfter}`).toBe(`${staffingBefore}\n${claimsBefore}`);
+	expect(dismissIncident(cfg, incident.id, "p3 count test cleanup")).toBe(null);
 });
 
 test("--incident does not weaken the provider-slot or priority checks", () => {

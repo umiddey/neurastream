@@ -572,12 +572,15 @@ test("SessionStart hooks inject Main rules/queue summary and subagent repo rules
 	// Main context includes templates/AGENTS.md, MAIN.md, and queue summary
 	const mainCtx = buildSessionStartContext(sb.cfg, sb.mainEnv);
 	expect(mainCtx).toContain("# neurastream: orchestrator rules");
+	expect(mainCtx).toContain("new session without generated state");
+	expect(mainCtx).toContain("a session-start main-start already runs it nested");
 	expect(mainCtx).toContain("# Owner Main Rules");
 	expect(mainCtx).toContain("main-guard: read");
 
 	// Subagent with plan gets repo rules + burden rule (never Main's MAIN.md)
 	const subCtx = buildSessionStartContext(sb.cfg, subWithPlanEnv);
 	expect(subCtx).toContain("# Hook Repo Rules");
+	expect(subCtx).not.toContain("new session without generated state");
 	expect(subCtx).toContain("Code is a burden");
 	expect(subCtx).not.toContain("# Owner Main Rules");
 
