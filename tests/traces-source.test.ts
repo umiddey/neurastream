@@ -7,7 +7,9 @@ import { afterAll, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { ompTraceRuns, ompTraceSource } from "../src/adapters/omp/traces.ts";
+import { ompTraceRuns, ompTraceSource, parseTraceFile } from "../src/adapters/omp/traces.ts";
+import { ompRunSource } from "../src/adapters/omp/sessions.ts";
+import { loadConfig } from "../src/core/config.ts";
 import { collectTraceRuns } from "../src/adapters/shared.ts";
 
 const REPO = dirname(dirname(import.meta.path));
@@ -30,6 +32,38 @@ writeFileSync(
 writeFileSync(join(SUBDIR, "fix-subagent.jsonl"), readFileSync(join(FIX, "sub-session.jsonl"), "utf8"));
 
 const src = ompTraceSource(ROOT);
+
+test("activity identity: raw ids and physical ordinals join ledger messages and all parts without response/time guesses", () => {
+	const file = join(PROJ, "2026-10-24T12-00-00-000Z_identity.jsonl");
+	const usage = { totalTokens: 2, input: 1, output: 1, cost: { total: 3 } };
+	const message = { role: "assistant", responseId: "same", usage, content: [{ type: "text", text: "x" }, { type: "toolCall", name: "read", arguments: { path: "x" } }, { type: "toolCall", name: "edit", arguments: {} }] };
+	writeFileSync(file, [
+		JSON.stringify({ type: "message", id: "raw", timestamp: "2026-10-24T12:00:00Z", message }),
+		"", "not-json",
+		JSON.stringify({ type: "message", timestamp: "2026-10-24T12:00:00Z", message }),
+		JSON.stringify({ type: "message", message: { role: "assistant", usage, content: [] } }),
+		JSON.stringify({ type: "model_usage", usage }),
+		JSON.stringify({ type: "model_usage", messageId: "raw", usage }),
+	].join("\n"));
+	const events = parseTraceFile(file, "MAIN 12-00-00");
+	const run = ompRunSource(ROOT, loadConfig({ home: TMP, env: {} })).listRuns(0).find(r => r.id === "MAIN 12-00-00")!;
+	expect(events.slice(0, 3).map(e => e.messageKey)).toEqual(Array(3).fill(run.messages[0]!.messageKey));
+	expect(events.slice(3, 6).map(e => e.messageKey)).toEqual(Array(3).fill(run.messages[1]!.messageKey));
+	expect(run.messages[0]!.messageKey).toBe(`${file}#id:raw`);
+	expect(run.messages[1]!.messageKey).toBe(`${file}#line:4`);
+	expect(events[6]!.messageKey).toBe(run.messages[2]!.messageKey);
+	expect(events[7]!.messageKey).toBeUndefined();
+	expect(events[8]!.messageKey).toBe(run.messages[0]!.messageKey);
+	expect(run.messages.filter(m => m.role === "assistant").reduce((sum, m) => sum + (m.cost ?? 0), 0)).toBe(9);
+	const duplicate = JSON.stringify({ type: "message", id: "duplicate", message: { role: "assistant", content: [], usage: { totalTokens: 1 } } });
+	writeFileSync(file, `${duplicate}\n${duplicate}`);
+	expect(parseTraceFile(file, run.id).map(e => e.messageKey)).toEqual([undefined, undefined]);
+	expect(parseTraceFile(file, run.id)[0]!.usage!.cost).toBeNull();
+	const ambiguous = ompRunSource(ROOT, loadConfig({ home: TMP, env: {} })).listRuns(0).find(r => r.id === run.id)!;
+	expect(ambiguous.messages.map(m => m.messageKey)).toEqual([undefined, undefined]);
+	rmSync(file);
+});
+
 
 test("main run: events in file order with parsed payloads", () => {
 	const ev = src.events("MAIN 10-00-00");

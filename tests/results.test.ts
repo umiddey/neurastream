@@ -9,9 +9,9 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ompRunSource } from "../src/adapters/omp/sessions.ts";
-import type { Run, RunMessage } from "../src/core/adapter.ts";
+import type { Run, RunMessage, TraceEvent } from "../src/core/adapter.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
-import { attributeCosts, chainTimeline, chains, closeTime, featuresReport, gatherTags, loadPlans, prepareLedger, registryTags, releasesReport, type PlanNode } from "../src/core/results.ts";
+import { attributeCosts, chainTimeline, chains, closeTime, featuresReport, gatherTags, loadPlans, prepareActivity, prepareLedger, registryTags, releasesReport, toolActivity, type ActivityAttempt, type PlanNode } from "../src/core/results.ts";
 import { appendMetric, type Ev } from "../src/core/metrics.ts";
 import { realish } from "../src/core/queue/lib.ts";
 
@@ -108,6 +108,98 @@ writeFileSync(join(ARCHIVE, `${OLD}.md`), planText("Old", ["long done"], "comple
 writeFileSync(join(ARCHIVE, "20261019_1200_old-progress.md"), "# Progress archive\n\n- 2026-10-19 08:00 X: noise\n");
 writeFileSync(join(PLANS, "CANCELLED.md"), "# Cancelled\n");
 writeFileSync(join(NSREPO, "docs/plans", `${NS}.md`), planText("Ns", ["engine work"], "complete", ["- 2026-10-20 10:00 CEST Main: ns done. Findings: none"]));
+
+/** Fixture charge-bearing tool part; copied usage is intentional. */
+function activityTool(key: string | undefined, tool: string, cost: number | null = 6, command?: string, ts: number | null = 100): TraceEvent {
+	return { kind: "toolCall", ts, runId: "activity", messageKey: key, tool, args: command ? { command } : { path: "x" },
+		usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost } };
+}
+/** Prepare one fixture attempt without touching history. */
+function activityFixture(run: Run, trace: TraceEvent[]): ActivityAttempt {
+	return prepareActivity(CFG, prepareLedger([run], [], null), new Map([[run, trace]])).attempts[0]!;
+}
+/** Sum a partition, including unknown valuation. */
+function activityAmounts(attempt: ActivityAttempt) {
+	const amounts: Record<string, number> = {};
+	for (const u of attempt.units) for (const s of u.shares) amounts[s.category] = (amounts[s.category] ?? 0) + (u.cost ?? 0) * s.share;
+	return amounts;
+}
+test("activity: mixed tools plus text split one charge, coalesce equal categories and keep unknown shares", () => {
+	const r = fakeRun("activity", "main", 6, [{ ...msg("assistant", 6, 100, "opaque"), messageKey: "a" }]);
+	const trace = [activityTool("a", "edit"), activityTool("a", "read"), activityTool("a", "read"), activityTool("a", "opaque"),
+		{ kind: "assistantText", ts: 100, runId: r.id, messageKey: "a", text: "bun test is only prose" } as TraceEvent];
+	const a = activityFixture(r, trace);
+	expect(activityAmounts(a)).toEqual({ implementation: 1.5, investigation: 3, unknown: 1.5 });
+	expect(a.units[0]!.shares.filter(s => s.category !== "unknown").every(s => s.confidence === "estimated")).toBe(true);
+	expect(a.calls).toHaveLength(4);
+});
+test("activity: structural precedence rejects opaque scripts and unwraps only heavy-run argv", () => {
+	const cases: [string, string][] = [
+		["queue-check", "routine-compliance"], ["main-start", "routine-compliance"],
+		["bun test tests/x.ts", "verification"], ["bun run typecheck", "verification"], ["bun run lint", "verification"],
+		["heavy-run label 'P1 verify' -- bun test", "verification"], ["queue-close plan", "steering"],
+		["sh -ec 'bun test'", "unknown"], ["bun test && queue-close x", "unknown"],
+		["echo 'bun test'", "unknown"], ["bun test | cat", "unknown"], ["bun test > out", "unknown"],
+	];
+	for (const [command, expected] of cases) expect(toolActivity(CFG, activityTool("a", "bash", 1, command))).toBe(expected);
+	expect(toolActivity(CFG, activityTool("a", "task"), "reviewer")).toBe("investigation");
+	expect(toolActivity(CFG, activityTool("a", "edit"), "reviewer")).toBe("implementation");
+	expect(toolActivity(CFG, activityTool("a", "bash", 1, "bun test"), "reviewer")).toBe("verification");
+});
+test("activity: text-only and empty reviewer messages are investigation; unjoined Main valuation stays unknown", () => {
+	for (const text of ["review failed", ""]) {
+		const r = { ...fakeRun("activity", "main", 4, [{ ...msg("assistant", 4, 100, text), messageKey: "a" }]), role: "reviewer" };
+		const a = activityFixture(r, [{ kind: "assistantText", ts: 100, runId: r.id, messageKey: "a", text }]);
+		expect(activityAmounts(a)).toEqual({ investigation: 4 });
+		expect(a.units[0]!.shares[0]!.confidence).toBe("recorded");
+		expect(activityAmounts(activityFixture(r, []))).toEqual({ unknown: 4 });
+	}
+	const r = fakeRun("activity", "main", 3, [msg("assistant", 3, 100, "read x")]);
+	expect(activityAmounts(activityFixture(r, [activityTool("other", "read")]))).toEqual({ unknown: 3 });
+});
+test("activity: identical timestamp response and usage never merge distinct messages; ambiguous Main keys stay unknown", () => {
+	const messages = ["a", "b"].map(messageKey => ({ role: "assistant", cost: 6, ts: 100, text: "", messageKey }));
+	const r = fakeRun("activity", "main", 12, messages);
+	const trace = [activityTool("a", "edit"), activityTool("b", "read")];
+	for (const event of trace) event.responseId = "same";
+	expect(activityAmounts(activityFixture(r, trace))).toEqual({ implementation: 6, investigation: 6 });
+	r.messages[1]!.messageKey = "a";
+	expect(activityAmounts(activityFixture(r, trace))).toEqual({ unknown: 12 });
+});
+test("activity: sub copied usage charges once; partial or missing traces conserve residual valuation", () => {
+	const r = fakeRun("activity", "sub", 10, [msg("user", 0, 100, "")]);
+	expect(activityAmounts(activityFixture(r, [activityTool("a", "read"), activityTool("a", "read")]))).toEqual({ investigation: 6, unknown: 4 });
+	expect(activityAmounts(activityFixture(r, []))).toEqual({ unknown: 10 });
+	expect(activityAmounts(activityFixture(r, [activityTool(undefined, "read")]))).toEqual({ unknown: 10 });
+	expect(activityAmounts(activityFixture(r, [activityTool("a", "read", null)]))).toEqual({ investigation: 0, unknown: 10 });
+});
+test("activity: conflicting sub usage or overcount puts the whole ledger valuation in unknown", () => {
+	const r = fakeRun("activity", "sub", 10, [msg("user", 0, 100, "")]);
+	for (const trace of [
+		[activityTool("a", "read", 6), activityTool("a", "edit", 7)],
+		[activityTool("a", "read", 6), activityTool("b", "read", 6)],
+	]) {
+		const a = activityFixture(r, trace);
+		expect(activityAmounts(a)).toEqual({ unknown: 10 });
+		expect(a.reasons.length).toBeGreaterThan(0);
+	}
+});
+test("activity: waste joins first-match full-trace ordinal to its single mixed-message charge", () => {
+	const r = fakeRun("activity", "main", 6, [{ ...msg("assistant", 6, 100, ""), messageKey: "a" }]);
+	const first = activityTool("a", "bash", 6, "bun test");
+	first.callId = "first";
+	const second = activityTool("a", "bash", 6, "bun test");
+	second.callId = "second";
+	const a = activityFixture(r, [
+		first,
+		{ kind: "toolResult", ts: 100, runId: r.id, callId: "first", tool: "bash", isError: true, text: "main-guard: refused" },
+		second,
+		{ kind: "toolResult", ts: 100, runId: r.id, callId: "second", tool: "bash", isError: true, text: "main-guard: refused" },
+	]);
+	expect(activityAmounts(a)).toEqual({ verification: 6 });
+	expect(a.calls.map(c => c.wasted)).toEqual([false, true]);
+	expect(a.units[0]!.wasteShare).toBe(0.5);
+});
 
 // --- P1: the omp mapper stamps messages ---
 

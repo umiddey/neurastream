@@ -5,6 +5,8 @@ import type { mainStartText } from "./main-start.ts";
 export type RunStatus = "running" | "waiting" | "done" | "died";
 
 export interface RunMessage {
+	/** Source message identity, scoped to the retained file/attempt; never a provider response id. */
+	messageKey?: string;
 	role: string;
 	/** The line's recorded cost total; null when the line carried no price — unpriced stays distinguishable from an explicit zero (plan 20261213_0302 P3). */
 	cost: number | null;
@@ -137,12 +139,14 @@ export interface TraceUsage {
 	cacheRead: number;
 	cacheWrite: number;
 	totalTokens: number;
-	cost: number;
+	cost: number | null;
 }
 
 export type TraceEventKind = "toolCall" | "toolResult" | "usage" | "modelChange" | "assistantText";
 
 export interface TraceEvent {
+	/** Same source identity as RunMessage; shared by all parts of one assistant message. */
+	messageKey?: string;
 	kind: TraceEventKind;
 	/** Unix seconds; null when the source line carries no readable timestamp. */
 	ts: number | null;

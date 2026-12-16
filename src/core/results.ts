@@ -5,7 +5,9 @@
 
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
-import type { Run } from "./adapter.ts";
+import type { Run, TraceEvent } from "./adapter.ts";
+import { splitShell } from "./blockers.ts";
+import { efficiencyRules, runEfficiency } from "./trace-efficiency.ts";
 import type { Config } from "./config.ts";
 import { buildEpisodes, matchRunEvidence, type EpisodeScoreEvent } from "./episodes.ts";
 import { MultiRunSource } from "./adapter.ts";
@@ -213,6 +215,8 @@ export interface Attribution {
 /** Matches (P2 links), charge keys (P1 repo+stem) and dated Main charges built once over all
  *  runs (plan 20261213_0302 P3); `attributeWindow` applies each [from, to) to them separately. */
 export interface PreparedCosts {
+	/** Retained, deduplicated attempts shared by every partition. */
+	runs: Run[];
 	/** Earliest timestamp across retained runs; null when no run history is available. */
 	historyFrom: number | null;
 	/** Matched episodes (P2 launch evidence), built once. */
@@ -286,7 +290,7 @@ export function prepareCosts(runs: Run[], keys: string[], events: EpisodeScoreEv
 		const key = explicit ? (keys.includes(explicit) ? explicit : undefined) : named ? keyOf.get(named) : undefined;
 		subs.push({ run, enteredAt: first?.ts ?? run.startedAt ?? run.lastWriteAt, key: key ?? null, direct: key !== undefined && explicit !== undefined });
 	}
-	return { historyFrom: historyStart(listed), episodes, subs, main, keyOf };
+	return { runs: listed, historyFrom: historyStart(listed), episodes, subs, main, keyOf };
 }
 
 /** Apply one window to charges prepared once: direct + estimated + unattributed === spend, with
@@ -496,6 +500,150 @@ export function featuresReport(runs: Run[], plans: PlanNode[], selfRepo: string 
 		},
 	};
 	return { days, from, to, rows, summaries, coverage };
+}
+
+// Activity is a partition of the existing ledger, not a second billing model.
+export const ACTIVITY_CATEGORIES = ["routine-compliance", "verification", "implementation", "investigation", "steering", "unknown"] as const;
+export type ActivityCategory = typeof ACTIVITY_CATEGORIES[number];
+export type ActivityConfidence = "recorded" | "estimated" | "unknown";
+export interface ActivityShare {
+	category: ActivityCategory;
+	share: number;
+	confidence: ActivityConfidence;
+}
+export interface ActivityUnit {
+	ts: number | null;
+	cost: number | null;
+	shares: ActivityShare[];
+	assistant: boolean;
+	wasteShare: number;
+}
+export interface ActivityCall {
+	ts: number | null;
+	category: ActivityCategory;
+	wasted: boolean;
+}
+export interface ActivityAttempt {
+	run: Run;
+	enteredAt: number | null;
+	key: string | null;
+	trace: readonly TraceEvent[];
+	calls: ActivityCall[];
+	units: ActivityUnit[];
+	messages: Map<string, ActivityShare[]>;
+	reasons: string[];
+}
+export interface PreparedActivity {
+	ledger: PreparedLedger;
+	attempts: ActivityAttempt[];
+}
+const UNKNOWN_ACTIVITY: ActivityShare[] = [{ category: "unknown", share: 1, confidence: "unknown" }];
+
+/** Classify one structural operation; prose, outcomes and opaque shell code are not evidence. */
+export function toolActivity(cfg: Config, event: TraceEvent, role?: string): ActivityCategory {
+	const tool = event.tool ?? "";
+	let operation: string[] = [tool];
+	if (cfg.guards.shell_tools.includes(tool)) {
+		const command = event.args?.command;
+		if (typeof command !== "string") return "unknown";
+		let redirected = false;
+		const segments = splitShell(command, () => { redirected = true; });
+		if (redirected || segments.length !== 1 || segments[0]!.bodies.length) return "unknown";
+		const words = segments[0]!.words;
+		if (words.some(w => /[$`]/.test(w.raw))) return "unknown";
+		operation = words.map(w => w.text);
+		if (path.basename(operation[0] ?? "") === path.basename(cfg.brief.heavy_path)) {
+			if (operation[3] !== "--" || operation.length < 5) return "unknown";
+			operation = operation.slice(4);
+		}
+	}
+	const bin = path.basename(operation[0] ?? "");
+	const command = bin === "neurastream" ? operation[1] ?? "" : bin;
+	if (["main-start", "brief-lint", "queue-check", "wip-check", "machine-guard"].includes(command) ||
+		(bin === "neurastream" && command === "guard")) return "routine-compliance";
+	if (bin === "bun" && (operation[1] === "test" || (operation[1] === "run" && ["typecheck", "lint"].includes(operation[2] ?? "")))) return "verification";
+	if (cfg.guards.write_tools.includes(tool)) return "implementation";
+	if (cfg.guards.read_tools.includes(tool)) return "investigation";
+	if (role === "planner" || role === "reviewer") return "investigation";
+	if (["task", "wait"].includes(tool) || ["agent-score", "agent-ledger", "queue-close", "queue-cancel", "queue-finished", "queue-trim"].includes(command)) return "steering";
+	return "unknown";
+}
+
+/** Prepare charge units and original full-trace waste ordinals once, using exact message identities. */
+export function prepareActivity(cfg: Config, ledger: PreparedLedger, traces: ReadonlyMap<Run, readonly TraceEvent[]>): PreparedActivity {
+	const attempts: ActivityAttempt[] = [];
+	const subs = new Map(ledger.costs.subs.map(s => [s.run, s]));
+	for (const run of ledger.costs.runs) {
+		const trace = traces.get(run) ?? [];
+		const reasons: string[] = [];
+		if (!trace.length) reasons.push("missing trace");
+		const waste = new Set(runEfficiency([...trace], efficiencyRules(cfg)).steps.map(s => s.index));
+		const calls: ActivityCall[] = [];
+		const groups = new Map<string, TraceEvent[]>();
+		const ordinals = new Map<TraceEvent, number>();
+		for (const event of trace) {
+			if (event.kind === "toolCall") {
+				ordinals.set(event, calls.length);
+				calls.push({ ts: run.kind === "sub" ? subs.get(run)!.enteredAt : event.ts, category: toolActivity(cfg, event, run.role), wasted: waste.has(calls.length) });
+			}
+			if ((event.kind === "toolCall" || event.kind === "assistantText") && event.messageKey) {
+				const group = groups.get(event.messageKey) ?? [];
+				group.push(event);
+				groups.set(event.messageKey, group);
+			}
+		}
+		const messages = new Map<string, ActivityShare[]>();
+		const wasteShares = new Map<string, number>();
+		for (const [key, group] of groups) {
+			const tools = group.filter(e => e.kind === "toolCall");
+			const shares = new Map<ActivityCategory, number>();
+			for (const e of tools) {
+				const category = toolActivity(cfg, e, run.role);
+				shares.set(category, (shares.get(category) ?? 0) + 1 / tools.length);
+			}
+			const fallback: ActivityCategory = run.role === "planner" || run.role === "reviewer" ? "investigation" : "unknown";
+			messages.set(key, tools.length ? [...shares].map(([category, share]) => ({
+				category, share, confidence: category === "unknown" ? "unknown" : tools.length > 1 ? "estimated" : "recorded",
+			})) : [{ category: fallback, share: 1, confidence: fallback === "unknown" ? "unknown" : "recorded" }]);
+			wasteShares.set(key, tools.length ? tools.filter(e => waste.has(ordinals.get(e)!)).length / tools.length : 0);
+		}
+		const units: ActivityUnit[] = [];
+		if (run.kind === "main") {
+			const counts = new Map<string, number>();
+			for (const m of run.messages) if (m.role === "assistant" && m.messageKey) counts.set(m.messageKey, (counts.get(m.messageKey) ?? 0) + 1);
+			for (const m of run.messages) {
+				if (m.role !== "assistant" && m.cost === null) continue;
+				const exact = m.role === "assistant" && m.messageKey && counts.get(m.messageKey) === 1 && messages.has(m.messageKey);
+				if (m.role === "assistant" && !exact) reasons.push("missing or ambiguous message identity");
+				units.push({ ts: m.ts, cost: m.cost, shares: exact ? messages.get(m.messageKey!)! : UNKNOWN_ACTIVITY, assistant: m.role === "assistant", wasteShare: exact ? wasteShares.get(m.messageKey!)! : 0 });
+				if (m.messageKey && !exact) messages.delete(m.messageKey);
+			}
+		} else {
+			let sum = 0;
+			let conflict = false;
+			for (const [key, group] of groups) {
+				const usages = group.flatMap(e => e.usage ? [e.usage] : []);
+				const first = usages[0];
+				if (usages.some(u => JSON.stringify(u) !== JSON.stringify(first))) conflict = true;
+				const cost = first?.cost ?? null;
+				if (cost !== null) sum += cost;
+				units.push({ ts: subs.get(run)!.enteredAt, cost, shares: messages.get(key)!, assistant: true, wasteShare: wasteShares.get(key)! });
+			}
+			if (conflict || sum > run.cost + 1e-9) {
+				reasons.push(conflict ? "conflicting group usage" : "trace valuation exceeds ledger");
+				units.length = 0;
+				units.push({ ts: subs.get(run)!.enteredAt, cost: run.cost, shares: UNKNOWN_ACTIVITY, assistant: false, wasteShare: 0 });
+			} else {
+				const residual = Math.max(0, run.cost - sum);
+				if (residual > 0) {
+					reasons.push("unjoined residual valuation");
+					units.push({ ts: subs.get(run)!.enteredAt, cost: residual, shares: UNKNOWN_ACTIVITY, assistant: false, wasteShare: 0 });
+				}
+			}
+		}
+		attempts.push({ run, enteredAt: subs.get(run)?.enteredAt ?? null, key: subs.get(run)?.key ?? null, trace, calls, units, messages, reasons: [...new Set(reasons)] });
+	}
+	return { ledger, attempts };
 }
 
 // ---- P3: releases ----

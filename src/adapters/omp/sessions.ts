@@ -358,8 +358,12 @@ function build(file: string, cfg: Config, mtime: number, agentsDir: string): Run
 	let inputTokens = 0;
 	let prefillTokens = 0;
 	const messages: RunMessage[] = [];
+	const seenMessages = new Set<string>();
+	const ambiguousMessages = new Set<string>();
+	let ordinal = 0;
 
 	for (const line of text.split("\n")) {
+		ordinal++;
 		if (!line.trim()) continue;
 		let d: Record<string, unknown>;
 		try {
@@ -440,8 +444,14 @@ function build(file: string, cfg: Config, mtime: number, agentsDir: string): Run
 			err = "";
 			scoreErr = "";
 		}
+		const messageKey = `${file}#${typeof d.id === "string" && d.id ? `id:${d.id}` : `line:${ordinal}`}`;
+		if (typeof m.role === "string") {
+			if (seenMessages.has(messageKey)) ambiguousMessages.add(messageKey);
+			seenMessages.add(messageKey);
+		}
 		if (isMain) {
 			messages.push({
+				messageKey,
 				role: typeof m.role === "string" ? m.role : "",
 				cost: lineCost,
 				text: pyDumpsPrefix(m.content ?? "", 20000),
@@ -450,9 +460,11 @@ function build(file: string, cfg: Config, mtime: number, agentsDir: string): Run
 		} else if (m.role === "user" && !messages.length) {
 			// A sub keeps only its first user message: results (src/core/results.ts) price the run
 			// by the plan path that message names.
-			messages.push({ role: "user", cost: lineCost, text: pyDumpsPrefix(m.content ?? "", 20000), ts });
+			messages.push({ messageKey, role: "user", cost: lineCost, text: pyDumpsPrefix(m.content ?? "", 20000), ts });
 		}
 	}
+
+	for (const message of messages) if (message.messageKey && ambiguousMessages.has(message.messageKey)) delete message.messageKey;
 
 	if (!sawProviderModel && model === "unknown" && !isMain && parentSession) {
 		const fromFile = frontmatterModel(spawnedAgent(parentSession, stem) ?? "", agentsDir);
