@@ -12,10 +12,11 @@ import { join } from "node:path";
 import { loadConfig, type Config } from "../src/core/config.ts";
 import { beat, type Heartbeat } from "../src/core/heartbeat.ts";
 import type { GatedInputs } from "../src/core/incident-detectors.ts";
-import { openIncidents } from "../src/core/incidents.ts";
+import { addIncident, openIncidents, readIncidents } from "../src/core/incidents.ts";
+import { readMetricEvents } from "../src/core/metrics.ts";
 import { nowSec } from "../src/core/clock.ts";
 import { clearKnownSecretsCache } from "../src/core/secret-redact.ts";
-import { classifyAttention, watchOnce, type FailedUnit, type WatchDeps } from "../src/core/watch.ts";
+import { budgetedNotify, classifyAttention, watchOnce, type AttentionBudget, type FailedUnit, type WatchDeps } from "../src/core/watch.ts";
 
 // The redaction marker spelled in parts (guards.test.ts holds the joined form): the joined
 // literal is the placeholder shape the placeholder guard refuses in every write but
@@ -190,6 +191,95 @@ test("P1 config validation: bad digest time, timezone and routine counts refuse"
 	expect(() => sandbox("att-badtime", true, undefined, ATTENTION_ZERO.replace('"08:00"', '"8am"'))).toThrow("watch.digest_time");
 	expect(() => sandbox("att-badtz", true, undefined, ATTENTION_ZERO.replace('"UTC"', '"Nowhere/Special"'))).toThrow("watch.digest_tz");
 	expect(() => sandbox("att-badcount", true, undefined, ATTENTION_ZERO.replace("routine_posts_per_window: 0", "routine_posts_per_window: -1"))).toThrow("watch.routine_posts_per_window");
+});
+
+const ATTENTION_ON = ATTENTION_ZERO.replace("routine_posts_per_window: 0", "routine_posts_per_window: 2");
+
+test("P2 grouping: two failed units sharing the link post once with every id, charged once", () => {
+	const cfg = sandbox("grp-units", true, 1, ATTENTION_ON);
+	healthy(cfg);
+	const posts: string[] = [];
+	const units: FailedUnit[] = [{ name: "wip-a.service", error: "boom a" }, { name: "wip-b.service", error: "boom b" }];
+	const report = watchOnce(cfg, deps(nowSec(), posts, units));
+	expect(report.opened).toHaveLength(2);
+	expect(posts).toHaveLength(1);
+	expect(posts[0]).toContain("grouped watch:failed-units (2)");
+	for (const inc of report.opened) expect(posts[0]).toContain(`(incident ${inc.id})`);
+	expect(report.attention.groups).toEqual([{ key: "watch:failed-units", ids: report.opened.map(i => i.id), reason: "urgent" }]);
+});
+
+test("P2 unrelated similar text: two stale beats with the same line stay separate posts", () => {
+	const cfg = sandbox("grp-unrelated", true, undefined, ATTENTION_ON);
+	healthy(cfg);
+	staleBeat(cfg, "wip-snapshot");
+	staleBeat(cfg, "wip-backup");
+	const posts: string[] = [];
+	const report = watchOnce(cfg, deps(nowSec(), posts));
+	expect(report.opened).toHaveLength(2);
+	expect(posts).toHaveLength(2);
+	expect(posts[0]).not.toContain("grouped");
+	expect(posts[1]).not.toContain("grouped");
+});
+
+test("P2 urgent protection: an urgent unit posts even past the shared cap", () => {
+	const cfg = sandbox("grp-urgent", true, 1, ATTENTION_ON);
+	healthy(cfg);
+	staleBeat(cfg, "wip-snapshot");
+	staleBeat(cfg, "wip-backup");
+	const posts: string[] = [];
+	const units: FailedUnit[] = [{ name: "wip-z.service", error: "unit boom" }];
+	const report = watchOnce(cfg, deps(nowSec(), posts, units));
+	// first stale fills the cap (charged 1), second stale routine defers to the digest, urgent unit still posts
+	expect(posts.some(p => p.includes("unit-failed"))).toBe(true);
+	expect(report.attention.deferred).toHaveLength(1);
+	expect(posts).toHaveLength(2);
+});
+
+test("P2 reopening: a unit that recovers and fails again posts again as a new incident", () => {
+	const cfg = sandbox("grp-reopen", true, undefined, ATTENTION_ON);
+	healthy(cfg);
+	const posts: string[] = [];
+	const units: FailedUnit[] = [{ name: "wip-a.service", error: "boom" }];
+	const first = watchOnce(cfg, deps(nowSec(), posts, units));
+	expect(first.opened).toHaveLength(1);
+	const recovered = watchOnce(cfg, deps(nowSec() + 60, posts, []));
+	expect(recovered.closed).toHaveLength(1);
+	const again = watchOnce(cfg, deps(nowSec() + 120, posts, units));
+	expect(again.opened).toHaveLength(1);
+	expect(again.opened[0]!.id).not.toBe(first.opened[0]!.id);
+	expect(posts).toHaveLength(2);
+});
+
+test("P2 no provider: grouped incidents open silently", () => {
+	const cfg = sandbox("grp-noprovider", false, undefined, ATTENTION_ON);
+	healthy(cfg);
+	const posts: string[] = [];
+	const units: FailedUnit[] = [{ name: "wip-a.service", error: "boom a" }, { name: "wip-b.service", error: "boom b" }];
+	const report = watchOnce(cfg, deps(nowSec(), posts, units));
+	expect(report.opened).toHaveLength(2);
+	expect(posts).toEqual([]);
+});
+
+test("P2 shared budget: rule/release notices charge the same cap and defer past it", () => {
+	const cfg = sandbox("grp-shared", true, 1, ATTENTION_ON);
+	const sent: string[] = [];
+	const budget: AttentionBudget = { charged: 0 };
+	const notify = budgetedNotify(cfg, t => sent.push(t), budget, nowSec());
+	notify("rule tuning: x on to tell");
+	expect(sent).toEqual(["rule tuning: x on to tell"]);
+	expect(budget.charged).toBe(1);
+	notify("release verdict line");
+	expect(sent).toHaveLength(1);
+	const deferred = readMetricEvents(cfg).filter(e => e.type === "attention-deferred-notice");
+	expect(deferred).toHaveLength(1);
+	expect(String(deferred[0]!.text)).toContain("release verdict line");
+});
+
+test("P2 group link round-trips through the incident store", () => {
+	const cfg = sandbox("grp-store", true);
+	const { incident } = addIncident(cfg, { source: "watch", kind: "unit-failed", summary: "s", fingerprint: "watch:unit-failed:x.service", group: "watch:failed-units" });
+	expect(incident.group).toBe("watch:failed-units");
+	expect(readIncidents(cfg)[0]!.group).toBe("watch:failed-units");
 });
 
 test("a post carrying a fake token is scrubbed by the existing redaction", () => {
