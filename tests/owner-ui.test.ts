@@ -1463,11 +1463,14 @@ test("the Results tab never lists old runs in the server: it starts one backgrou
 	const dayAgo = Date.now() / 1000 - 86400 - 60;
 	const dones: (() => void)[] = [];
 	const build = (done: () => void) => void dones.push(done);
-	for (const tab of ["now", "queue", "agents", "spend", "knowledge", ""]) {
+	for (const tab of ["queue", "agents", "spend", "knowledge"]) {
 		expect(buildPageData(CFG, rec, tab, build).results).toBeUndefined();
 	}
 	expect(dones).toHaveLength(0);
 	rmSync(resultsCachePath(CFG.paths), { force: true });
+	expect(buildPageData(CFG, rec, "now", build).results).toEqual({ data: null, at: null, building: false });
+	expect(buildPageData(CFG, rec, "", build).results).toEqual({ data: null, at: null, building: false });
+	expect(dones).toHaveLength(0);
 	// Nothing saved yet: one build starts, and the tab says it is working, not "unavailable".
 	expect(buildPageData(CFG, rec, "results", build).results).toEqual({ data: null, at: null, building: true });
 	expect(dones).toHaveLength(1);
@@ -2070,7 +2073,9 @@ test("tab selection: each tab shows its own sections and an unknown tab falls ba
 	const now = await (await get(svc)).text();
 	expect(now).toContain("Today");
 	expect(now).toContain(QUESTION);
-	expect(now).not.toContain("owner-ui-alice-run");
+	expect(now).toContain("owner-ui-alice-run");
+	expect(now).toContain("Disk free");
+	expect(now).toContain("Recent outcomes");
 	const queue = await (await get(svc, "/?tab=queue")).text();
 	expect(queue).toContain('id="qlist"');
 	expect(queue).not.toContain("Today");
@@ -2360,9 +2365,47 @@ console.log(svc.port);
 		expect(data.teams?.[0]?.rows.map((r) => r.repo)).toEqual(["docs/plans/a.md", "docs/plans/b.md"]);
 		expect(data.teams?.[0]?.rows[0]?.holder).toBe("main (teammate@example.com)");
 		expect(readFileSync(log, "utf8").trim().split("\n")).toEqual(["GET /view"]);
+		const sinces: number[] = [];
+		const source: RunSource = { listRuns: since => { sinces.push(since); return []; }, mainSession: () => { throw new Error("no trace reads"); } };
+		let builds = 0;
+		buildPageData(recCfg, source, "now", () => { builds++; });
+		buildPageData(recCfg, source, "now", () => { builds++; });
+		expect(readFileSync(log, "utf8").trim().split("\n")).toEqual(["GET /view", "GET /view", "GET /view"]);
+		expect(sinces).toHaveLength(4);
+		expect(sinces.every(s => s >= nowSec() - 86400 - 1)).toBe(true);
+		expect(builds).toBe(0);
 	} finally {
 		proc.kill();
 	}
+});
+
+test("Now reads only saved Results and hides stale, unknown, future and broken cache summaries", () => {
+	const cfg = { ...CFG, paths: { ...CFG.paths, queue_state: join(TMP, "now-results") } };
+	mkdirSync(cfg.paths.queue_state, { recursive: true });
+	const path = resultsCachePath(cfg.paths);
+	const now = nowSec();
+	let builds = 0;
+	const source: RunSource = {
+		listRuns: since => { expect(since).toBeGreaterThanOrEqual(now - 86400 - 1); return []; },
+		mainSession: () => { throw new Error("no history"); },
+	};
+	for (const [at, label] of [[now, "0 finished features in 7 days · 3 recorded releases"], [now - 3599, "0 finished features"], [now - 3600, "Saved Results are stale"], [undefined, "Recent outcomes unknown"], [now + 60, "Recent outcomes unknown"]] as const) {
+		writeFileSync(path, JSON.stringify({ at, data: RESULTS }));
+		const data = buildPageData(cfg, source, "now", () => { builds++; });
+		expect(data.results?.building).toBe(false);
+		expect(data.results?.data?.timelines).toBeUndefined();
+		const html = renderPage(cfg, data, new URLSearchParams(), "n");
+		expect(html).toContain(label);
+		if (at === undefined || at > now || at <= now - 3600) expect(html).not.toContain("3 recorded releases");
+	}
+	for (const contents of ["{broken", "null", "{}"]) {
+		writeFileSync(path, contents);
+		const data = buildPageData(cfg, source, "now", () => { builds++; });
+		expect(renderPage(cfg, data, new URLSearchParams(), "n")).toContain("Recent outcomes unknown");
+	}
+	rmSync(path);
+	expect(buildPageData(cfg, source, "now", () => { builds++; }).results).toEqual({ data: null, at: null, building: false });
+	expect(builds).toBe(0);
 });
 
 function resultsPage(params: string, results: ResultsData | null = RESULTS): string {

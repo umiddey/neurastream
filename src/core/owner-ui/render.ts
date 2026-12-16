@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto";
 import type { RunSource } from "../adapter.ts";
 import { currentTier, type Tier } from "../autonomy.ts";
-import { strftime } from "../clock.ts";
+import { nowSec, strftime } from "../clock.ts";
 import { spendLines, type SpendEconomics } from "../metrics.ts";
 import type { Config } from "../config.ts";
 import { isFindingKind } from "../incidents.ts";
@@ -11,7 +11,7 @@ import { byText, urlValue, type KnowledgeEntry } from "../knowledge.ts";
 import { ANSWER_MAX, esc, na, pageCsp, receiptText, TAB_IDS, TABS } from "./auth.ts";
 import { buildPageData, type AgentRow, type CiRow, type IncidentRow, type MachineRow, type NowStats, type PageData, type PublishedPageRow, type QuestionRow, type QueueRow, type ScoresData, type TeamSection } from "./data.ts";
 import { MESSAGE_MAX, runningMains, type MessageRow } from "./messages.ts";
-import { noopResultsBuild, resultsTabHtml, type ResultsBuild } from "./results.ts";
+import { noopResultsBuild, RESULTS_MAX_AGE_SEC, resultsTabHtml, type ResultsBuild, type ResultsView } from "./results.ts";
 
 const REFRESH_SEC = 20;
 
@@ -203,6 +203,15 @@ function tilesHtml(data: PageData): string {
 	const runs = data.stats ? tile("Agent runs", String(data.stats.runs24), "", `${data.stats.running} running · ${data.stats.died} died`, sparkSvg(data.stats.runsByHour, "var(--teal)")) : tile("Agent runs", "–", "", "–");
 	const plans = data.stats ? tile("Plans", String(data.stats.openPlans), "", `<span style="color:var(--ok)">open</span>`) : tile("Plans", "–", "", "–");
 	return [needsTile, spendTileHtml(data), runs, plans].join("\n");
+}
+
+/** A bounded summary of saved outcomes; stale or unknown timestamps never advertise counts. */
+function resultsSummaryHtml(view: ResultsView | null | undefined): string {
+	const link = `<a href="/?tab=results">Open Results</a>`;
+	if (!view?.data || view.at === null || view.at > nowSec()) return `<p class="empty">Recent outcomes unknown — ${link}</p>`;
+	if (nowSec() - view.at >= RESULTS_MAX_AGE_SEC) return `<p class="empty">Saved Results are stale — ${link} to update</p>`;
+	const d = view.data;
+	return `<p class="empty">${esc(String(d.features.rows.length))} finished features in ${esc(String(d.features.days))} days · ${esc(String(d.releases.rows.length))} recorded releases · saved ${esc(strftime(view.at, "%H:%M"))}. ${link}</p>`;
 }
 
 /** The sticky mockup top bar: logo, pill tabs, and the lock pill that posts the unlock/lock and tier forms. */
@@ -575,6 +584,12 @@ ${messageCard(data.messages, runningMains(cfg))}
 <div class="card">
 ${tilesHtml(data)}
 </div>
+<h2>Working now</h2>
+<div class="card">${working}</div>
+<h2>Machine</h2>
+<div class="card">${machine}</div>
+<h2>Recent outcomes</h2>
+<div class="card">${resultsSummaryHtml(data.results)}${merges}</div>
 ${queueCard(data.queue, false, tab)}${teams ? `\n${teams}` : ""}`
 			: tab === "queue"
 				? `<h1>Queue</h1>

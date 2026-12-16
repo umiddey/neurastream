@@ -16,7 +16,7 @@ import { activePlans, expandHome, openWaits, queueDependencies, queueReadiness, 
 import { summaryHolder, teamPlans, teamViews, type TeamPlanRow, type TeamView } from "../team-client.ts";
 import { recheckHolds, staleFiles, type HoldRunner } from "../waiting-check.ts";
 import { inboxPath, recentOwnerMessages, type MessageRow } from "./messages.ts";
-import { noopResultsBuild, resultsView, type ResultsBuild, type ResultsView } from "./results.ts";
+import { noopResultsBuild, resultsView, savedResultsView, type ResultsBuild, type ResultsView } from "./results.ts";
 
 export interface QuestionRow {
 	plan: string;
@@ -400,7 +400,7 @@ export interface PageData {
 	stats: NowStats | null;
 	/** Each team's card, built from one already-read view per team (P4); absent or null when the views could not be read. */
 	teams?: TeamSection[] | null;
-	/** The Results tab's saved numbers and build state; absent on every other tab. The numbers come from a background process (computeResults), never from the request. */
+	/** Saved Results on Now and Results; only the Results tab may request a background build. */
 	results?: ResultsView | null;
 	/** The owner's messages newer than the keep window, newest first; null when unreadable. */
 	messages: MessageRow[] | null;
@@ -447,7 +447,7 @@ export function buildPageData(cfg: Config, source: RunSource, tab: string, build
 		pages: safe(() => publishedRows(cfg, pagesHost)),
 		stats: safe(() => nowStats(cfg, source, nowSec())),
 		teams: views === null ? null : safe(() => teamSections(cfg, views)),
-		results: tab === "results" ? safe(() => resultsView(nowSec(), build, cfg.paths)) : undefined,
+		results: tab === "results" ? safe(() => resultsView(nowSec(), build, cfg.paths)) : tab === "now" || tab === "" ? safe(() => savedResultsView(cfg.paths)) : undefined,
 		messages: safe(() => recentOwnerMessages(nowSec(), cfg.paths)),
 		lockMinutesLeft: lockMinutesLeft(cfg),
 	};
