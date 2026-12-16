@@ -240,6 +240,11 @@ watch:                       # the watcher (src/core/watch.ts): heartbeats, fail
   ci_red_hours: 2         # an open MR whose last finished pipeline stays failed longer than this opens incident "ci-red-mr"
   release_regress_pct: 25  # release verdict: any group but owner pain worse by this percent over the before window reads WORSE
   release_min_calls: 300   # release verdict: fewer Main tool calls on either side reads "not enough data yet", no verdict
+  attention_enabled: false   # owner attention budget (plan 20261213_0502): off = today's immediate posts
+  routine_posts_per_window: 2   # routine alerts (beat-stale) posted immediately per routine window; 0 = all to digest
+  routine_window_min: 60   # minutes of the rolling routine-post window
+  digest_time: "08:00"   # daily digest "HH:MM"; first watch pass at/after it sends once
+  digest_tz: "UTC"   # IANA timezone for digest_time (e.g. "Europe/London"); set to the owner's zone
 
 tuning:                      # the tuner steps existing rules down and back up (src/core/rule-tuning.ts)
   enabled: true              # the daily step runs

@@ -20,6 +20,7 @@ export interface Pipeline {
 /** One CI problem, shaped like the watcher's WatchProblem (watch.ts keeps its own copy). */
 export interface CiProblem {
 	fingerprint: string;
+	group?: string;
 	kind: string;
 	job: string;
 	at: string;
@@ -167,6 +168,7 @@ function redProblems(cfg: Config, repo: string, pipes: Pipeline[], inp: CiInputs
 	if (main?.status === "failed") {
 		out.push({
 			fingerprint: `watch:ci-red-main:${repo}`,
+			group: `watch:ci:${repo}`,
 			kind: "ci-red-main",
 			job: repo,
 			at: iso(main.at),
@@ -195,6 +197,7 @@ function redProblems(cfg: Config, repo: string, pipes: Pipeline[], inp: CiInputs
 		const h = hours.toFixed(1);
 		out.push({
 			fingerprint,
+			group: `watch:ci:${repo}`,
 			kind: "ci-red-mr",
 			job: `${repo} ${mr.token}`,
 			at: iso(since),
