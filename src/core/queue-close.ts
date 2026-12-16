@@ -172,7 +172,10 @@ export function queueClose(args: string[], cfg: Config, source?: RunSource): num
 				// in `git worktree list` and can be dropped with a plain delete when it stays clean.
 				scratch = mkdtempSync(path.join(STATE_DIR, "done-base-"));
 				const cloned = git(plan.repo, "clone", "-q", "--shared", ".", scratch);
-				const add = cloned.ok ? git(scratch, "checkout", "-q", "--detach", base) : cloned;
+				// Resolve the base in the repo itself: inside the clone, refs/remotes/origin/* are the
+				// repo's LOCAL branches, so a base like refs/remotes/origin/main would be a stale local main.
+				const baseSha = git(plan.repo, "rev-parse", "--verify", `${base}^{commit}`);
+				const add = !cloned.ok ? cloned : !baseSha.ok ? baseSha : git(scratch, "checkout", "-q", "--detach", baseSha.out.trim());
 				if (!add.ok) {
 					rmSync(scratch, { recursive: true, force: true });
 					die(`could not check out ${base} for the done check: ${add.out}`);

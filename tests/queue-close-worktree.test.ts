@@ -305,3 +305,27 @@ test("the done-check scratch borrows the repo's node_modules for the run and lea
 	const state = join(home, ".local/state/queue");
 	expect(existsSync(state) ? readdirSync(state).filter(n => n.startsWith("done-base-")) : []).toEqual([]);
 });
+
+test("the done-check scratch checks out the repo's origin/main, not the repo's stale local main", () => {
+	const dir = fresh("scratch-origin");
+	const home = makeHome(dir);
+	const R = chain(dir, true);
+	// A hosted origin (not a local path): the base stays the literal refs/remotes/origin/main.
+	git(R, "remote", "set-url", "origin", "https://example.invalid/repo.git");
+	// origin/main is ahead of the local branches: the landed file exists only there.
+	const head = git(R, "rev-parse", "HEAD").trim();
+	git(R, "fetch", "-q", join(dir, "upstream"), "HEAD");
+	git(R, "checkout", "-q", "--detach", "FETCH_HEAD");
+	writeFileSync(join(R, "landed.txt"), "x\n");
+	git(R, "add", "landed.txt");
+	git(R, "commit", "-q", "-m", "landed upstream");
+	git(R, "update-ref", "refs/remotes/origin/main", git(R, "rev-parse", "HEAD").trim());
+	git(R, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+	git(R, "checkout", "-q", head);
+	const plan = planText("complete", "F", join(dir, "gone")).replace("## Done check\n`true`", "## Done check\n`test -f landed.txt`");
+	writeFileSync(join(R, "docs/plans", PLAN), plan);
+	indexHome(home, join(R, "docs/plans", PLAN));
+	const r = runClose(home, join(R, "docs/plans", PLAN));
+	expect(r.stdout).toContain("refs/remotes/origin/main (temporary worktree)");
+	expect(r.stdout).toContain("queue-close: CLOSED");
+});
