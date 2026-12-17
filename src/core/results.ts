@@ -5,14 +5,14 @@
 
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
-import type { Run, TraceEvent } from "./adapter.ts";
+import type { Run, TraceEvent, TraceSource } from "./adapter.ts";
 import { splitShell } from "./blockers.ts";
 import { efficiencyRules, runEfficiency } from "./trace-efficiency.ts";
 import { nominalCost } from "./trace-provider.ts";
 import type { Config } from "./config.ts";
 import { buildEpisodes, matchRunEvidence, type EpisodeScoreEvent } from "./episodes.ts";
 import { MultiRunSource } from "./adapter.ts";
-import type { Ev } from "./metrics.ts";
+import { windows, type Ev } from "./metrics.ts";
 import type { IncidentView } from "./incidents.ts";
 import { gitTop, parsePlan, realish } from "./queue/lib.ts";
 import { repoRoots, walkMd } from "./queue-finished.ts";
@@ -577,7 +577,7 @@ export function toolActivity(cfg: Config, event: TraceEvent, role?: string): Act
 }
 
 /** Prepare charge units and original full-trace waste ordinals once, using exact message identities. */
-export function prepareActivity(cfg: Config, ledger: PreparedLedger, traces: ReadonlyMap<Run, readonly TraceEvent[]>, inputs: TimelineInputs = {}): PreparedActivity {
+export function prepareActivity(cfg: Config, ledger: PreparedLedger, traces: ReadonlyMap<Run, readonly TraceEvent[]>, inputs: TimelineInputs = {}, unlinkedUsage: readonly TraceEvent[] = []): PreparedActivity {
 	const attempts: ActivityAttempt[] = [];
 	const subs = new Map(ledger.costs.subs.map(s => [s.run, s]));
 	for (const run of ledger.costs.runs) {
@@ -660,6 +660,9 @@ export function prepareActivity(cfg: Config, ledger: PreparedLedger, traces: Rea
 			});
 		}
 	}
+	for (const e of unlinkedUsage) if (e.kind === "usage" && e.usage) nominal.push({
+		ts: e.ts, cost: e.model ? nominalCost(e.model, e.usage, cfg.traces.provider.prices) : null, shares: UNKNOWN_ACTIVITY,
+	});
 	const recoveryKeys = new Set<string>();
 	for (const incident of inputs.incidents ?? []) {
 		const res = incident.resolution;
@@ -806,6 +809,68 @@ export function activityWindow(prep: PreparedActivity, from: number, to: number)
 	result.overlays.abandonmentUnknown = result.recorded - result.overlays.abandoned;
 	result.overlays.recoveryUnknown = result.recorded - result.overlays.recovery;
 	return result;
+}
+
+export interface ActivityComparison {
+	cur: ActivityWindow;
+	prev: ActivityWindow;
+}
+
+/** Adapter-neutral build boundary: one read per trace id; ambiguous attempts keep nominal usage but no guessed activity join. */
+export function collectActivity(cfg: Config, ledger: PreparedLedger, source: TraceSource, inputs: TimelineInputs = {}, traceIds: readonly string[] = []): PreparedActivity {
+	const byId = new Map<string, Run[]>();
+	for (const run of ledger.costs.runs) {
+		const group = byId.get(run.id) ?? [];
+		group.push(run);
+		byId.set(run.id, group);
+	}
+	const traces = new Map<Run, readonly TraceEvent[]>();
+	const unlinked: TraceEvent[] = [];
+	for (const id of new Set([...byId.keys(), ...traceIds])) {
+		const events = source.events(id);
+		const runs = byId.get(id);
+		if (runs?.length === 1) traces.set(runs[0]!, events);
+		else for (const e of events) if (e.kind === "usage") unlinked.push(e);
+	}
+	return prepareActivity(cfg, ledger, traces, inputs, unlinked);
+}
+
+/** Both comparable half-open windows over the same prepared population. */
+export function compareActivity(prep: PreparedActivity, now: number, days: number): ActivityComparison {
+	const { cur, prev } = windows(now, days);
+	return { cur: activityWindow(prep, cur.from, cur.to), prev: activityWindow(prep, prev.from, prev.to) };
+}
+
+const activityMoney = (n: number | null): string => n === null ? "n/a" : n.toFixed(6);
+const activityPct = (n: number | null): string => n === null ? "n/a" : `${(n * 100).toFixed(1)}%`;
+
+/** Shared human presentation; values are valuations, not apportioned invoices or causal savings. */
+export function activityLines(view: ActivityComparison): string[] {
+	const lines = [
+		"Activity / orchestration overhead (current → prior)",
+		"Recorded: Main message dates; sub-entry basis (whole retained attempt, not event-time billing). Nominal: usage event dates; traces.provider.prices, not invoices.",
+		"| activity | calls (share) current → prior | recorded valuation (share) current → prior | nominal valuation (share) current → prior |",
+		"|---|---|---|---|",
+	];
+	for (let i = 0; i < view.cur.buckets.length; i++) {
+		const c = view.cur.buckets[i]!;
+		const p = view.prev.buckets[i]!;
+		lines.push(`| ${c.category} | ${c.calls} (${activityPct(c.callShare)}) → ${p.calls} (${activityPct(p.callShare)}) | ${activityMoney(c.recorded)} (${activityPct(c.recordedShare)}) → ${activityMoney(p.recorded)} (${activityPct(p.recordedShare)}) | ${activityMoney(c.nominal)} (${activityPct(c.nominalShare)}) → ${activityMoney(p.nominal)} (${activityPct(p.nominalShare)}) |`);
+	}
+	for (const [label, w] of [["current", view.cur], ["prior", view.prev]] as const) {
+		const c = w.coverage;
+		const o = w.overlays;
+		lines.push(
+			`${label} [${w.from}, ${w.to}): calls ${w.calls}; recorded ${activityMoney(w.recorded)}; nominal ${w.nominalCurrency} ${activityMoney(w.nominal)}.`,
+			`${label} coverage: history start ${c.historyFrom ?? "unknown"}; retained attempts ${c.retainedAttempts}, in-window ${c.attempts}, trace-covered ${c.traceCoveredAttempts}; assistant charge units ${c.assistantUnits}, priced ${c.pricedUnits}, missing ${c.missingUnits}; nominal priced ${c.nominalPriced}, missing ${c.nominalMissing}, undated ${c.nominalUndated}; undated Main valuation ${activityMoney(w.undated.recorded)}, calls ${w.undated.calls}, charge units ${w.undated.assistantUnits}.`,
+			`${label} activity confidence (units / valuation): ${Object.entries(w.confidence).map(([k, v]) => `${k} ${v.units} / ${activityMoney(v.recorded)}`).join(", ")}; unknown activity valuation ${activityMoney(w.buckets.find(b => b.category === "unknown")!.recorded)}.`,
+			`${label} ownership: direct ${activityMoney(w.ownership.direct)}, estimated ${activityMoney(w.ownership.estimated)}, unattributed ${activityMoney(w.ownership.unattributed)}; overhead subset ${activityMoney(w.ownership.overhead)}.`,
+			`${label} non-additive overlays: product ${activityMoney(o.repository.product)}, maintenance ${activityMoney(o.repository.maintenance)}, unknown repository ${activityMoney(o.repository.unknown)}; recorded cancellation ${activityMoney(o.abandoned)}, abandonment unknown ${activityMoney(o.abandonmentUnknown)}; linked recovery ${activityMoney(o.recovery)}, recovery unknown ${activityMoney(o.recoveryUnknown)}; waste ${o.waste.calls} calls / ${activityMoney(o.waste.recorded)} estimated valuation.`,
+			`${label} coverage reasons: ${Object.entries(c.reasons).map(([k, n]) => `${k}: ${n}`).join(", ") || "none"}.`,
+		);
+	}
+	lines.push("Mixed-message valuation uses equal tool shares (estimated, not measured per-tool billing). Missing valuation is not free usage. Overlays overlap; failed checks and guard blocks are not automatically waste. Invoice currencies and fixed fees remain separate context. Coverage differs; association is not causal savings.");
+	return lines;
 }
 
 // ---- P3: releases ----

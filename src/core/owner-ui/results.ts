@@ -2,13 +2,13 @@
 
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
-import type { RunSource } from "../adapter.ts";
+import type { RunSource, TraceSource } from "../adapter.ts";
 import { nowSec, strftime } from "../clock.ts";
 import type { Config } from "../config.ts";
 import { readEvents } from "../agent-score.ts";
 import { readMetricEvents } from "../metrics.ts";
 import { gitTop, type QueuePaths } from "../queue/lib.ts";
-import { chainTimeline, featuresReport, gatherTags, incompleteReasons, loadPlans, prepareLedger, releasesReport, type ChainTimeline, type FeaturesReport, type ReleaseRow, type ReleaseSideStats, type ReleasesReport, type TimelineEvent } from "../results.ts";
+import { activityLines, chainTimeline, collectActivity, compareActivity, featuresReport, gatherTags, incompleteReasons, loadPlans, prepareLedger, releasesReport, type ActivityComparison, type ChainTimeline, type FeaturesReport, type ReleaseRow, type ReleaseSideStats, type ReleasesReport, type TimelineEvent } from "../results.ts";
 import { readIncidents } from "../incidents.ts";
 import { loadKnownSecrets, redactSecrets } from "../secret-redact.ts";
 import { esc, na } from "./auth.ts";
@@ -20,6 +20,8 @@ export interface ResultsData {
 	releases: ReleasesReport;
 	/** Bounded, redacted per-chain timelines for the feature rows; absent in caches saved before timelines existed. */
 	timelines?: ResultsTimeline[];
+	/** Numeric-only aggregates, absent in old caches until the next background refresh. */
+	activity?: ActivityComparison;
 }
 
 /** One cached timeline: events capped and redacted at build time, with omitted/confidence counts so the tab never reads history itself. */
@@ -75,7 +77,7 @@ export function resultsCachePath(paths: Pick<QueuePaths, "queue_state">): string
  * one build parses GBs of sessions for over a minute: it runs only in the separate process
  * src/cli/results-build.ts, never in the server, which it froze (I-20261030-121).
  */
-export function computeResults(cfg: Config, source: RunSource, now: number): ResultsData {
+export function computeResults(cfg: Config, source: RunSource, now: number, traces?: TraceSource): ResultsData {
 	const days = 7;
 	const selfRepo = gitTop(import.meta.dir)?.repo ?? null;
 	const tags = gatherTags(selfRepo);
@@ -99,6 +101,7 @@ export function computeResults(cfg: Config, source: RunSource, now: number): Res
 		features,
 		releases: releasesReport(runs, plans, selfRepo, days, now, tags, events, ledger),
 		timelines,
+		...(traces ? { activity: compareActivity(collectActivity(cfg, ledger, traces, { incidents }), now, cfg.metrics.report_days) } : {}),
 	};
 }
 
@@ -318,11 +321,14 @@ function timelineEventHtml(e: TimelineEvent): string {
 	return `\u003cli\u003e${esc(when)} \u003cb\u003e${esc(e.kind)}\u003c/b\u003e ${esc(e.label)}${bits ? ` \u003cspan class="note"\u003e${esc(bits)}\u003c/span\u003e` : ""}${refs ? ` \u003cspan class="note"\u003e${esc(refs)}\u003c/span\u003e` : ""}\u003c/li\u003e`;
 }
 
-function resultsTimelinesHtml(d: ResultsData): string {
+function resultsHistoryHtml(d: ResultsData): string {
+	const activity = d.activity
+		? `<h2>Activity</h2><div class="tscroll"><pre>${esc(activityLines(d.activity).join("\n"))}</pre></div>`
+		: `<h2>Activity</h2><p class="sub">Activity unavailable; await refresh.</p>`;
 	const tls = d.timelines;
-	if (!tls || tls.length === 0) return "";
+	if (!tls || tls.length === 0) return activity;
 	const body = tls.map(t => `\u003cdetails\u003e\u003csummary\u003e${esc(t.stem)} — ${t.plans.length} plan(s) · $${(t.total ?? 0).toFixed(2)} · ${esc(timelineConf(t))}${t.omitted > 0 ? ` · ${t.omitted} omitted` : ""}\u003c/summary\u003e\u003cul\u003e${t.events.map(timelineEventHtml).join("")}\u003c/ul\u003e${t.unknowns.length ? `\u003cp class="sub"\u003eUnknown: ${esc(t.unknowns.join("; "))}\u003c/p\u003e` : ""}\u003c/details\u003e`).join("");
-	return `\u003ch2\u003eTimelines\u003c/h2\u003e${body}`;
+	return `${activity}\u003ch2\u003eTimelines\u003c/h2\u003e${body}`;
 }
 
 export function resultsTabHtml(view: ResultsView | null | undefined, params: URLSearchParams): string {
@@ -333,9 +339,9 @@ export function resultsTabHtml(view: ResultsView | null | undefined, params: URL
 	}
 	if (!d.releases.rows.length) {
 		if (!d.features.rows.length) {
-			return `<h1>Results</h1><div class="card"><p class="empty">No finished features yet</p></div>${resultsCoverageHtml(d.features)}${resultsTimelinesHtml(d)}<p class="sub">${RESULTS_CAVEAT}</p>`;
+			return `<h1>Results</h1><div class="card"><p class="empty">No finished features yet</p></div>${resultsCoverageHtml(d.features)}${resultsHistoryHtml(d)}<p class="sub">${RESULTS_CAVEAT}</p>`;
 		}
-		return `<h1>Results</h1><div class="card"><p class="empty">No releases recorded yet</p></div><h2>Features <small>last ${d.features.days} days</small></h2><div class="card">${resultsFeaturesTable(d.features)}</div>${resultsCoverageHtml(d.features)}${resultsTimelinesHtml(d)}<p class="sub">${RESULTS_CAVEAT}</p>`;
+		return `<h1>Results</h1><div class="card"><p class="empty">No releases recorded yet</p></div><h2>Features <small>last ${d.features.days} days</small></h2><div class="card">${resultsFeaturesTable(d.features)}</div>${resultsCoverageHtml(d.features)}${resultsHistoryHtml(d)}<p class="sub">${RESULTS_CAVEAT}</p>`;
 	}
 	const x = params.get("x") === "feature" ? "feature" : "time";
 	const all = [...LEDGER_METRICS, ...productMetrics(d.releases)];
@@ -351,6 +357,6 @@ ${resultsChart(d.releases, y, x)}
 <div class="card">
 ${resultsTable(d.releases, all)}
 </div>
-${resultsCoverageHtml(d.features)}${resultsTimelinesHtml(d)}
+${resultsCoverageHtml(d.features)}${resultsHistoryHtml(d)}
 <p class="sub">${RESULTS_CAVEAT}</p>`;
 }
