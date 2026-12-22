@@ -6,11 +6,12 @@ import path from "node:path";
 import { allAdapters, getAdapter, helperBusy, reviewHookProblemForAgent, type HarnessAdapter } from "../adapters/index.ts";
 import { MultiRunSource } from "../core/adapter.ts";
 import { nowSec } from "../core/clock.ts";
+import { checkPair, decidePair, judgePair, type ArmLaunch, type ArmRow } from "../core/compare.ts";
 import { canonicalPlan } from "../core/episodes.ts";
 import { ConfigError, loadConfig, type Config } from "../core/config.ts";
 import { appendRunRow, endRunRow, isTaskCategory, TASK_CATEGORIES } from "../core/oc-run.ts";
 import { briefHashOf, escalateRecovery, gatherRecoveryEvidence, gitRevisionClean, markRecoveryDispatched, recoveryKey, reserveRecovery } from "../core/recovery.ts";
-import { atRunningCap, briefBudget, briefDifficulty, checkSpawn, reviewSpawnEnd } from "../core/guards.ts";
+import { atRunningCap, briefBudget, briefDifficulty, checkSpawn, recordBudgets, reviewSpawnEnd, subCallCap } from "../core/guards.ts";
 import { defaultRunner } from "../core/mr-sweep.ts";
 import { agentProvider, agentRole, agentsForWork, isKeySpentText, recordOut, resetEpochFromText, SPENT_UNTIL } from "../core/provider-state.ts";
 import { readIndex } from "../core/queue/lib.ts";
@@ -25,6 +26,9 @@ export const SPAWN_USAGE = [
 	"       neurastream spawn read <target> [--source <visible|recent|recent-unwrapped|detection>] [--lines <N>] [--runner <name>] [--json]",
 	"       neurastream spawn stop <pane_id> [--runner <name>] [--json]",
 	"       neurastream spawn sweep [--runner <name>] [--json]",
+	"       neurastream spawn compare start --id <id> --agents <a>,<b> --plans <p1>,<p2> --phase <phase> --brief-file <path> --calls <N> --trust <path>,... [--dry-run]",
+	"       neurastream spawn compare judge --id <id>",
+	"       neurastream spawn compare verdict --id <id> (--packet <sha256> --pick <A|B|tie> | --pick void --note <why>)",
 ].join("\n");
 
 /** How long a `--no-wait` spawn waits for the helper to visibly pick its brief up: herdr reports `idle` both before pick-up and for a paste that never submitted (the unsent-brief bug), so the wait alone cannot tell the two apart — the flow presses one Enter and waits again (see `confirmPickUp`). */
@@ -364,6 +368,84 @@ async function runSweep(args: string[], cfg: Config, deps: Required<SpawnDeps>):
 	}
 }
 
+/** Flags each `spawn compare` action takes; every one but `--dry-run` has a value. `--dry-run`, `--packet` and `--note` are optional. */
+const COMPARE_FLAGS: Record<string, string[]> = {
+	start: ["--id", "--agents", "--plans", "--phase", "--brief-file", "--calls", "--trust", "--dry-run"],
+	judge: ["--id"],
+	verdict: ["--id", "--pick", "--packet", "--note"],
+};
+
+/** One line on a recorded arm: ended, or running/lost by whether its pane still exists. */
+async function armState(row: ArmRow, cfg: Config, deps: Required<SpawnDeps>): Promise<string> {
+	if (row.end !== undefined) return `${row.agent}: finished (exit ${row.exit})`;
+	try {
+		const panes = await deps.getRunner(cfg.spawn.profiles[row.profile]?.runner ?? cfg.spawn.default_runner).list();
+		return `${row.agent}: ${panes.some((p) => p.name === row.agent) ? "running" : "lost (no pane)"}; never started again`;
+	} catch (err) {
+		return `${row.agent}: not ended, panes unreadable (${err instanceof Error ? err.message : String(err)})`;
+	}
+}
+
+/** Runs `neurastream spawn compare`: exit 0 done, 1 launch failed, 2 refused with every problem listed. */
+async function runCompare(args: string[], cfg: Config, deps: Required<SpawnDeps>): Promise<number> {
+	const [action = "", ...rest] = args;
+	const known = COMPARE_FLAGS[action] ?? [];
+	const flags: Record<string, string> = {};
+	const refuse = (text: string): number => {
+		deps.err(`spawn compare: ${text}`);
+		return 2;
+	};
+	for (let i = 0; i < rest.length; i++) {
+		const flag = known.find((f) => rest[i] === f || rest[i]!.startsWith(`${f}=`));
+		if (!flag) return refuse(`unknown argument: ${rest[i]}`);
+		const taken = flag === "--dry-run" ? { value: "yes", nextIndex: i } : takeFlagValue(rest, i, flag);
+		if ("error" in taken) return refuse(taken.error);
+		flags[flag] = taken.value;
+		i = taken.nextIndex;
+	}
+	const absent = known.filter((f) => !/^--(dry-run|packet|note)$/.test(f) && !flags[f]);
+	if (!known.length || absent.length) return refuse(`${absent.length ? `missing ${absent.join(", ")}` : `unknown action "${action}"`}\n${SPAWN_USAGE}`);
+
+	let brief: string;
+	try {
+		if (action !== "start") {
+			deps.out((action === "judge" ? judgePair(cfg, flags["--id"]!) : decidePair(cfg, flags["--id"]!, flags["--pick"]!, flags["--packet"], flags["--note"])).join("\n"));
+			return 0;
+		}
+		brief = readFileSync(path.resolve(flags["--brief-file"]!), "utf8");
+	} catch (err) {
+		return refuse(String(err));
+	}
+	const list = (flag: string): string[] => flags[flag]!.split(",").map((v) => v.trim()).filter(Boolean);
+	const { spent, problems, launch } = checkPair(cfg, {
+		id: flags["--id"]!,
+		agents: list("--agents"),
+		plans: list("--plans").map((p) => path.resolve(p)),
+		phase: flags["--phase"]!,
+		brief,
+		calls: Number(flags["--calls"]),
+		trusted: list("--trust"),
+	});
+	for (const state of await Promise.all(spent.map((r) => armState(r, cfg, deps)))) deps.out(state);
+	if (problems.length) return refuse(`refused:\n${problems.map((p) => `- ${p}`).join("\n")}`);
+	const first = launch[0];
+	if (!first) return 0;
+	deps.out(`base ${first.compare.base}\ncheck ${first.compare.check}\ntrusted ${first.compare.trusted.join(", ")}\ncalls per arm ${first.calls}`);
+	if (flags["--dry-run"]) {
+		deps.out(`would start ${launch.map((l) => l.name).join(", ")}; the spawn gates run only at launch`);
+		return 0;
+	}
+	// One after the other: a refused first arm must not leave a paid second one without a partner.
+	const launchAll = async ([l, ...later]: ArmLaunch[]): Promise<number> => {
+		if (!l) return 0;
+		const code = await runSpawn(["--agent", l.agent, "--name", l.name, "--plan", l.plan, "--phase", flags["--phase"]!, "--cwd", l.cwd, "--category", "implement", "--brief", brief, "--no-wait"], deps, l);
+		if (code === 0) return launchAll(later);
+		deps.err(`spawn compare: ${l.name} did not start or never took its brief; no further arm was started`);
+		return 1;
+	};
+	return launchAll(launch);
+}
+
 /**
  * Confirms a `--no-wait` helper picked its brief up: herdr reports `idle` both before pick-up and
  * for a long paste that never submitted (the unsent-brief bug — the paste sits in the input as an
@@ -429,6 +511,8 @@ async function finishNoWait(opts: {
 	fallbackFrom?: string;
 	failoverFrom?: string;
 	run?: number;
+	/** A comparison arm: a helper that never took its brief is a failed launch, so its twin is not paid for. */
+	arm: boolean;
 }): Promise<number> {
 	const pickedUp = await confirmPickUp(opts.runner, opts.handle);
 	if (!pickedUp) {
@@ -468,7 +552,7 @@ async function finishNoWait(opts: {
 		const failoverNote = opts.failoverFrom ? `, failover from ${opts.failoverFrom}` : "";
 		opts.out(`spawned ${opts.handle.name} in pane ${opts.handle.paneId} (${via}${failoverNote})`);
 	}
-	return 0;
+	return opts.arm && !pickedUp ? 1 : 0;
 }
 
 function loadBrief(parsed: ParsedLaunchArgs): string {
@@ -555,11 +639,12 @@ function nextSameRoleAgent(cfg: Config, failedAgent: string, now: number, brief:
  * Args:
  *     args (string[]): CLI arguments after `spawn`
  *     injectedDeps (SpawnDeps): Optional dependency overrides for tests
+ *     arm (ArmLaunch): Comparison arm, passed only by `spawn compare`; it never falls back to another harness or agent
  *
  * Returns:
  *     Promise<number>: Process exit code (0 success, 1 runtime/blocked/rate-limited error, 2 gate refusal or usage error)
  */
-export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Promise<number> {
+export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}, arm?: ArmLaunch): Promise<number> {
 	const deps: Required<SpawnDeps> = {
 		loadConfig: injectedDeps.loadConfig ?? (() => loadConfig()),
 		getAdapter: injectedDeps.getAdapter ?? getAdapter,
@@ -597,6 +682,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 	if (sub === "read") return runRead(args.slice(1), cfg, deps);
 	if (sub === "stop") return runStop(args.slice(1), cfg, deps);
 	if (sub === "sweep") return runSweep(args.slice(1), cfg, deps);
+	if (sub === "compare") return runCompare(args.slice(1), cfg, deps);
 
 	const parsed = parseLaunchArgs(args);
 	if ("error" in parsed) {
@@ -730,6 +816,23 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 			const resolvedProfile = profile;
 			runner = deps.getRunner(resolvedProfile.runner);
 			const activeRunner = runner;
+			const writeRow = (harnessName: string): number => appendRunRow(cfg, {
+				agent: agentId,
+				model: resolvedProfile.model ?? `${harnessName}:${resolvedProfile.agent}`,
+				plan: planPath ? canonicalPlan(planPath) : "",
+				phase: parsed.phase,
+				role: resolvedProfile.role,
+				category: parsed.category,
+				start: launchStart!,
+				cwd,
+				profile: resolvedProfile.agent,
+				briefHash: briefHashOf(brief),
+				revision: gitRevisionClean(cwd).revision ?? undefined,
+				callBudget: arm?.calls ?? briefBudget(brief) ?? undefined,
+				timeoutMs: resolvedProfile.timeoutMs,
+				compare: arm?.compare,
+				...(parsed.recoverRoot !== undefined ? { recoveryRoot: parsed.recoverRoot, attempt: recoveryAttempt } : {}),
+			});
 
 			const startWithHarness = async (harnessName: string): Promise<SpawnHandle> => {
 				const targetAdapter = deps.getAdapter({ harness: harnessName });
@@ -750,6 +853,13 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 					extra: { ...resolvedProfile.env, ...spec.env },
 				});
 				targetAdapter.prepareSubagentCwd?.(cwd, cfg);
+				if (arm) {
+					// The row comes first: a crash from here on costs a void trial, never a second paid run.
+					// Only the start that owns the row may write the cap.
+					run = writeRow(harnessName);
+					recordBudgets({ [agentId]: arm.calls }, cfg.paths);
+					if (subCallCap(agentId, cfg) !== arm.calls) throw new Error(`spawn: could not record the call budget of ${agentId}; no pane opened`);
+				}
 				return activeRunner.start({
 					name: agentId,
 					kind: spec.kind,
@@ -766,7 +876,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 			try {
 				handle = await startWithHarness(resolvedProfile.harness);
 			} catch (primaryErr) {
-				if (!resolvedProfile.fallbackHarness) throw primaryErr;
+				if (arm || !resolvedProfile.fallbackHarness) throw primaryErr;
 				const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
 				if (!parsed.json) {
 					deps.err(`spawn: ${resolvedProfile.harness} failed to start (${primaryMsg}); falling back to ${resolvedProfile.fallbackHarness}`);
@@ -776,25 +886,10 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 				handle = await startWithHarness(resolvedProfile.fallbackHarness);
 			}
 
-			// The pane exists: give the run its oc-runs row. A failed write leaves `run` undefined
-			// and every later end call skips — a ledger write must never fail the spawn.
+			// The pane exists: give the run its oc-runs row (an arm has one already). A failed write leaves
+			// `run` undefined and every later end call skips — a ledger write must never fail the spawn.
 			try {
-				run = appendRunRow(cfg, {
-					agent: agentId,
-					model: resolvedProfile.model ?? `${activeHarness}:${resolvedProfile.agent}`,
-					plan: planPath ? canonicalPlan(planPath) : "",
-					phase: parsed.phase,
-					role: resolvedProfile.role,
-					category: parsed.category,
-					start: launchStart!,
-					cwd,
-					profile: resolvedProfile.agent,
-					briefHash: briefHashOf(brief),
-					revision: gitRevisionClean(cwd).revision ?? undefined,
-					callBudget: briefBudget(brief) ?? undefined,
-					timeoutMs: resolvedProfile.timeoutMs,
-					...(parsed.recoverRoot !== undefined ? { recoveryRoot: parsed.recoverRoot, attempt: recoveryAttempt } : {}),
-				});
+				run ??= writeRow(activeHarness);
 			} catch {
 				// a failed ledger write must never fail the spawn
 			}
@@ -833,6 +928,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 					...(fallbackFrom ? { fallbackFrom } : {}),
 					...(failoverFrom ? { failoverFrom } : {}),
 					run,
+					arm: arm !== undefined,
 				});
 			}
 
@@ -902,7 +998,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 			}
 			const eventNow = nowSec();
 			const rateLimitHit = profile ? maybeRecordSpawnRateLimit(cfg, profile.agent, msg, eventNow) : false;
-			if (rateLimitHit && profile && attempt === 0) {
+			if (rateLimitHit && profile && !arm && attempt === 0) {
 				const nextAgent = nextSameRoleAgent(cfg, profile.agent, eventNow, brief, runningJobs);
 				if (nextAgent) {
 					keepPane = false;

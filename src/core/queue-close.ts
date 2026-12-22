@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, fstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { claimStoreFor } from "./team-client.ts";
 
@@ -9,7 +9,8 @@ import { tryLock } from "./file-lock.ts";
 import { deleteSpawnRecord, mainId } from "./guards.ts";
 import { activePlans, cancelledFile, cancelledLine, closeLog, expandHome, finishedEntry, finishedPath, gitOut as git, landed, prependFinished, sha, updateIndex } from "./queue/lib.ts";
 import { readEvents, scorePlanOnClose } from "./agent-score.ts";
-import { heavyRun } from "./heavy-run.ts";
+import { armCloseProblem } from "./compare.ts";
+import { heavyRun, heavyRunAt } from "./heavy-run.ts";
 import { fixedIncident } from "./incidents.ts";
 
 // P4 (plan 20261031_0911): the landing check lives in queue/lib.ts (queueProblems' landed lock
@@ -119,6 +120,8 @@ export function queueClose(args: string[], cfg: Config, source?: RunSource): num
 	if (cfg.score.require_on_close && plan.status !== "cancelled" && !readEvents(cfg).some(e => ["accept", "validate", "diagnose", "penalty"].includes(String(e.type)) && typeof e.plan === "string" && path.resolve(e.plan) === file))
 		die(`score.require_on_close is on and agent-score has no record for this plan; run \`agent-score accept|validate|diagnose|penalty ... --plan ${file}\` first`);
 	const cancelling = plan.status === "cancelled";
+	const unselected = cancelling ? undefined : armCloseProblem(cfg, plan);
+	if (unselected) die(unselected);
 	if (plan.worktree && (plan.file === plan.worktree || plan.file.startsWith(`${plan.worktree}/`))) {
 		// The plan file may sit under the named worktree when that worktree IS the main checkout
 		// (the main checkout is every plan's repo); only a linked worktree is refused.
@@ -165,39 +168,9 @@ export function queueClose(args: string[], cfg: Config, source?: RunSource): num
 		const cached = existsSync(doneCache) && readFileSync(doneCache, "utf8").trim() === doneKey;
 		if (cached) console.log(`queue-close: done check passed before for this state (cached ${doneKey})`);
 		else {
-			let scratch: string | undefined;
-			let linkedDeps: string | undefined;
-			if (detached) {
-				// A shared clone of the base, deliberately NOT a registered worktree: it never shows up
-				// in `git worktree list` and can be dropped with a plain delete when it stays clean.
-				scratch = mkdtempSync(path.join(STATE_DIR, "done-base-"));
-				const cloned = git(plan.repo, "clone", "-q", "--shared", ".", scratch);
-				// Resolve the base in the repo itself: inside the clone, refs/remotes/origin/* are the
-				// repo's LOCAL branches, so a base like refs/remotes/origin/main would be a stale local main.
-				const baseSha = git(plan.repo, "rev-parse", "--verify", `${base}^{commit}`);
-				const add = !cloned.ok ? cloned : !baseSha.ok ? baseSha : git(scratch, "checkout", "-q", "--detach", baseSha.out.trim());
-				if (!add.ok) {
-					rmSync(scratch, { recursive: true, force: true });
-					die(`could not check out ${base} for the done check: ${add.out}`);
-				}
-				// A clone carries no installed dependencies, so a check like `bun run typecheck` would
-				// find no tools: borrow the repo's untracked node_modules for the run only.
-				const deps = path.join(plan.repo, "node_modules");
-				if (existsSync(deps) && !existsSync(path.join(scratch, "node_modules"))) {
-					linkedDeps = path.join(scratch, "node_modules");
-					symlinkSync(deps, linkedDeps);
-				}
-			}
 			console.log(`queue-close: done check in ${detached ? `${base} (temporary worktree)` : runIn}: ${plan.doneCheck}`);
-			const dcStatus = heavyRun(["queue-close", path.basename(file), "--", "bash", "-lc", plan.doneCheck!], cfg, { cwd: scratch ?? runIn, timeout: 3600_000 });
-			if (scratch) {
-				// Drop only the borrowed link (never its target) before judging what the check left.
-				if (linkedDeps) rmSync(linkedDeps);
-				// Whatever the check left behind stays: a dirty scratch is kept for inspection, a clean
-				// one equals the base commit and is deleted outright.
-				if (git(scratch, "status", "--porcelain").out) console.log(`queue-close: kept the check scratch ${scratch}: the done check left changes in it`);
-				else rmSync(scratch, { recursive: true, force: true });
-			}
+			const check = ["queue-close", path.basename(file), "--", "bash", "-lc", plan.doneCheck!];
+			const dcStatus = detached ? heavyRunAt(plan.repo, base, check, cfg, die) : heavyRun(check, cfg, { cwd: runIn, timeout: 3600_000 });
 			if (dcStatus !== 0) {
 				rmSync(doneCache, { force: true });
 				if (!auto) {

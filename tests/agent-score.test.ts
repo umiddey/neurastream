@@ -151,6 +151,56 @@ function sub(id: string, model: string): Run {
 	};
 }
 
+/** Writes one ended oc-runs row per arm: trial id, arm, model, result (undefined = undecided). */
+function writeArms(cfg: Config, arms: [id: string, arm: 1 | 2, model: string, result?: string, label?: string][]): void {
+	const start = nowSec() - 100;
+	mkdirSync(cfg.paths.score_state, { recursive: true });
+	writeFileSync(join(cfg.paths.score_state, "oc-runs.jsonl"), arms.map(([id, arm, model, result, label]) => `${JSON.stringify({
+		agent: `cmp-${id}-${arm}`, model, category: "implement", start, launchStart: start, end: start + 50, exit: 0, final: true,
+		compare: { id, arm, ...(result ? { result } : {}), ...(label ? { label } : {}) },
+	})}\n`).join(""));
+}
+
+test("board, cohort and select count a comparison arm only after a verdict selected it", () => {
+	const cfg = cfgOf("score:\n  hidden_models: []\n");
+	writeArms(cfg, [["t1", 1, "won/m", "win", "B"], ["t1", 2, "lost/m", "loss", "A"], ["t2", 1, "open/m"], ["t2", 2, "open/n"], ["t3", 1, "tie/a", "tie", "A"], ["t3", 2, "tie/b", "tie", "B"]]);
+	for (const runs of [[], [sub("cmp-t1-1", "won/m"), sub("cmp-t1-2", "lost/m"), sub("cmp-t2-1", "open/m"), sub("cmp-t3-1", "tie/a"), sub("cmp-t3-2", "tie/b")]]) {
+		const source: RunSource = { listRuns: () => runs, mainSession: () => null };
+		const select = selectOut(cfg, ["select", "--category", "implement"], source);
+		for (const text of [board(cfg, source), select]) {
+			expect(text).toContain("won/m");
+			expect(text).toContain("tie/a");
+			expect(text).not.toMatch(/lost\/m|open\/|tie\/b/);
+		}
+	}
+	const none: RunSource = { listRuns: () => [], mainSession: () => null };
+	expect(cohortOut(cfg, ["cohort", "--category", "implement"], none)).toContain("Denominators: 2 attempt(s) total");
+});
+
+test("pairs reports each model pair with ties, voids, undecided trials, cost and served model", () => {
+	const cfg = cfgOf();
+	writeArms(cfg, [
+		// The arm order differs between trials; the pair stays one group.
+		["t1", 1, "m/a", "win", "A"], ["t1", 2, "m/b", "loss", "B"],
+		["t2", 1, "m/b", "win", "A"], ["t2", 2, "m/a", "loss", "B"],
+		["t3", 1, "m/a", "win", "B"], ["t3", 2, "m/b", "loss", "A"],
+		["t4", 1, "m/a", "tie", "A"], ["t4", 2, "m/b", "tie", "B"],
+		["t5", 1, "m/a", "void"], ["t5", 2, "m/b", "void"],
+		["t6", 1, "m/a"], ["t6", 2, "m/b"],
+		// Both arms were served by one model: no comparison, whatever the verdict says.
+		["t7", 1, "x/a", "win", "A"], ["t7", 2, "x/b", "loss", "B"],
+	]);
+	const runs = ["t1-1", "t2-2", "t3-1", "t4-1", "t5-1", "t6-1"].map((n) => sub(`cmp-${n}`, "m/a"));
+	runs.push(sub("cmp-t1-2", "m/b"), sub("cmp-t7-1", "x/same"), sub("cmp-t7-2", "x/same"));
+	const text = cohortOut(cfg, ["pairs", "--days", "7"], { listRuns: () => runs, mainSession: () => null });
+	expect(text).toContain("m/a vs m/b: 6 trial(s), 1 tie, 1 void, 1 undecided, 0 possible leak");
+	expect(text).toMatch(/m\/a: 2 of 3 decided \(95% Wilson \d+% to \d+%\), cost 6\.00, served m\/a\n/);
+	expect(text).toMatch(/m\/b: 1 of 3 decided \(.*\), cost unknown, served .*unknown/);
+	expect(text).toContain("x/a vs x/b: 1 trial(s), 0 tie, 1 void");
+	expect(text).toContain("x/a: 0 of 0 decided, cost 1.00, served x/same");
+	expect(text).toContain("Reviewer cost is not included.");
+});
+
 test("gate sees the lost points: a flipped worker ranks below an unflipped one", () => {
 	const cfg = cfgOf();
 	mkdirSync(cfg.paths.score_state, { recursive: true });

@@ -351,6 +351,7 @@ test("agent-score matches the original", () => {
 		s.split("\n")
 			.filter(l => !l.startsWith("  agent-score validate") && !l.startsWith("        validation phase with proof")
 				&& !l.startsWith("  agent-score backfill-planners") && !l.startsWith("        score every archived closed plan")
+				&& !l.startsWith("  agent-score pairs")
 				&& !l.startsWith("        accept/diagnose/validate/penalty: [--start") && !l.startsWith("        [--reviewed-commit <sha>]")
 				&& !l.startsWith("        Without --start,"))
 			.join("\n")

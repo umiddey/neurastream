@@ -29,6 +29,23 @@ export function ocRunsLog(cfg: Config): string {
 	return join(cfg.paths.score_state, "oc-runs.jsonl");
 }
 
+/** The comparison a run is an arm of: `base` is the common commit, `input` the sha256 over all both arms were given; `judge` adds the check's `exit` at `commit` and the `packet` sha256. */
+export interface CompareArm {
+	id: string; arm: 1 | 2; base: string; input: string; check: string; trusted: string[];
+	label?: "A" | "B"; commit?: string; packet?: string; exit?: number; leak?: boolean;
+	result?: "win" | "loss" | "tie" | "void"; note?: string;
+}
+
+/** True when a verdict selected this arm: it won, or it is label A of a tie (the coin was already tossed). */
+export function armWon(arm: CompareArm): boolean {
+	return arm.result === "win" || (arm.result === "tie" && arm.label === "A");
+}
+
+/** Agent names of the arms no verdict selected (yet). An arm's name is never reused, so scoring can skip it by name. */
+export function unselectedArms(cfg: Config): Set<string> {
+	return new Set(readRunRows(cfg).filter(r => r?.compare && !armWon(r.compare as CompareArm)).map(r => String(r.agent)));
+}
+
 /** One parsed oc-runs row. */
 export interface OcRunRow { [k: string]: unknown }
 /** Every oc-runs row that parses, in file order. Recovery reconciliation reads these; no lock (callers that need one hold the log lock). */
@@ -40,11 +57,17 @@ export function readRunRows(cfg: Config): OcRunRow[] {
 	} catch { return []; }
 }
 
-export function appendRunRow(cfg: Config, row: { agent: string; model: string; plan: string; cwd: string; start: number; phase?: string; role?: string; category?: string; recoveryRoot?: number; attempt?: number; profile?: string; briefHash?: string; revision?: string; callBudget?: number; timeoutMs?: number }): number {
+export function appendRunRow(cfg: Config, row: { agent: string; model: string; plan: string; cwd: string; start: number; phase?: string; role?: string; category?: string; recoveryRoot?: number; attempt?: number; profile?: string; briefHash?: string; revision?: string; callBudget?: number; timeoutMs?: number; compare?: CompareArm }): number {
 	const log = join(cfg.paths.score_state, "oc-runs.jsonl");
 	mkdirSync(dirname(log), { recursive: true });
 	return withFileLock(`${log}.lock`, () => {
 		const start = row.start;
+		const arm = row.compare;
+		// Checked under the lock: of two concurrent starts only one may own an arm.
+		if (arm && readRunRows(cfg).some(r => {
+			const other = r?.compare as CompareArm | undefined;
+			return other?.id === arm.id && (other.arm === arm.arm || other.input !== arm.input || other.base !== arm.base || other.result !== undefined);
+		})) throw new Error(`comparison ${arm.id}: arm ${arm.arm} is already recorded, or the id was started with other input`);
 		const rec: Record<string, unknown> = {
 			agent: row.agent,
 			model: row.model,
@@ -62,52 +85,39 @@ export function appendRunRow(cfg: Config, row: { agent: string; model: string; p
 		...(row.revision ? { revision: row.revision } : {}),
 		...(row.callBudget !== undefined ? { callBudget: row.callBudget } : {}),
 		...(row.timeoutMs !== undefined ? { timeoutMs: row.timeoutMs } : {}),
+		...(arm ? { compare: arm } : {}),
 		};
 		appendFileSync(log, `${pyDumps(rec)}\n`);
 		return start;
 	});
 }
 
+/** Lets `change` edit the parsed rows under the log lock and rewrites the file when it returns true; a line that does not parse is kept as it is. */
+export function rewriteRunRows(cfg: Config, change: (rows: OcRunRow[]) => boolean): void {
+	const log = ocRunsLog(cfg);
+	withFileLock(`${log}.lock`, () => {
+		const lines = readFileSync(log, "utf8").split("\n").filter(l => l.trim()).map(l => {
+			try { return JSON.parse(l) as OcRunRow; } catch { return l; }
+		});
+		if (change(lines.filter(l => typeof l !== "string"))) writeAtomicSync(log, lines.map(l => `${typeof l === "string" ? l : pyDumps(l)}\n`).join(""));
+	});
+}
+
 /**
  * Stamps `end`/`exit`/`final` (plus optional `tail`) on the row `appendRunRow` wrote for `agent`
- * at `start` and rewrites the file in place; every other line is re-dumped as today, keeping the
- * original line when it does not parse. No-op when the row is missing or already has `end` —
- * two Mains' sweeps can both see a pane go.
+ * at `start`. No-op when the row is missing or already has `end` — two Mains' sweeps can both
+ * see a pane go.
  */
 export function endRunRow(cfg: Config, agent: string, start: number, fields: { exit: number; final: boolean; tail?: string; failedOver?: boolean }): void {
-	const log = join(cfg.paths.score_state, "oc-runs.jsonl");
-	withFileLock(`${log}.lock`, () => {
-		const lines = readFileSync(log, "utf8").split("\n").filter(l => l.trim());
-		const idx = lines.findIndex(l => {
-			try {
-				const r = JSON.parse(l) as { agent?: unknown; start?: unknown };
-				return r.agent === agent && r.start === start;
-			} catch {
-				return false;
-			}
-		});
-		if (idx < 0) return;
-		const rec = JSON.parse(lines[idx]!) as Record<string, unknown>;
-		if (rec.end !== undefined) return;
+	rewriteRunRows(cfg, rows => {
+		const rec = rows.find(r => r?.agent === agent && r.start === start);
+		if (!rec || rec.end !== undefined) return false;
 		rec.end = new PyFloat(JSON.parse(pyDumps(new PyFloat(nowSec()))) as number);
 		rec.exit = fields.exit;
 		rec.final = fields.final;
 		if (fields.tail !== undefined) rec.tail = fields.tail;
 		if (fields.failedOver) rec.failedOver = true;
-		const finished = pyDumps(rec);
-		writeAtomicSync(
-			log,
-			lines
-				.map((l, i) => {
-					if (i === idx) return finished;
-					try {
-						return pyDumps(JSON.parse(l));
-					} catch {
-						return l; // keep the original line on parse failure
-					}
-				})
-				.join("\n") + "\n",
-		);
+		return true;
 	});
 }
 
