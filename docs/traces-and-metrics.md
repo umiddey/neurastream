@@ -56,6 +56,87 @@ All trace commands read session files read-only and support `<runId | --since <w
 - **`metrics releases [--days N] [--json]`**: Before/after stats per `v*` tag (`$/feature`, `features/day`, `main calls/feature`, `tokens/call`, `fix plans/feature`, and configured `metrics.product_cmds`).
 - Recording helpers: `metrics ci <repo-dir> <mr-id>`, `metrics false-alarm <log-ts> --why "<text>"`, `metrics rule "<text>" --approved|--rejected`.
 
+### Read-only overnight replay
+
+```sh
+neurastream metrics report \
+  --from 2026-12-15T20:00:00Z --to 2026-12-16T00:00:00Z \
+  --compare 2026-12-14T20:00:00Z,2026-12-15T00:00:00Z \
+  --attention attention.json --json
+```
+
+Bounds require real ISO calendar dates with `Z` or a numeric offset. Windows are
+half-open and comparisons must have equal elapsed seconds, including across DST.
+Overlapping comparison windows are independent, not additive. Do not mix this mode
+with `--days`. Omit `--json` for the same aggregates as text.
+
+Replay reads retained runs, scores, traces, incidents, recovery evidence and local
+git history. It does not write notes, heartbeats, locks or caches, fetch history,
+send notices or reconcile recovery. The default report still writes notes and a
+heartbeat. All comparison windows share one prepared ledger and episode/timeline
+snapshot.
+
+Seconds use this precedence: successful timed tool activity, recorded stall,
+quota wait, historical no-ready idle, unknown. Concurrency counts once. Activity
+is a proxy, not verified output or productive hours. Stalls are lower bounds that
+stop at the last recorded sighting. Open quota waits stop at their last explicit
+observation. Current queue state is never historical readiness: without retained
+snapshots, gaps remain unknown.
+
+A verified close needs complete, ticked plan content in the exact archive commit,
+plus accepted implementation commits reachable from the locally recorded remote
+default ref. Its time is the archive commit's committer time, not a forge merge.
+Cancelled/archive-only plans, worker success and generic CI records do not prove
+delivery. Missing/shallow history or unmatched squash commits leave proof unknown.
+Validations stay separate. Recovery rates use exact root cohorts and dated
+replacement acceptance/validation or terminal failure; pending/unknown cases stay
+outside the resolved denominator. Future acceptance does not change an earlier night.
+
+Cost keeps the existing 3B allocation: each worker attempt enters once, at its
+first user message (then start/last-write fallback); explicit plan links are direct,
+text mentions are estimated. Main messages split hourly buckets across named plans;
+bare hours are unattributed. No duration proration. Undated costs, absent prices
+and unknown beginnings remain separate. Failed work is not abandoned without dated
+cancellation/discard evidence and no accepted replacement.
+
+Record actual owner attention, including the next morning's review, in a read-only
+JSON array. Each parent matches one requested window:
+
+```json
+[{
+  "from": "2026-12-15T20:00:00Z",
+  "to": "2026-12-16T00:00:00Z",
+  "interventionsComplete": true,
+  "reviewComplete": true,
+  "intervals": [
+    {"from": "2026-12-15T21:00:00Z", "to": "2026-12-15T21:05:00Z", "kind": "intervention", "source": "timer-1"},
+    {"from": "2026-12-16T08:00:00Z", "to": "2026-12-16T08:10:00Z", "kind": "morning-review", "source": "review-timer"}
+  ]
+}]
+```
+
+Interventions must be inside their parent window; morning review starts at or after
+its end. Duplicate intervals count once; overlapping measured spans are unioned.
+A source cannot belong to two windows. Empty interventions with
+`interventionsComplete: true` explicitly means none. Both completeness flags and
+positive measured hours are required for closes per owner-hour; otherwise the
+value is null with a reason. Message/correction/question counts are lower-bound
+proxies with retained-range/undated/cache coverage, not interventions or human
+minutes. Deferred notices, confirmed digest deliveries and incident groups are
+separate from owner attention.
+
+The four-hour test fixture has 7,200 activity seconds, 1,800 stall seconds,
+1,800 wait seconds and 3,600 unknown seconds. A failed root followed by an accepted
+replacement gives recovery 1/1. One verified close and 300 intervention + 600 review
+seconds give 900 owner seconds and 4 closes per owner-hour. Direct $2 + estimated
+$1 + unattributed $1 = $4; unknown evidence remains separate.
+
+Comparisons are primary minus each comparison window. Each metric requires a
+compatible evidence basis and complete relevant coverage; suppressed deltas carry
+a reason. Stall and message lower bounds cannot establish an improvement. Null
+values and zero baselines never produce percentage changes. Output contains
+aggregates and evidence limits, never message text or measurement source references.
+
 ## Self-improvement (`neurastream incident`) and rule tuning (`neurastream rules`)
 
 Incidents are stored in `<queue_state>/incidents.jsonl` and fed by real-time detectors (`D1` ledger contradiction, `D2` tool crash, `D3` block loop, `D4` owner correction, `D6`/`D7` trace actions & unreported findings, `D8` block-then-bypass), daily/weekly metric regressions, `neurastream watch`, `neurastream incident add`, and plan `Findings:` lines.

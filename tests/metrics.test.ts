@@ -1,5 +1,6 @@
 import { afterAll, expect, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Run, RunSource, TraceEvent } from "../src/core/adapter.ts";
@@ -18,6 +19,15 @@ import {
 	spendEconomics,
 	spendLines,
 	windows,
+	replayRequest,
+	replaySpans,
+	replayPartition,
+	replayMeasurements,
+	measuredAttention,
+	prepareReplayAttention,
+	replayAttention,
+	replayAlerts,
+	replayComparison,
 	type Inputs,
 } from "../src/core/metrics.ts";
 import { featuresCmd, recordCharge, recordCi, recordFalseAlarm, recordRule, releasesCmd, reportCmd } from "../src/cli/metrics.ts";
@@ -26,8 +36,13 @@ import { activityWindow, prepareActivity, prepareLedger } from "../src/core/resu
 import type { IncidentView } from "../src/core/incidents.ts";
 import { buildHandoff, noteRequest } from "../src/core/rollover.ts";
 import { metricsDueLine } from "../src/core/main-start.ts";
+import { efficiencyRules } from "../src/core/trace-efficiency.ts";
+import { queueDependencies } from "../src/core/queue/lib.ts";
+import { prepareReplayResults, replayResults, type PlanNode } from "../src/core/results.ts";
+import * as resultsModule from "../src/core/results.ts";
+import { prepareReplayRecovery, replayRecovery } from "../src/core/episodes.ts";
 
-const TMP = mkdtempSync(join(tmpdir(), "metrics-"));
+const TMP = realpathSync(mkdtempSync(join(tmpdir(), "metrics-"))); // macOS: /var is a link to /private/var
 // Inherited QUEUE_* paths are the bunfig preload's job now (plan 20261031_0911 P3).
 afterAll(() => {
 	rmSync(TMP, { recursive: true, force: true });
@@ -45,6 +60,233 @@ function run(over: Partial<Run> & Pick<Run, "id" | "kind" | "lastWriteAt">): Run
 function iso(ts: number): string {
 	return new Date(ts * 1000).toISOString();
 }
+
+test("explicit windows use elapsed seconds across midnight and both DST transitions", () => {
+	for (const [from, to, seconds] of [
+		["2026-12-15T23:00:00Z", "2026-12-16T01:00:00Z", 7200],
+		["2026-03-08T01:00:00-05:00", "2026-03-08T04:00:00-04:00", 7200],
+		["2026-11-01T00:00:00-04:00", "2026-11-01T03:00:00-05:00", 14400],
+	] as const) {
+		const w = replayRequest(["--from", from, "--to", to]).windows[0]!;
+		expect(w.to - w.from).toBe(seconds);
+		expect(replayPartition(w, []).unknown).toBe(seconds);
+	}
+});
+
+test("invalid replay requests exit 2 before evidence reads or notes writes", () => {
+	const cfg = cfgWith(join(TMP, "invalid-replay"), "");
+	let listings = 0;
+	const source = { listRuns: () => { listings++; return []; }, mainSession: () => null };
+	const base = ["--from", "2026-12-15T20:00:00Z", "--to", "2026-12-16T00:00:00Z"];
+	const errors = [
+		["--json"], ["--from"], ["--to", base[3]!], ["--from", "", "--to", base[3]!],
+		["--from", "2026-02-30T00:00:00Z", "--to", base[3]!],
+		["--from", "2026-12-15T20:00:00", "--to", base[3]!],
+		["--from", "2026-12-15T20:00:00+24:00", "--to", base[3]!],
+		["--from", base[3]!, "--to", base[1]!],
+		["--from", base[1]!, "--to", base[1]!],
+		[...base, "--days", "1"], [...base, "--compare", base[1]!],
+		[...base, "--compare", `${base[1]},${base[3]}`],
+		[...base, "--compare", "2026-12-14T20:00:00Z,2026-12-14T21:00:00Z"],
+		[...base, "--from", base[1]!], [...base, "--json", "--json"],
+		["--from", "Infinity", "--to", base[3]!],
+	];
+	const stderr = spyOn(console, "error").mockImplementation(() => {});
+	try { for (const args of errors) expect(reportCmd(cfg, source, args, NOW)).toBe(2); }
+	finally { stderr.mockRestore(); }
+	expect(listings).toBe(0);
+	expect(() => readFileSync(join(cfg.paths.notes, "metrics.md"))).toThrow();
+});
+
+function timedPair(id: string, from: number | null, to: number | null, tool = "edit", args = {}): TraceEvent[] {
+	return [
+		{ kind: "toolCall", runId: id, callId: id, ts: from, tool, args },
+		{ kind: "toolResult", runId: id, callId: id, ts: to, isError: false },
+	];
+}
+
+test("replay partition clips evidence and unions concurrency by precedence without inventing silence", () => {
+	const cfg = cfgWith(join(TMP, "partition"), "");
+	const rules = efficiencyRules(cfg);
+	const traces = [...timedPair("a", -20, 40), ...timedPair("b", 20, 60), ...timedPair("untimed", null, 90), ...timedPair("reverse", 90, 80),
+		...timedPair("poll", 60, 100, rules.shell_tools[0], { command: "sleep 10" })];
+	const stall = { ...incident("stall", 30, null), kind: "worker-stall", fingerprint: "watch:worker-stall:worker@1", lastSeen: 70, count: 5 };
+	const spans = replaySpans(traces, [{ type: "limit", since: 50_000, back_at: 80_000 }, { type: "limit", since: 80_000, minutes: 0.1 }], [stall], rules);
+	const seconds = replayPartition({ from: 0, to: 100 }, spans);
+	expect(seconds).toEqual({ activity: 60, stall: 10, wait: 16, idle: 0, unknown: 14 });
+	expect(Object.values(seconds).reduce((a, b) => a + b, 0)).toBe(100);
+	expect(replayPartition({ from: 0, to: 100 }, replaySpans([], [], [], rules, [
+		{ from: 86, to: 95, dependencies: queueDependencies([]) },
+	]))).toEqual({ activity: 0, stall: 0, wait: 0, idle: 9, unknown: 91 });
+	expect(replayPartition({ from: 90, to: 100 }, spans).unknown).toBe(10);
+});
+
+test("measured attention deduplicates and unions intervention plus morning review, with explicit null denominators", () => {
+	const w = { from: NOW, to: NOW + 14400 }, parent = { from: iso(w.from), to: iso(w.to), interventionsComplete: true, reviewComplete: true };
+	const intervention = { from: iso(NOW + 100), to: iso(NOW + 400), kind: "intervention", source: "timer-1" };
+	const review = { from: iso(w.to), to: iso(w.to + 600), kind: "morning-review", source: "review" };
+	const measurement = replayMeasurements([{ ...parent, intervals: [intervention, intervention, review] }], [w]).get(JSON.stringify(w));
+	expect(measuredAttention(measurement, 1)).toMatchObject({ interventions: 1, interventionSeconds: 300, reviewSeconds: 600, recordedSeconds: 900, hours: 0.25, closuresPerOwnerHour: 4 });
+	const overlap = replayMeasurements([{ ...parent, intervals: [intervention, { ...intervention, from: iso(NOW + 200), to: iso(NOW + 500) }] }], [w]).get(JSON.stringify(w));
+	expect(measuredAttention(overlap, 1)).toMatchObject({ interventions: 1, interventionSeconds: 400 });
+	const morningOnly = replayMeasurements([{ ...parent, intervals: [review] }], [w]).get(JSON.stringify(w));
+	expect(measuredAttention(morningOnly, 1)).toMatchObject({ interventions: 0, hours: 1 / 6, closuresPerOwnerHour: 6 });
+	const empty = replayMeasurements([{ ...parent, intervals: [] }], [w]).get(JSON.stringify(w));
+	expect(measuredAttention(empty, 0)).toMatchObject({ interventions: 0, hours: null, closuresPerOwnerHour: null, reason: "zero measured owner hours" });
+	expect(measuredAttention(undefined, 1)).toMatchObject({ interventions: null, hours: null, closuresPerOwnerHour: null });
+	expect(measuredAttention({ ...measurement!, reviewComplete: false }, 1).hours).toBeNull();
+	for (const intervals of [
+		[{ ...intervention, from: iso(w.from - 1) }], [{ ...intervention, to: iso(w.to + 1) }],
+		[{ ...review, from: iso(w.to - 1) }], [{ ...intervention, to: intervention.from }],
+		[{ ...intervention, source: "" }], [{ ...intervention, kind: "guess" }],
+		[{ ...intervention, from: "2026-02-30T00:00:00Z" }],
+	]) expect(() => replayMeasurements([{ ...parent, intervals }], [w])).toThrow();
+	expect(() => replayMeasurements([{ ...parent, intervals: [] }, { ...parent, intervals: [] }], [w])).toThrow();
+	expect(() => replayMeasurements([{ ...parent, intervals: [] }], [])).toThrow();
+	const other = { from: w.from + 14400, to: w.to + 14400 };
+	expect(() => replayMeasurements([{ ...parent, intervals: [review] },
+		{ from: iso(other.from), to: iso(other.to), intervals: [{ ...review, from: iso(other.to), to: iso(other.to + 600) }] }], [w, other])).toThrow();
+});
+
+test("timestamped attention filters boundaries and machine rollover, deduplicates cache mirrors and exposes unknown coverage", () => {
+	const messages = [
+		{ role: "user", cost: 0, ts: NOW, text: "wrong fix" },
+		{ role: "user", cost: 0, ts: NOW + 1, text: noteRequest("/tmp/metrics/note.md") },
+		{ role: "assistant", cost: 0, ts: NOW + 2, text: "Proceed?" },
+		{ role: "user", cost: 0, ts: NOW + 10, text: "outside" },
+		{ role: "user", cost: 0, ts: null, text: "undated" },
+	];
+	const main = run({ id: "main", kind: "main", lastWriteAt: NOW + 100, messages });
+	const prep = prepareReplayAttention([main, main], [{ at: NOW, text: "wrong fix" }], [{ at: NOW + 2, answer: "Proceed?" }]);
+	expect(replayAttention(prep, { from: NOW, to: NOW + 10 }, [/wrong/])).toMatchObject({ users: 1, corrections: 1, questions: 1, basis: "transcript", lowerBound: true, undated: 2 });
+	const fallback = prepareReplayAttention([], [{ at: NOW, text: "wrong fix" }, { at: NOW, text: "wrong  fix" }], []);
+	expect(replayAttention(fallback, { from: NOW, to: NOW + 10 }, [/wrong/])).toMatchObject({ users: 1, basis: "cache-fallback" });
+	expect(replayAttention(prepareReplayAttention([], [], []), { from: NOW, to: NOW + 10 }, [])).toMatchObject({ users: 0, retainedFrom: null, coverage: "truncated/unknown (last 50 messages, 20 answers)" });
+});
+
+test("deferred and sent evidence is separate from interventions and never multiplies sightings", () => {
+	const events = [{ type: "attention-deferred", incident: "i", ts: NOW }, { type: "attention-deferred", incident: "i", ts: NOW + 1 },
+		{ type: "attention-digest-queued", date: "d", ts: NOW }, { type: "attention-digest-failed", date: "d", ts: NOW },
+		{ type: "attention-digest-sent", date: "d", ts: NOW }, { type: "attention-digest-sent", date: "d", ts: NOW + 1 }];
+	expect(replayAlerts(events, [incident("i", NOW, null), incident("i", NOW, null)], { from: NOW, to: NOW + 10 })).toEqual({ deferred: 1, digestDeliveries: 1, incidentGroups: 1 });
+	expect(measuredAttention(undefined, 0).interventions).toBeNull();
+});
+
+test("four-hour fixture conserves activity, costs, recovery and measured attention", () => {
+	const w = { from: NOW, to: NOW + 14400 }, cfg = cfgWith(join(TMP, "four-hours"), "");
+	const stem = "20010801_0900_fixture", repo = join(TMP, "fixture-repo"), plan = `${repo}/docs/plans/${stem}.md`;
+	const plans: PlanNode[] = [{ file: plan, stem, repo, parents: [], ambiguous: [], archived: true, closed: true, closedAt: NOW + 10000 }];
+	const worker = (id: string, start: number, cost: number, status: Run["status"]): Run =>
+		run({ id, kind: "sub", lastWriteAt: start + 10, startedAt: start, endedAt: start + 10, launchStart: start, plan, phase: "P1", cost, status,
+			messages: [{ role: "user", text: "work", ts: start, cost: 0 }] });
+	const root = worker("root", NOW + 1, 1, "died"), replacement = worker("replacement", NOW + 100, 1, "done");
+	const main = run({ id: "main", kind: "main", startedAt: NOW - 1, lastWriteAt: NOW + 8000, messages: [
+		{ role: "assistant", ts: NOW + 1, text: stem, cost: 1 },
+		{ role: "assistant", ts: NOW + 7200, text: "unattributed", cost: 1 },
+	] });
+	const scores = [
+		{ type: "failure", agent: "root", launchStart: root.launchStart, plan, phase: "P1", ts: NOW + 20 },
+		{ type: "accept", agent: "replacement", launchStart: replacement.launchStart, plan, phase: "P1", ts: NOW + 200, commits: ["abcdef12"] },
+	];
+	const prep = prepareReplayResults([root, root, replacement, main], plans, scores, [], null);
+	// Projection uses prepared proof; results.test.ts exercises actual local git proof.
+	prep.closures = [{ key: `${repo}/${stem}`, ts: NOW + 10000, reason: null, commits: ["abcdef12"] }];
+	const outcomes = replayResults(prep, w);
+	expect(outcomes.closures).toBe(1);
+	expect(outcomes.costs).toMatchObject({ direct: 2, estimated: 1, unattributed: 1, spend: 4, undated: 0, missingPrices: 0 });
+	expect(outcomes.outcomeCosts).toMatchObject({ failed: 1, accepted: 1, abandoned: 0 });
+	const spans = replaySpans([...timedPair("first", NOW - 1, NOW + 3600), ...timedPair("second", NOW + 1800, NOW + 7200)],
+		[{ type: "limit", since: (NOW + 9000) * 1000, back_at: (NOW + 10800) * 1000 }],
+		[{ ...incident("stall-fixture", NOW + 7200, null), kind: "worker-stall", fingerprint: "watch:worker-stall:root@1", lastSeen: NOW + 9000 }],
+		efficiencyRules(cfg));
+	expect(replayPartition(w, spans)).toEqual({ activity: 7200, stall: 1800, wait: 1800, idle: 0, unknown: 3600 });
+	const recovery = prepareReplayRecovery(prep.runs, scores, [], [
+		{ agent: "root", start: root.launchStart, plan, phase: "P1" },
+		{ agent: "replacement", start: replacement.launchStart, plan, phase: "P1", recoveryRoot: root.launchStart, end: NOW + 110, exit: 0 },
+	]);
+	expect(replayRecovery(recovery, w)).toMatchObject({ cohort: 1, accepted: 1, failed: 0, pending: 0, unknown: 0, rate: 1 });
+	const measured = replayMeasurements([{ from: iso(w.from), to: iso(w.to), interventionsComplete: true, reviewComplete: true, intervals: [
+		{ from: iso(NOW + 100), to: iso(NOW + 400), kind: "intervention", source: "timer" },
+		{ from: iso(w.to), to: iso(w.to + 600), kind: "morning-review", source: "review" },
+	] }], [w]);
+	expect(measuredAttention(measured.get(JSON.stringify(w)), outcomes.closures)).toMatchObject({
+		recordedSeconds: 900, hours: 0.25, closuresPerOwnerHour: 4, interventions: 1,
+	});
+});
+
+test("replay comparisons require compatible complete evidence and never divide by zero or null", () => {
+	const coverage = { basis: "measured", complete: true, reason: null };
+	const value = (n: number | null) => ({ value: n, coverage });
+	expect(replayComparison({ n: value(4) }, { n: value(2) }).n).toEqual({ absolute: 2, percent: 100, reason: null });
+	expect(replayComparison({ n: value(4) }, { n: value(0) }).n).toMatchObject({ absolute: 4, percent: null, reason: "zero baseline; percentage unavailable" });
+	expect(replayComparison({ n: value(null) }, { n: value(2) }).n).toMatchObject({ absolute: null, percent: null, reason: "null value or denominator" });
+	expect(replayComparison({ n: value(4) }, { n: { value: 2, coverage: { ...coverage, basis: "cache" } } }).n).toMatchObject({ absolute: null, reason: "incompatible evidence basis" });
+	expect(replayComparison({ n: { value: 4, coverage: { ...coverage, complete: false, reason: "partial pricing" } } }, { n: value(2) }).n).toMatchObject({ absolute: null, reason: "partial pricing" });
+	expect(replayComparison({ n: value(4) }, {}).n).toMatchObject({ absolute: null, reason: "baseline unavailable" });
+});
+
+/** Inventory directories and file bytes/mtime; reading may change access time only. */
+function inventory(root: string): unknown[] {
+	return readdirSync(root, { withFileTypes: true }).toSorted((a, b) => a.name.localeCompare(b.name)).map(entry => {
+		const file = join(root, entry.name), stat = statSync(file);
+		return [entry.name, stat.mtimeMs, entry.isDirectory() ? inventory(file) : readFileSync(file).toString("base64")];
+	});
+}
+
+test("real CLI text and JSON are deterministic and read-only; legacy report keeps notes and heartbeat", () => {
+	const home = join(TMP, "real-replay"), cfg = cfgWith(home, "");
+	cfg.paths.work_roots = [join(home, "work")];
+	mkdirSync(join(home, ".config/neurastream"), { recursive: true });
+	mkdirSync(cfg.paths.score_state, { recursive: true });
+	mkdirSync(cfg.paths.queue_state, { recursive: true });
+	const attention = join(home, "attention.json"), w = { from: NOW, to: NOW + 14400 };
+	writeFileSync(attention, JSON.stringify([{ from: iso(w.from), to: iso(w.to), interventionsComplete: true, reviewComplete: true, intervals: [] }]));
+	writeFileSync(join(cfg.paths.score_state, "metrics.jsonl"), JSON.stringify({ type: "limit", since: NOW * 1000, minutes: 30 }) + "\n");
+	writeFileSync(join(home, ".config/neurastream/config.yml"), JSON.stringify({ paths: { queue_state: cfg.paths.queue_state, score_state: cfg.paths.score_state, queue_index: cfg.paths.queue_index, work_roots: cfg.paths.work_roots } }));
+	const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("QUEUE_")));
+	env.HOME = home;
+	env.BUN_RUNTIME_TRANSPILER_CACHE_PATH = "0"; // Bun itself must not write into the compared home
+	const cli = (args: string[]) => spawnSync(process.execPath, ["src/cli/main.ts", "metrics", "report", ...args], {
+		cwd: join(import.meta.dir, ".."), env, encoding: "utf8",
+	});
+	const before = inventory(home), args = ["--from", iso(w.from), "--to", iso(w.to), "--attention", attention];
+	const text = cli(args), textAgain = cli(args), json = cli([...args, "--json"]), jsonAgain = cli([...args, "--json"]);
+	for (const r of [text, textAgain, json, jsonAgain]) { expect(r.status).toBe(0); expect(r.stderr).toBe(""); }
+	expect(textAgain.stdout).toBe(text.stdout);
+	expect(jsonAgain.stdout).toBe(json.stdout);
+	expect(text.stdout).toContain("Verified closes (not forge merges): 0");
+	expect(text.stdout).toContain("Measured owner attention:");
+	expect(text.stdout).toContain("Evidence coverage:");
+	expect(JSON.parse(json.stdout)[0]).toMatchObject({
+		from: iso(w.from), to: iso(w.to), seconds: { activity: 0, stall: 0, wait: 1800, idle: 0, unknown: 12600 },
+		attention: { interventions: 0, hours: null, closuresPerOwnerHour: null, reason: "zero measured owner hours" },
+		coverage: { duration: { complete: false }, cost: { complete: false } },
+	});
+	expect(cli(["--json"]).status).toBe(2);
+	expect(cli(["--from", "2026-02-30T00:00:00Z", "--to", iso(w.to)]).status).toBe(2);
+	expect(inventory(home)).toEqual(before);
+	expect(cli(["--days", "1"]).status).toBe(0);
+	expect(readFileSync(join(cfg.paths.notes, "metrics.md"), "utf8")).toContain("Self-metrics:");
+	expect(JSON.parse(readFileSync(join(cfg.paths.queue_state, "heartbeats/metrics-report.json"), "utf8")).ok).toBe(true);
+});
+
+test("comparison windows share one retained listing and one ledger preparation", () => {
+	const cfg = cfgWith(join(TMP, "shared-replay"), "");
+	cfg.paths.work_roots = [];
+	let listings = 0;
+	const source = { listRuns: () => { listings++; return []; }, mainSession: () => null };
+	const prepare = spyOn(resultsModule, "prepareReplayResults"), log = spyOn(console, "log").mockImplementation(() => {});
+	try {
+		expect(reportCmd(cfg, source, ["--from", iso(NOW), "--to", iso(NOW + 14400), "--json",
+			"--compare", `${iso(NOW - 14400)},${iso(NOW)}`, "--compare", `${iso(NOW - 7200)},${iso(NOW + 7200)}`], NOW)).toBe(0);
+		expect(listings).toBe(1);
+		expect(prepare).toHaveBeenCalledTimes(1);
+		const output = JSON.parse(String(log.mock.calls[0]![0]));
+		expect(output).toHaveLength(3);
+		expect(output[1].comparison.metrics.spend).toMatchObject({ absolute: null, percent: null });
+		expect(output[1].comparison.metrics.spend.reason).toContain("incomplete");
+	} finally { prepare.mockRestore(); log.mockRestore(); }
+});
 
 test("BLOCK parsing accepts bare and Main-id lines but not notes mentioning BLOCK", () => {
 	const ts = iso(NOW);
