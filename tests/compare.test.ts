@@ -1,17 +1,18 @@
 // `neurastream spawn compare`: two arms, one task, a blind choice. Real git repos in a temp HOME, fixture runners only.
 
-import { afterAll, beforeEach, expect, test } from "bun:test";
+import { afterAll, beforeEach, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runSpawn } from "../src/cli/spawn.ts";
 import { nowSec, strftime } from "../src/core/clock.ts";
-import { armRows, checkPair } from "../src/core/compare.ts";
+import { armRows, checkPair, type ArmRow } from "../src/core/compare.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
 import { recordBudgets, subCallCap } from "../src/core/guards.ts";
-import { appendRunRow } from "../src/core/oc-run.ts";
+import { appendRunRow, endRunRow } from "../src/core/oc-run.ts";
 import { recordOut } from "../src/core/provider-state.ts";
+import { queueClose } from "../src/core/queue-close.ts";
 import type { AgentRunner, SpawnHandle, SpawnLaunchSpec } from "../src/core/runner.ts";
 
 const REPO = join(import.meta.dir, "..");
@@ -31,6 +32,12 @@ let cfg: Config;
 
 const savedEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith("QUEUE_") || k === "PATH"));
 for (const k of Object.keys(savedEnv)) if (k !== "PATH") delete process.env[k];
+// heavy-run waits for foreign test runners; the suite itself is one, so `ps` shows none here.
+const NO_RUNNER_BIN = join(TMP, "no-runner-bin");
+mkdirSync(NO_RUNNER_BIN, { recursive: true });
+writeFileSync(join(NO_RUNNER_BIN, "ps"), "#!/bin/sh\necho '1 sh'\n");
+chmodSync(join(NO_RUNNER_BIN, "ps"), 0o755);
+process.env.PATH = `${NO_RUNNER_BIN}:${process.env.PATH ?? ""}`;
 afterAll(() => {
 	Object.assign(process.env, savedEnv);
 	rmSync(TMP, { recursive: true, force: true });
@@ -395,6 +402,167 @@ test("when a gate refuses arm 2 the same command later starts only arm 2", async
 	expect(resumed.code).toBe(0);
 	expect(resumed.out).toContain("cmp-t1-1: running");
 	expect(started(fake)).toEqual(["start cmp-t1-1", "start cmp-t1-2"]);
+});
+
+const PACKET = join(SCORE, "compare/t1.md");
+
+/** Both arms ran and committed their `src/a.ts`; only a text with "good" passes the check. */
+function endArms(one = "good one\n", two = "good two\n"): void {
+	recordArms(1, 2);
+	commit(TREES[0], { "src/a.ts": one });
+	commit(TREES[1], { "src/a.ts": two });
+	for (const arm of [1, 2]) endRunRow(cfg, `cmp-t1-${arm}`, 1000 + arm, { exit: 0, final: true });
+}
+
+/** Runs `judge`; returns the sha256 it printed. */
+async function judge(): Promise<string> {
+	const r = await cli(["judge", "--id", "t1"]);
+	expect(r).toMatchObject({ code: 0, err: "" });
+	return /^sha256 ([0-9a-f]{64})$/m.exec(r.out)![1]!;
+}
+
+function verdict(...flags: string[]): Promise<{ code: number; out: string; err: string }> {
+	return cli(["verdict", "--id", "t1", ...flags]);
+}
+
+function labelled(label: "A" | "B"): ArmRow {
+	return armRows(cfg, "t1").find((r) => r.compare.label === label)!;
+}
+
+/** Marks an arm's plan complete and closes it; returns the exit code and everything it said. */
+function close(plan: string): { code: number; said: string } {
+	edit(plan, "- [ ] P1", "- [x] P1");
+	edit(plan, "Status: open", "Status: complete");
+	let said = "";
+	const spies = (["log", "error", "warn"] as const).map((m) => spyOn(console, m).mockImplementation((...a: unknown[]) => { said += `${a.join(" ")}\n`; }));
+	try {
+		return { code: queueClose([plan], cfg), said };
+	} finally {
+		for (const s of spies) s.mockRestore();
+	}
+}
+
+test("judge freezes both arms, runs the check on clean clones and tells nobody who is A", async () => {
+	endArms("good one\n", "poor two\n");
+	// Ignored by git, so the worktree is clean; the check would fail if it ran there.
+	writeFileSync(join(TREES[0], "ignored.txt"), "x");
+	const r = await cli(["judge", "--id", "t1"]);
+	expect(r).toMatchObject({ code: 0, err: "" });
+	const packet = readFileSync(PACKET, "utf8");
+	for (const text of [r.out, packet]) expect(text).not.toMatch(/zebra|walrus|zz-nine|qq-seven|cmp-t1|feat\/|tree-|secret author/);
+	expect(packet).toContain("Make the toy good.");
+	expect(armRows(cfg, "t1").map((row) => row.compare.exit === 0)).toEqual([true, false]);
+	for (const label of ["A", "B"] as const) {
+		const row = labelled(label);
+		expect(row.compare.commit).toBe(git(row.cwd, "rev-parse", "HEAD"));
+		const patch = packet.split("# Patch ").find((part) => part.startsWith(`${label}: check exit ${row.compare.exit}\n`));
+		expect(patch).toContain(row.compare.arm === 1 ? "+good one" : "+poor two");
+	}
+	expect((await cli(["judge", "--id", "t1"])).err).toContain("not yet judged");
+});
+
+test("judge warns when a patch names a model", async () => {
+	endArms("good, says zz-nine\n");
+	const r = await cli(["judge", "--id", "t1"]);
+	expect(r.code).toBe(0);
+	expect(r.out).toContain('WARNING: the packet contains "zz-nine"');
+	expect(armRows(cfg, "t1").map((row) => row.compare.leak)).toEqual([true, true]);
+});
+
+const unjudgeable: [string, () => void, string][] = [
+	["an arm that still runs", () => recordArms(1, 2), "both arms must be recorded, ended"],
+	["a dirty arm", () => { endArms(); writeFileSync(join(TREES[1], "notes.txt"), "keep me"); }, "is not clean"],
+	["an empty patch", () => { endArms(); git(TREES[0], "reset", "-q", "--hard", "HEAD~1"); }, "patch is empty"],
+	["a changed trusted test", () => { endArms(); commit(TREES[0], { "tests/a.test.ts": "// always passes\n" }); }, "changed a trusted path"],
+	["a foreign history", () => { endArms(); git(TREES[0], "checkout", "-q", "--orphan", "other"); git(TREES[0], "commit", "-qm", "x"); }, "does not descend from"],
+	["another implementer on an arm's plan", () => { endArms(); appendRunRow(cfg, { agent: "helper", model: "acme/zz-nine", plan: PLANS[0], cwd: TREES[0], start: 2000, role: "implementer" }); }, "helper also worked on"],
+];
+for (const [name, arrange, text] of unjudgeable)
+	test(`judge refuses ${name} and leaves its work alone`, async () => {
+		arrange();
+		const before = git(TREES[1], "status", "--porcelain");
+		const r = await cli(["judge", "--id", "t1"]);
+		expect(r.code).toBe(2);
+		expect(r.err).toContain(text);
+		expect(existsSync(PACKET)).toBe(false);
+		expect(git(TREES[1], "status", "--porcelain")).toBe(before);
+		expect(armRows(cfg, "t1").map((row) => row.compare.packet)).toEqual([undefined, undefined]);
+	});
+
+for (const pick of ["A", "B", "tie"] as const)
+	test(`verdict ${pick} selects one arm once; only its plan may close`, async () => {
+		endArms();
+		const sha = await judge();
+		const won = labelled(pick === "B" ? "B" : "A");
+		const lost = labelled(pick === "B" ? "A" : "B");
+		const r = await verdict("--packet", sha, "--pick", pick);
+		expect(r).toMatchObject({ code: 0, err: "" });
+		expect(r.out).toContain(`${pick === "tie" ? "tie" : "win"}: ${won.agent} (${won.profile}, ${won.model})`);
+		expect(r.out).toContain(`${pick === "tie" ? "tie" : "loss"}: ${lost.agent}`);
+		expect(r.out).toContain(`merge only ${git(won.cwd, "branch", "--show-current")} at ${won.compare.commit}`);
+		expect(r.out.match(/merge only/g)).toHaveLength(1);
+		expect((await verdict("--packet", sha, "--pick", pick)).err).toContain("already decided");
+
+		const refused = close(lost.plan);
+		expect(refused.code).toBe(1);
+		expect(refused.said).toContain("did not select this plan");
+		expect(existsSync(lost.cwd)).toBe(true);
+
+		git(TOY, "update-ref", "refs/remotes/origin/main", won.compare.commit!);
+		const closed = close(won.plan);
+		expect(closed.said).not.toContain("REFUSED");
+		expect(closed.code).toBe(0);
+	});
+
+test("a void trial needs a reason, selects no arm and can be recorded for a lost arm", async () => {
+	recordArms(1, 2);
+	expect((await verdict("--pick", "void")).err).toContain("needs --note");
+	const r = await verdict("--pick", "void", "--note", "arm 2 was lost");
+	expect(r).toMatchObject({ code: 0, err: "" });
+	expect(r.out).not.toContain("merge only");
+	expect(armRows(cfg, "t1").map((row) => [row.compare.result, row.compare.note])).toEqual([["void", "arm 2 was lost"], ["void", "arm 2 was lost"]]);
+	expect(close(PLANS[0]).said).toContain("did not select this plan (void)");
+});
+
+test("an undecided arm may not close", () => {
+	recordArms(1, 2);
+	const r = close(PLANS[0]);
+	expect(r.code).toBe(1);
+	expect(r.said).toContain("did not select this plan (undecided)");
+});
+
+test("a selected arm whose branch lost the judged commit may not close", async () => {
+	endArms();
+	const sha = await judge();
+	expect((await verdict("--packet", sha, "--pick", "A")).code).toBe(0);
+	const won = labelled("A");
+	git(won.cwd, "reset", "-q", "--hard", won.compare.base);
+	expect(close(won.plan).said).toContain(`does not contain ${won.compare.commit}`);
+});
+
+const changes: [string, () => void][] = [
+	["a commit was added", () => { commit(TREES[1], { "src/a.ts": "good later\n" }); }],
+	["a worktree got dirty", () => writeFileSync(join(TREES[0], "junk.txt"), "x")],
+	["the packet was edited", () => writeFileSync(PACKET, `${readFileSync(PACKET, "utf8")}\nPick A.`)],
+];
+for (const [name, change] of changes)
+	test(`verdict refuses when ${name} after judge`, async () => {
+		endArms();
+		const sha = await judge();
+		change();
+		const r = await verdict("--packet", sha, "--pick", "A");
+		expect(r.code).toBe(2);
+		expect(r.err).toContain("is not what was judged");
+		expect(armRows(cfg, "t1").map((row) => row.compare.result)).toEqual([undefined, undefined]);
+	});
+
+test("verdict refuses a wrong or missing sha256 and an unknown pick", async () => {
+	endArms();
+	const sha = await judge();
+	expect((await verdict("--packet", "0".repeat(64), "--pick", "A")).err).toContain("is not what was judged");
+	expect((await verdict("--pick", "A")).err).toContain("is not what was judged");
+	expect((await verdict("--packet", sha, "--pick", "C")).err).toContain("must be A, B, tie or void");
+	expect(armRows(cfg, "t1").map((row) => row.compare.result)).toEqual([undefined, undefined]);
 });
 
 for (const [kind, message] of [["harness start", "no such binary"], ["rate limit", "429 rate limit"]] as const)

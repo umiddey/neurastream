@@ -6,7 +6,7 @@ import path from "node:path";
 import { allAdapters, getAdapter, helperBusy, reviewHookProblemForAgent, type HarnessAdapter } from "../adapters/index.ts";
 import { MultiRunSource } from "../core/adapter.ts";
 import { nowSec } from "../core/clock.ts";
-import { checkPair, type ArmLaunch, type ArmRow } from "../core/compare.ts";
+import { checkPair, decidePair, judgePair, type ArmLaunch, type ArmRow } from "../core/compare.ts";
 import { canonicalPlan } from "../core/episodes.ts";
 import { ConfigError, loadConfig, type Config } from "../core/config.ts";
 import { appendRunRow, endRunRow, isTaskCategory, TASK_CATEGORIES } from "../core/oc-run.ts";
@@ -27,6 +27,8 @@ export const SPAWN_USAGE = [
 	"       neurastream spawn stop <pane_id> [--runner <name>] [--json]",
 	"       neurastream spawn sweep [--runner <name>] [--json]",
 	"       neurastream spawn compare start --id <id> --agents <a>,<b> --plans <p1>,<p2> --phase <phase> --brief-file <path> --calls <N> --trust <path>,... [--dry-run]",
+	"       neurastream spawn compare judge --id <id>",
+	"       neurastream spawn compare verdict --id <id> (--packet <sha256> --pick <A|B|tie> | --pick void --note <why>)",
 ].join("\n");
 
 /** How long a `--no-wait` spawn waits for the helper to visibly pick its brief up: herdr reports `idle` both before pick-up and for a paste that never submitted (the unsent-brief bug), so the wait alone cannot tell the two apart — the flow presses one Enter and waits again (see `confirmPickUp`). */
@@ -366,9 +368,11 @@ async function runSweep(args: string[], cfg: Config, deps: Required<SpawnDeps>):
 	}
 }
 
-/** Flags each `spawn compare` action takes; every one but `--dry-run` has a value and is required. */
+/** Flags each `spawn compare` action takes; every one but `--dry-run` has a value. `--dry-run`, `--packet` and `--note` are optional. */
 const COMPARE_FLAGS: Record<string, string[]> = {
 	start: ["--id", "--agents", "--plans", "--phase", "--brief-file", "--calls", "--trust", "--dry-run"],
+	judge: ["--id"],
+	verdict: ["--id", "--pick", "--packet", "--note"],
 };
 
 /** One line on a recorded arm: ended, or running/lost by whether its pane still exists. */
@@ -399,11 +403,15 @@ async function runCompare(args: string[], cfg: Config, deps: Required<SpawnDeps>
 		flags[flag] = taken.value;
 		i = taken.nextIndex;
 	}
-	const absent = known.filter((f) => f !== "--dry-run" && !flags[f]);
+	const absent = known.filter((f) => !/^--(dry-run|packet|note)$/.test(f) && !flags[f]);
 	if (!known.length || absent.length) return refuse(`${absent.length ? `missing ${absent.join(", ")}` : `unknown action "${action}"`}\n${SPAWN_USAGE}`);
 
 	let brief: string;
 	try {
+		if (action !== "start") {
+			deps.out((action === "judge" ? judgePair(cfg, flags["--id"]!) : decidePair(cfg, flags["--id"]!, flags["--pick"]!, flags["--packet"], flags["--note"])).join("\n"));
+			return 0;
+		}
 		brief = readFileSync(path.resolve(flags["--brief-file"]!), "utf8");
 	} catch (err) {
 		return refuse(String(err));
@@ -627,8 +635,7 @@ function nextSameRoleAgent(cfg: Config, failedAgent: string, now: number): strin
  * Args:
  *     args (string[]): CLI arguments after `spawn`
  *     injectedDeps (SpawnDeps): Optional dependency overrides for tests
- *     arm (ArmLaunch): Comparison arm, passed only by `spawn compare`: its row and call cap are
- *         recorded before the pane opens, and it never falls back to another harness or agent
+ *     arm (ArmLaunch): Comparison arm, passed only by `spawn compare`; it never falls back to another harness or agent
  *
  * Returns:
  *     Promise<number>: Process exit code (0 success, 1 runtime/blocked/rate-limited error, 2 gate refusal or usage error)

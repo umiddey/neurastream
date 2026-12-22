@@ -1,8 +1,9 @@
 import { spawnSync } from "node:child_process";
-import { appendFileSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Config } from "./config.ts";
 import { isBusy, lock, tryLock, type HeldLock } from "./file-lock.ts";
+import { gitOut as git } from "./queue/lib.ts";
 
 const PROBE_TIMEOUT_MS = 2000;
 const CI_POLL_MS = 2000;
@@ -107,6 +108,30 @@ function isReentrant(lockPath: string): boolean {
 function isTimedOut(r: ReturnType<typeof spawnSync>, timeout?: number): boolean {
 	if (timeout === undefined || r.status !== null) return false;
 	return (r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT" || r.signal !== null;
+}
+
+/** `heavyRun(args)` in a throwaway clone of `repo` at `commit`; `fail` gets the reason when that cannot be checked out. */
+export function heavyRunAt(repo: string, commit: string, args: string[], cfg: Config, fail: (reason: string) => never): number {
+	// Not a registered worktree: it never shows up in `git worktree list` and a plain delete drops it.
+	const scratch = mkdtempSync(path.join(cfg.paths.queue_state, "done-base-"));
+	const cloned = git(repo, "clone", "-q", "--shared", ".", scratch);
+	// Resolved in the repo itself: inside the clone, refs/remotes/origin/main is a stale local main.
+	const sha = git(repo, "rev-parse", "--verify", `${commit}^{commit}`);
+	const add = !cloned.ok ? cloned : !sha.ok ? sha : git(scratch, "checkout", "-q", "--detach", sha.out);
+	if (!add.ok) {
+		rmSync(scratch, { recursive: true, force: true });
+		fail(`could not check out ${commit} for the done check: ${add.out}`);
+	}
+	// A clone has no installed dependencies: borrow the repo's untracked node_modules for the run only.
+	const deps = path.join(repo, "node_modules");
+	const link = path.join(scratch, "node_modules");
+	const linked = existsSync(deps) && !existsSync(link);
+	if (linked) symlinkSync(deps, link);
+	const status = heavyRun(args, cfg, { cwd: scratch, timeout: 3600_000 });
+	if (linked) rmSync(link);
+	if (git(scratch, "status", "--porcelain").out) console.log(`${args[0]}: kept the check scratch ${scratch}: the done check left changes in it`);
+	else rmSync(scratch, { recursive: true, force: true });
+	return status;
 }
 
 /**
