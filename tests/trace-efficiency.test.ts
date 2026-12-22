@@ -47,6 +47,18 @@ function result(tool: string, opts: { callId?: string; isError?: boolean; text?:
 
 const readArgs = { path: "src/core/config.ts" };
 
+test("activity waste: first refusal is not waste; repeated refusal matching repeat-fail counts only its first rule", () => {
+	const events = [
+		call("bash", { command: "bun test" }, "a"), result("bash", { callId: "a", isError: true, text: "main-guard: blocked" }),
+		call("bash", { command: "bun test" }, "b"), result("bash", { callId: "b", isError: true, text: "main-guard: blocked" }),
+	];
+	const view = runEfficiency(events, rules());
+	expect(view.calls).toBe(2);
+	expect(view.wasted).toBe(1);
+	expect(view.steps).toEqual([{ index: 1, rule: "repeat-fail" }]);
+	expect(view.byRule["guard-repeat"]).toBe(0);
+});
+
 describe("repeat-read", () => {
 	test("the Nth identical read with no write between counts, the earlier ones do not", () => {
 		const ev = [

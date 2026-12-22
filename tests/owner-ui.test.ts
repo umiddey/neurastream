@@ -21,6 +21,89 @@ import { fileClaimStore } from "../src/core/claims.ts";
 import { tryLock } from "../src/core/file-lock.ts";
 import { recordPublish } from "../src/core/pages-expiry.ts";
 import { inboxPath, agentRows, buildPageData, ciRows, computeResults, dropSlot, edgeScrollStep, incidentRows, machineRow, noopResultsBuild, nowStats, questionRows, queueRows, renderPage, resultsCachePath, resultsView, scoresData, startOwnerUi, teamSections, type OwnerUiOptions, type OwnerUiServer, type PageData, type QueueRow, type ResultsData, type ResultsTimeline } from "../src/core/owner-ui.ts";
+import type { ActivityComparison } from "../src/core/results.ts";
+
+// P3: results tab activity block shows current/prior calls, recorded and nominal valuation, shares and coverage.
+test("results tab activity block shows current/prior calls, recorded and nominal valuation and coverage", () => {
+	const activity: ActivityComparison = {
+		cur: {
+			from: 1_000_000_000 - 7 * 86400,
+			to: 1_000_000_000,
+			buckets: (["routine-compliance", "verification", "implementation", "investigation", "steering", "unknown"] as const).map(category => ({
+				category,
+				calls: 3,
+				recorded: 6,
+				nominal: 5,
+				callShare: 0.5,
+				recordedShare: 0.5,
+				nominalShare: 0.5,
+			})),
+			calls: 3,
+			recorded: 12,
+			nominal: 9,
+			nominalCurrency: "USD",
+			undated: { recorded: 0, calls: 0, assistantUnits: 0 },
+			ownership: { direct: 8, estimated: 4, unattributed: 0, overhead: 1 },
+			confidence: {
+				recorded: { units: 1, recorded: 8 },
+				estimated: { units: 1, recorded: 4 },
+				unknown: { units: 0, recorded: 0 },
+			},
+			coverage: {
+				historyFrom: 0,
+				retainedAttempts: 2,
+				attempts: 2,
+				traceCoveredAttempts: 2,
+				assistantUnits: 3,
+				pricedUnits: 3,
+				missingUnits: 0,
+				nominalPriced: 2,
+				nominalMissing: 0,
+				nominalUndated: 0,
+				reasons: {},
+			},
+			overlays: {
+				repository: { product: 10, maintenance: 2, unknown: 0 },
+				abandoned: 1,
+				abandonmentUnknown: 11,
+				recovery: 0,
+				recoveryUnknown: 0,
+				waste: { calls: 0, recorded: 0 },
+			},
+		},
+		prev: {
+			from: 1_000_000_000 - 14 * 86400,
+			to: 1_000_000_000 - 7 * 86400,
+			buckets: (["routine-compliance", "verification", "implementation", "investigation", "steering", "unknown"] as const).map(category => ({
+				category,
+				calls: 0,
+				recorded: 0,
+				nominal: null,
+				callShare: null,
+				recordedShare: null,
+				nominalShare: null,
+			})),
+			calls: 0,
+			recorded: 0,
+			nominal: null,
+			nominalCurrency: "USD",
+			undated: { recorded: 0, calls: 0, assistantUnits: 0 },
+			ownership: { direct: 0, estimated: 0, unattributed: 0, overhead: 0 },
+			confidence: { recorded: { units: 0, recorded: 0 }, estimated: { units: 0, recorded: 0 }, unknown: { units: 0, recorded: 0 } },
+			coverage: { historyFrom: null, retainedAttempts: 0, attempts: 0, traceCoveredAttempts: 0, assistantUnits: 0, pricedUnits: 0, missingUnits: 0, nominalPriced: 0, nominalMissing: 0, nominalUndated: 0, reasons: {} },
+			overlays: { repository: { product: 0, maintenance: 0, unknown: 0 }, abandoned: 0, abandonmentUnknown: 0, recovery: 0, recoveryUnknown: 0, waste: { calls: 0, recorded: 0 } },
+		},
+	};
+	const html = resultsPage("tab=results", { ...RESULTS, activity });
+	expect(html).toContain("<h2>Activity</h2>");
+	expect(html).toContain("Activity / orchestration overhead");
+	expect(html).toContain("| activity |");
+	expect(html).toContain("current [");
+	expect(html).toContain("coverage:");
+	expect(html).toContain("ownership:");
+	expect(html).toContain("non-additive overlays");
+	expect(html).toContain("overhead subset 1.000000");
+});
 import type { TeamView } from "../src/core/team-client.ts";
 import type { ChainRow, FeaturesReport, ReleaseRow, ReleaseSideStats } from "../src/core/results.ts";
 import { runWorkspace } from "../src/cli/workspace.ts";
