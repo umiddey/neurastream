@@ -131,6 +131,7 @@ queue:
   waiting_check_ttl_sec: 600     # a hold's `still true if` result is reused this long (key: plan mtime, command, HEAD)
   waiting_check_timeout_sec: 60  # one check may run this long; a timeout is "unknown" (card stays, no incident)
   claim_ttl_min: 30   # minutes without a claim heartbeat before another Main may take the plan
+  shares: {}   # main checkout path -> relative weight; queue-check then advises the next repository (advice only, empty = off)
 
 guards:
   sub_warn_calls: 90   # subagent tool calls that draw the wrap-up warning

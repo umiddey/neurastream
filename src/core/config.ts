@@ -140,6 +140,8 @@ export interface Config {
 		waiting_check_ttl_sec: number;
 		/** One hold check may run this long; a timeout is "unknown", never "stale". */
 		waiting_check_timeout_sec: number;
+		/** Main checkout path -> relative weight for queue-check's "Next by share" advice; {} = off. */
+		shares: Record<string, number>;
 	};
 	guards: {
 		sub_warn_calls: number;
@@ -819,6 +821,9 @@ function check(cfg: Config): void {
 			throw new ConfigError(`labels.${key} must be a list of non-empty regex strings`);
 	}
 	if (!(cfg.queue.claim_ttl_min >= 1)) throw new ConfigError("queue.claim_ttl_min must be >= 1");
+	for (const [repo, weight] of Object.entries(cfg.queue.shares)) {
+		if (!Number.isFinite(weight) || weight <= 0) throw new ConfigError(`queue.shares.${repo} must be a number above 0`);
+	}
 	if (!(cfg.workspace.port >= 1 && cfg.workspace.port <= 65535)) throw new ConfigError("workspace.port must be between 1 and 65535");
 	const teamErr = teamConfigError(cfg.teams);
 	if (teamErr) throw new ConfigError(teamErr);
