@@ -29,6 +29,7 @@
     "src",
     "bin",
     "templates",
+    "docs/guards.md",
     "blockers",
     "README.md",
     "LICENSE"

@@ -75,6 +75,53 @@ Precedence, first match wins:
   - `delegated`: A planner subagent (`Planner role for <plan path>` brief, `Planner: <agent>` header) owns the plan body and `## Code read by Main`; Main routes asks, dispatches implementers, verifies outcomes, and may only adjust `## Done check` and `verify:` commands.
   - Anchored by an owner-only `<config_dir>/guard-baseline` file; non-owner edits to the mode file or config key are automatically reverted.
 
+## Revising remaining work
+
+This is Main's judgement over existing write/claim/review gates, not a new command, parser or task store. At review boundaries, consider recorded Findings, new reuse/shared dependencies, scope growth and existing stall advice. Unknown evidence or one isolated failure is not a reason to rewrite.
+
+| Writer | `planner main` | `planner delegated` |
+|---|---|---|
+| Bodies, Goals, unchecked phase mapping | Main | Separately named/staffed planner per absolute path |
+| Planner header and planner's own Progress | Main | That path's planner |
+| Status, WAITING, Waits on, coordinating/release Progress, queue operations | Main | Main |
+| Verify/Done-check corrections | Main | Main |
+
+Only the owner changes modes. Delegated Main must not create/rewrite bodies; planners cannot write peer paths or Main-only lines. Planner launches skip ordinary open-plan/claim acquisition, so Main must confirm ownership explicitly.
+
+### Accept and hold
+
+1. Propose a delta with evidence, affected unchecked phases, benefit, and a mapping of every original acceptance check to exactly one responsible remaining scope. Preserve completed phase text/ticks and all prior Progress.
+2. Main records acceptance in coordinating Progress: a unique revision id absent from prior release records; fixed absolute participant paths, including children; before `reviewHash` values and source/worktree revisions; per-path writers for the current mode; the check mapping. This is not reviewer PASS or owner approval.
+3. Confirm every participant's claim and staffing; unknown/foreign ownership or active affected workers prevents body mutation. Wait for those workers to stop. Re-read actual files/hashes and source/worktree revisions. A changed accepted baseline needs a new delta, not stale instructions.
+4. Preserve genuine pre-existing owner holds; do not overwrite them. Otherwise Main holds every existing participant before any body edit, using this exact shape with a unique id and shell-quoted absolute local path:
+
+   ```text
+   WAITING on owner: ask Main to reconcile revision <id> if interrupted — blocked: implementation of the affected scope — why you: an interrupted cross-plan revision needs Main reconciliation, not new approval — still true if: `! grep -Fqx -- '  Replan released: <id>' '<this-plan-absolute-path>'`
+   ```
+
+The read-only proof is cwd-independent and contains no executable finding text. Exit 0 means the exact local marker is absent, including missing/unreadable files (fail closed); exit 1 means it exists. Timeout stays unknown. Exit status never removes a hold or authorizes dispatch. The existing Question card, summary, ownerHolds and rollover deliberately show this real reconciliation hold; it does not ask to enable approval or change modes. A hidden stale card still leaves readiness/spawn refusal in place.
+
+### Apply the accepted delta
+
+- **Split:** hold source → authorized writer creates the complete unindexed child without Main-only fields → Main adds child Status/hold → Main runs `neurastream queue add <fixed-absolute-child-path>` → authorized source writer removes only the mapped unchecked work. `queue add` appends at the bottom; a child the source `Waits on:` must rank above it, so add it with `--rank <source's rank>` (else `queue-check` fails). Give the child a distinct worktree/branch. Main mode uses Main for both bodies and no Planner-role spawn. Delegated mode uses separately named/staffed source and child planners, each bound to one path.
+- **Combine:** hold both participants first. Use the later participating plan as survivor, retaining both acceptance obligations. Keep the redundant earlier source held until equivalent completion is verified or the owner genuinely cancels it. Keep distinct worktrees; do not discard unfinished work.
+- **Retire:** require equivalent verified proof or existing owner cancellation. Without it, keep the original body/status held. Never fake cancellation or optimistically mark completion.
+- **Lineage:** only the later child's/survivor's Goal names the earlier source stem. Parent Progress records absolute child paths. No reciprocal Goal links; keep lineage acyclic. `Waits on:` orders execution, not lineage.
+
+Worked unchanged-scope case: one failure has an unknown cause. Record the finding, keep the body/check unchanged, and investigate within the phase. There is no accepted revision and no cross-plan hold to release.
+
+Worked shared-dependency case: unchecked decoder work duplicated by two consumers becomes one child. Map the original malformed-input check to that child; retain both consumer integration checks in the source, with a Main-owned `Waits on:` child. Preserve the completed schema phase and prior Progress. Record paths, hashes, revisions and writers, then follow the split sequence above. Reconcile the two scopes and check mapping before release; neither old PASS nor approval transfers.
+
+### Reconcile, release and resume
+
+While all participants remain held, reconcile final nonoverlapping scopes, accepted revisions, fixed-path index entries, one-way lineage, claims, distinct worktrees/branches, dependency ordering/cycles and acceptance mappings. `queue-check` must be clean. Every participant body must be final before any release.
+
+Release is one Main edit per plan: remove its own revision hold and append dated Main Progress with the exact separate line `  Replan released: <id>`, ending with `Findings:`. Do not edit the body in this operation. The marker certifies structural readiness only, not reviewer/owner approval. Preserve unrelated owner holds.
+
+Interruption before reconciliation keeps affected indexed work held. Interruption between releases exposes only final disjoint work; unreleased work stays held. Resume from accepted Progress, compare actual files/index against it, and skip identical children. Queue-add's first add returns 0; a raw duplicate returns 1. Read the index and skip an already indexed fixed path; do not treat every exit 1 as success or edit the index directly. Before any further body edit, re-hold affected participants using a fresh revision id.
+
+Normal reviewers also cannot spawn on WAITING plans. After structural release obtain fresh named reviews and, when enabled, owner approval through existing gates before implementers. Body edits stale previous hashes; Progress/holds do not. Never copy old PASS/approval onto changed work. Existing bounded recovery remains the sole reservation path: replanning does not reset attempts or budgets, introduce recovery hooks, or autonomously cancel work.
+
 ## Several Mains
 
 Run multiple Mains on the same queue with distinct names (`[a-z0-9-]{1,24}`):
