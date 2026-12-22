@@ -263,6 +263,30 @@ test("review.plan false turns the PASS gate off; an empty review.agents list no 
 	});
 });
 
+test("a revision hold refuses implementers and reviewers even with gates off; release keeps a PASS and only a scope edit stales it", () => {
+	rmSync(REVIEWS, { force: true });
+	rmSync(join(GSTATE, "incidents.jsonl"), { force: true });
+	const open = fixturePlan();
+	const held = open.replace("Status: open\n", "Status: open\nWAITING on owner: ask Main to reconcile revision r1 if interrupted\n");
+	const off = { ...gcfg, review: { ...gcfg.review, plan: false } };
+	const review = () => gspawn(`Plan review: ${LOCKED}\nScope: whole plan\nReview P1 against its phases.`, "reviewer", gcfg, "rev1");
+	writeFileSync(LOCKED, held);
+	const parked = { allow: false, reason: expect.stringContaining("WAITING on owner") };
+	expect(gspawn(`Work ${LOCKED} on P1`, "worker", off)).toMatchObject(parked);
+	expect(review()).toMatchObject(parked);
+	writeFileSync(LOCKED, open);
+	expect(review()).toMatchObject({ allow: true });
+	expect(reviewerEdit(PASS_ENTRY).allow).toBe(true);
+	const passed = readFileSync(LOCKED, "utf8");
+	writeFileSync(LOCKED, passed.replace("Status: open\n", "Status: open\nWAITING on owner: revision r2\n"));
+	expect(gspawn(`Work ${LOCKED} on P1`)).toMatchObject(parked);
+	writeFileSync(LOCKED, `${passed}- released\n  Replan released: r2\n`);
+	expect(gspawn(`Work ${LOCKED} on P1`)).toMatchObject({ allow: true });
+	writeFileSync(LOCKED, passed.replace("P1 do the thing", "P1 do the other thing"));
+	expect(gspawn(`Work ${LOCKED} on P1`)).toMatchObject({ allow: false, reason: expect.stringContaining("changed since review") });
+	writeFileSync(LOCKED, open);
+});
+
 test("review.agents [glm] still refuses a plan with no PASS", () => {
 	rmSync(REVIEWS, { force: true });
 	freshProgress();

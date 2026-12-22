@@ -3,13 +3,14 @@
 
 import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { loadConfig, type Config } from "../src/core/config.ts";
 import { readIncidents } from "../src/core/incidents.ts";
-import { parsePlan, type Plan } from "../src/core/queue/lib.ts";
-import { recheckHolds, staleHoldLines } from "../src/core/waiting-check.ts";
+import { questionRows } from "../src/core/owner-ui/data.ts";
+import { ownerHolds, parsePlan, type Plan } from "../src/core/queue/lib.ts";
+import { recheckHolds, spawnHoldRunner, staleHoldLines } from "../src/core/waiting-check.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "ns-waitcheck-"));
 const HOME = join(TMP, "home");
@@ -126,4 +127,34 @@ test("fresh runs the check inside the TTL, and a cached stale result does not re
 	recheckHolds(cfg, [p], r.run, NOW + 2, true);
 	expect(r.calls).toHaveLength(2);
 	expect(staleIncidents(p.file)[0]?.count).toBe(2);
+});
+
+// The revision hold of docs/guards.md, run with the real shell runner against sandbox files.
+test("the revision hold shows the owner its parts and holds until the exact release line exists, missing file included", () => {
+	const file = join(PLANS, "20261027_0008_replan.md");
+	const check = `! grep -Fqx -- '  Replan released: r1' '${file}'`;
+	const run = spawnHoldRunner(10);
+	const hold = `WAITING on owner: ask Main to reconcile revision r1 if interrupted — blocked: implementation of the affected scope — why you: an interrupted cross-plan revision needs Main reconciliation, not new approval — still true if: \`${check}\``;
+	const write = (...lines: string[]): void => writeFileSync(file, ["# Toy", "", "## Progress", "Status: open", ...lines, ""].join("\n"));
+
+	expect(run(check, TMP).code).toBe(0);
+	write(hold);
+	expect(run(check, TMP).code).toBe(0);
+	write(hold, "  Replan released: r2");
+	expect(run(check, TMP).code).toBe(0);
+
+	mkdirSync(dirname(cfg.paths.queue_index), { recursive: true });
+	writeFileSync(cfg.paths.queue_index, `${file}\n`);
+	expect(ownerHolds(cfg.paths)).toHaveLength(1);
+	expect(questionRows(cfg, recorder(0).run)[0]).toMatchObject({
+		waitingAsk: "ask Main to reconcile revision r1 if interrupted",
+		waitingBlocked: "implementation of the affected scope",
+		waitingWhy: "an interrupted cross-plan revision needs Main reconciliation, not new approval",
+	});
+
+	// A leftover hold beside its release line is stale; the normal same-edit release leaves no check to run.
+	write(hold, "  Replan released: r1");
+	expect(run(check, TMP).code).toBe(1);
+	write("  Replan released: r1");
+	expect(recheckHolds(cfg, [parsePlan(REPO, file, readFileSync(file, "utf8"))], run, NOW)).toEqual([]);
 });

@@ -65,7 +65,7 @@ export const TUNABLE = [
 
 const LEVELS: readonly Level[] = ["block", "tell", "off"];
 
-function isLevel(value: unknown): value is Level {
+export function isLevel(value: unknown): value is Level {
 	return typeof value === "string" && (LEVELS as readonly string[]).includes(value);
 }
 

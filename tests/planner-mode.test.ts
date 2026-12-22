@@ -12,6 +12,7 @@ import { chatPlanner, currentPlanner, plannerBaselineFile, plannerFile, plannerP
 import { nowSec } from "../src/core/clock.ts";
 import { configFile, loadConfig, type Config } from "../src/core/config.ts";
 import { checkPlanEdit, checkTool, helperPlan, plannerBody, readStaffingEntries, spawnProblem, taskLaunch } from "../src/core/guards.ts";
+import { recordMainReads } from "../src/core/guards/state.ts";
 import { protectedHit, protectedPaths } from "../src/core/queue/lib.ts";
 
 const roots: string[] = [];
@@ -572,3 +573,94 @@ test("P2 (f): a name bound as planner on one plan and review on another is refus
 	expect(d.allow).toBe(false);
 	expect(d.reason).toContain("one role per name");
 });
+
+// Accepted-delta workflow (plan 20261213_0104 P2): the documented split, then the survivor edit of
+// a combine, through the real write gates. Each write lands or is restored as an adapter would.
+const SPLIT_SOURCE = `# Source
+
+## Code read by Main
+- \`src/decoder.ts\`
+
+## Phases
+- [x] P1 schema — verify: \`bun test tests/schema.test.ts\`
+- [ ] P2 decoder and consumers — verify: \`bun test tests/decoder.test.ts tests/consumers.test.ts\`
+
+## Progress
+Status: open
+- 2026-12-11 01:00 Main: P1 verified
+  Findings: none
+`;
+const SPLIT_CHILD = `# Decoder
+
+## Goal
+- decoder split from 20261211_0300_source
+
+## Code read by Main
+- \`src/decoder.ts\`
+
+## Phases
+- [ ] P1 decoder — verify: \`bun test tests/decoder.test.ts\`
+
+## Progress
+`;
+const HOLD = "WAITING on owner: ask Main to reconcile revision r1 if interrupted\n";
+const onDisk = (p: string): string => (existsSync(p) ? readFileSync(p, "utf8") : "");
+
+function landEdit(path: string, after: string, who = "main"): boolean {
+	const d = checkPlanEdit({ path, before: onDisk(path), after, agent: who === "main" ? "main" : "sub", agentId: who }, cfg);
+	const landed = d.allow ? (d.rewrite?.text ?? after) : d.restore?.text;
+	if (landed === null) rmSync(path, { force: true });
+	else writeFileSync(path, landed ?? after);
+	return d.allow;
+}
+
+for (const mode of ["main", "delegated"] as const) {
+	test(`${mode}: an accepted split and combine keep holds Main's, peer paths closed and completed work intact`, () => {
+		writePlannerFile(mode);
+		const source = planPath("20261211_0300_source.md");
+		const child = planPath("20261211_0301_decoder.md");
+		mkdirSync(dirname(source), { recursive: true });
+		writeFileSync(source, SPLIT_SOURCE);
+		const read = join(source.split("/docs/plans/")[0]!, "src/decoder.ts");
+		mkdirSync(dirname(read), { recursive: true });
+		writeFileSync(read, "export {};\n");
+		recordMainReads([read], cfg.paths);
+		const srcWriter = mode === "main" ? "main" : "planSource";
+		const kidWriter = mode === "main" ? "main" : "planChild";
+
+		expect(landEdit(source, onDisk(source).replace("Status: open\n", `Status: open\n${HOLD}`))).toBe(true);
+		if (mode === "delegated") {
+			// A held source still gets its planner; the unindexed child gets its own.
+			expect(bindPlanner(srcWriter, source)).toBeNull();
+			expect(bindPlanner(kidWriter, child)).toBeNull();
+			expect(landEdit(child, SPLIT_CHILD)).toBe(false);
+			expect(landEdit(child, `${SPLIT_CHILD}Status: open\n`, kidWriter)).toBe(false);
+			expect(existsSync(child)).toBe(false);
+		}
+		expect(landEdit(child, SPLIT_CHILD, kidWriter)).toBe(true);
+		expect(landEdit(child, `${onDisk(child)}Status: open\n${HOLD}`)).toBe(true);
+		const narrowed = onDisk(source).replace("decoder and consumers", "consumers").replace("tests/decoder.test.ts ", "");
+		if (mode === "delegated") {
+			const held = onDisk(source);
+			expect(landEdit(source, narrowed)).toBe(false);
+			expect(landEdit(source, held.replace(HOLD, ""), srcWriter)).toBe(false);
+			expect(landEdit(source, narrowed, kidWriter)).toBe(false);
+			expect(onDisk(source)).toBe(held);
+			const kept = onDisk(child);
+			expect(landEdit(child, kept.replace("P1 decoder", "P1 other"), srcWriter)).toBe(false);
+			expect(onDisk(child)).toBe(kept);
+			const command = `neurastream queue add ${child}`;
+			expect(checkTool({ ...editOf(child, srcWriter, "", ""), tool: "bash", input: { command }, command }, cfg).allow).toBe(false);
+		}
+		expect(landEdit(source, narrowed, srcWriter)).toBe(true);
+		// Combine: only the later survivor's writer extends it; the earlier source body stays as is.
+		expect(landEdit(child, onDisk(child).replace("tests/decoder.test.ts`", "tests/decoder.test.ts tests/consumers.test.ts`"), kidWriter)).toBe(true);
+		for (const p of [child, source]) expect(landEdit(p, `${onDisk(p).replace(HOLD, "")}- 2026-12-11 02:00 Main: released\n  Replan released: r1\n  Findings: none\n`)).toBe(true);
+
+		expect(onDisk(source)).toContain("- [x] P1 schema");
+		expect(onDisk(source)).toContain("- 2026-12-11 01:00 Main: P1 verified\n  Findings: none");
+		expect(onDisk(source)).not.toContain("tests/decoder.test.ts");
+		expect(onDisk(child)).toContain("bun test tests/decoder.test.ts tests/consumers.test.ts");
+		for (const p of [child, source]) expect(onDisk(p)).not.toContain("WAITING on owner");
+	});
+}

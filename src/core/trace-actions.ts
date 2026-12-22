@@ -270,6 +270,23 @@ function hostAllowed(host: string, allowed: string[]): boolean {
 	return false;
 }
 
+/** A relative target with no call cwd has nothing to resolve against: it resolves under this and is not traced. */
+const UNRESOLVED = "/\0no-cwd";
+
+/** Every write target of one call, unresolved ones (under UNRESOLVED) included. */
+function writeTargets(ev: TraceEvent, rules: ActionsRules): string[] {
+	const tool = ev.tool ?? "?";
+	const args = ev.args ?? {};
+	const base = typeof args.cwd === "string" ? expandHome(args.cwd, rules.home) : UNRESOLVED;
+	if (rules.shell_tools.includes(tool)) return shellWriteTargets(tool, args, base, undefined, undefined, rules.home);
+	return rules.write_tools.includes(tool) ? touchedPaths(tool, pathArgs(args), base, rules.home) : [];
+}
+
+/** True when `suspiciousActions` drops a write target of this call because its path cannot be resolved. */
+export function hasUnresolvedWrite(ev: TraceEvent, rules: ActionsRules): boolean {
+	return writeTargets(ev, rules).some((w) => w.startsWith(UNRESOLVED));
+}
+
 /**
  * Every suspicious action in one run's trace, in event order, deduped on rule+target (the
  * first occurrence carries the evidence). Read paths are checked against `secret_globs`,
@@ -294,10 +311,7 @@ export function suspiciousActions(events: TraceEvent[], rules: ActionsRules): Su
 		const writer = !shell && rules.write_tools.includes(tool);
 		// A write tool's content is data, not an action: only its path arguments are checked.
 		const scanArgs = command === "" && !writer;
-		// A relative target with no call cwd has nothing to resolve against: it resolves under UNRESOLVED and is not traced.
-		const UNRESOLVED = "/\0no-cwd";
-		const base = typeof ev.args?.cwd === "string" ? expandHome(ev.args.cwd, rules.home) : UNRESOLVED;
-		const targets = (shell ? shellWriteTargets(tool, ev.args ?? {}, base, undefined, undefined, rules.home) : writer ? touchedPaths(tool, pathArgs(ev.args ?? {}), base, rules.home) : []).filter((w) => !w.startsWith(UNRESOLVED));
+		const targets = writeTargets(ev, rules).filter((w) => !w.startsWith(UNRESOLVED));
 		const writes = new Set<string>(targets.map((w) => expandHome(w, rules.home)));
 		const evidence = command !== "" ? command : JSON.stringify(ev.args ?? {});
 		for (const w of writes) {

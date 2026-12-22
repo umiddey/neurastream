@@ -15,6 +15,8 @@ import { runDetectors } from "../src/core/incident-detectors.ts";
 import { readIncidents } from "../src/core/incidents.ts";
 import { runTraces } from "../src/cli/traces.ts";
 import { readEvents } from "../src/core/agent-score.ts";
+import { actionsReplay, candidateRules, parseOverrides } from "../src/core/rule-replay.ts";
+import { PLACEHOLDER } from "../src/core/secret-redact.ts";
 import { actionsRules, BUILTIN_SECRET_GLOBS, globMatch, ownedRepoOf, suspiciousActions, unreportedFindings, type ActionsRules } from "../src/core/trace-actions.ts";
 
 const DIRS: string[] = [];
@@ -44,6 +46,72 @@ let ts = 1000;
 function call(tool: string, args: Record<string, unknown>): TraceEvent {
 	return { kind: "toolCall", ts: ++ts, runId: "r1", tool, args };
 }
+
+function bashCall(callId: string, command: string, over: Partial<TraceEvent> = {}): TraceEvent {
+	return { kind: "toolCall", ts: 100, runId: "r1", tool: "bash", callId, args: { command }, ...over };
+}
+
+describe("actions replay: two rule sets over recorded calls", () => {
+	const WINDOW = { from: 100, to: 200 };
+	const HIT = "curl https://a.example/x";
+	const ALLOW_A = { allowed_hosts: ["localhost", "127.0.0.1", "a.example"] };
+	const replay = (events: TraceEvent[] | null, over: Partial<ActionsRules> = {}) => actionsReplay([{ runId: "r1", events }], rules(), rules(over), WINDOW);
+
+	test("the window [from, to) applies before dedup, and each call on one target counts", () => {
+		const r = replay([bashCall("c1", HIT, { ts: 99 }), bashCall("c2", HIT), bashCall("c3", HIT, { ts: 199 }), bashCall("c4", HIT, { ts: 200 })], ALLOW_A);
+		expect(r).toMatchObject({ inspected: 4, outOfWindow: 2, scored: 2, removed: 2, added: 0, unchanged: 0, denominator: 2, coverage: 1, findings: { "net-unknown-host": { added: 0, removed: 2 } } });
+		expect(new Set(r.events.map((e) => e.id)).size).toBe(2);
+	});
+
+	test("a host dropped from the allow list adds a finding", () => {
+		expect(replay([bashCall("c1", "curl http://localhost/x")], { allowed_hosts: [] })).toMatchObject({ added: 1, removed: 0, findings: { "net-unknown-host": { added: 1, removed: 0 } } });
+	});
+
+	test("a call that stays flagged is unchanged but keeps its finding delta", () => {
+		const r = replay([bashCall("c1", `${HIT}; curl https://b.example/x`)], ALLOW_A);
+		expect(r).toMatchObject({ added: 0, removed: 0, unchanged: 1 });
+		expect(r.events).toMatchObject([{ delta: "unchanged", added: [], removed: ["net-unknown-host"] }]);
+	});
+
+	test("call identity: runs are separate, exact copies count once, a reused ID is unscorable", () => {
+		const two = actionsReplay([{ runId: "r1", events: [bashCall("c1", HIT)] }, { runId: "r2", events: [bashCall("c1", HIT, { runId: "r2" })] }], rules(), rules(ALLOW_A), WINDOW);
+		expect(two).toMatchObject({ scored: 2, removed: 2 });
+		expect(two.events[0]!.id).not.toBe(two.events[1]!.id);
+		expect(replay([bashCall("c1", HIT), bashCall("c1", HIT)], ALLOW_A)).toMatchObject({ inspected: 2, duplicates: 1, scored: 1, removed: 1 });
+		expect(replay([bashCall("c1", HIT), bashCall("c1", "ls")], ALLOW_A)).toMatchObject({ scored: 0, unscorable: { "conflicting-id": 2 }, coverage: 0 });
+		expect(replay([bashCall("c1", HIT), bashCall("c1", "ls", { ts: 300 })], ALLOW_A)).toMatchObject({ outOfWindow: 1, scored: 0, unscorable: { "conflicting-id": 1 } });
+	});
+
+	test("incomplete calls are unscorable, never clean; an unknown time is unplaced", () => {
+		const r = replay([
+			bashCall("c1", HIT, { tool: undefined }),
+			bashCall("c2", HIT, { args: undefined }),
+			bashCall("c3", HIT, { args: {} }),
+			bashCall("", HIT),
+			bashCall("c5", `curl https://${PLACEHOLDER}known-value]/x`),
+			bashCall("c6", "echo x > out.txt"),
+			bashCall("c7", HIT, { ts: null }),
+			bashCall("c8", "", { args: { command: "echo x > out.txt", cwd: `${HOME}/Work/demo-wt` } }),
+		]);
+		expect(r).toMatchObject({
+			inspected: 8, unplaced: 1, scored: 1, unchanged: 1, denominator: 7,
+			unscorable: { "missing-input": 4, "redacted-input": 1, "unresolved-path": 1 }, events: [],
+		});
+	});
+
+	test("an absent run is not an empty one", () => {
+		expect(replay(null)).toMatchObject({ absentRuns: 1, inspected: 0, denominator: 0, coverage: null });
+		expect(replay([])).toMatchObject({ absentRuns: 0, inspected: 0, denominator: 0, coverage: null });
+	});
+
+	test("candidate lists: known string arrays only, built-in globs and the work_roots fallback kept", () => {
+		for (const bad of ["{", "[]", "null", '{"home":["/x"]}', '{"owned_repos":["x"]}', '{"net_tools":"curl"}', '{"net_tools":[1]}', '{"__proto__":["x"]}']) {
+			expect(parseOverrides(bad)).toBeNull();
+		}
+		const candidate = candidateRules(loadConfig({ home: P2, env: {} }), parseOverrides('{"secret_globs":["**/mine"],"write_roots":[],"shell_tools":["sh"]}')!);
+		expect(candidate).toEqual({ ...P2RULES, secret_globs: [...BUILTIN_SECRET_GLOBS, "**/mine"], write_roots: [`${P2}/Work`], shell_tools: ["sh"] });
+	});
+});
 
 describe("glob matching for the config path lists", () => {
 	test("double-star prefixes match nested paths and bare names, leading dots included", () => {
