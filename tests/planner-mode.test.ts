@@ -12,6 +12,7 @@ import { chatPlanner, currentPlanner, plannerBaselineFile, plannerFile, plannerP
 import { nowSec } from "../src/core/clock.ts";
 import { configFile, loadConfig, type Config } from "../src/core/config.ts";
 import { checkPlanEdit, checkTool, helperPlan, plannerBody, readStaffingEntries, spawnProblem, taskLaunch } from "../src/core/guards.ts";
+import { recordMainReads } from "../src/core/guards/state.ts";
 import { protectedHit, protectedPaths } from "../src/core/queue/lib.ts";
 
 const roots: string[] = [];
@@ -577,6 +578,9 @@ test("P2 (f): a name bound as planner on one plan and review on another is refus
 // a combine, through the real write gates. Each write lands or is restored as an adapter would.
 const SPLIT_SOURCE = `# Source
 
+## Code read by Main
+- \`src/decoder.ts\`
+
 ## Phases
 - [x] P1 schema — verify: \`bun test tests/schema.test.ts\`
 - [ ] P2 decoder and consumers — verify: \`bun test tests/decoder.test.ts tests/consumers.test.ts\`
@@ -590,6 +594,9 @@ const SPLIT_CHILD = `# Decoder
 
 ## Goal
 - decoder split from 20261211_0300_source
+
+## Code read by Main
+- \`src/decoder.ts\`
 
 ## Phases
 - [ ] P1 decoder — verify: \`bun test tests/decoder.test.ts\`
@@ -614,6 +621,10 @@ for (const mode of ["main", "delegated"] as const) {
 		const child = planPath("20261211_0301_decoder.md");
 		mkdirSync(dirname(source), { recursive: true });
 		writeFileSync(source, SPLIT_SOURCE);
+		const read = join(source.split("/docs/plans/")[0]!, "src/decoder.ts");
+		mkdirSync(dirname(read), { recursive: true });
+		writeFileSync(read, "export {};\n");
+		recordMainReads([read], cfg.paths);
 		const srcWriter = mode === "main" ? "main" : "planSource";
 		const kidWriter = mode === "main" ? "main" : "planChild";
 
@@ -635,7 +646,9 @@ for (const mode of ["main", "delegated"] as const) {
 			expect(landEdit(source, held.replace(HOLD, ""), srcWriter)).toBe(false);
 			expect(landEdit(source, narrowed, kidWriter)).toBe(false);
 			expect(onDisk(source)).toBe(held);
-			expect(checkTool(editOf(child, srcWriter, "P1 decoder", "P1 other"), cfg).allow).toBe(false);
+			const kept = onDisk(child);
+			expect(landEdit(child, kept.replace("P1 decoder", "P1 other"), srcWriter)).toBe(false);
+			expect(onDisk(child)).toBe(kept);
 			const command = `neurastream queue add ${child}`;
 			expect(checkTool({ ...editOf(child, srcWriter, "", ""), tool: "bash", input: { command }, command }, cfg).allow).toBe(false);
 		}
