@@ -384,6 +384,8 @@ function closeTick(src: string, from: number): number {
 
 // ---- Shell commands ---------------------------------------------------------------------------
 const ASSIGN = /^[A-Za-z_]\w*=/;
+// Shell keywords a command may follow in the same segment (`do git push`).
+const KEYWORD = /^(?:if|elif|while|until|do|then|else)$/;
 // Words that only run another command: skipped to reach the command they run.
 const WRAPPERS: Record<string, true> = {
 	env: true,
@@ -436,13 +438,13 @@ interface ShellCommand {
 	headIndex: number;
 }
 
-/** Resolve the command a segment runs, skipping leading assignments, wrapper words, options, and durations. */
+/** Resolve the command a segment runs, skipping leading assignments, shell keywords, wrapper words, options, and durations. */
 function commandOf(seg: ShellSegment): ShellCommand | null {
 	let k = 0;
 	for (; k < seg.words.length; k++) {
 		const w = seg.words[k];
 		if (!w) break;
-		const skippable = ASSIGN.test(w.raw) || WRAPPERS[w.text] === true || w.text.startsWith("-") || /^[\d.]+[smhd]?$/.test(w.text);
+		const skippable = ASSIGN.test(w.raw) || KEYWORD.test(w.text) || WRAPPERS[w.text] === true || w.text.startsWith("-") || /^[\d.]+[smhd]?$/.test(w.text);
 		if (!skippable) break;
 	}
 	const head = seg.words[k];
@@ -508,7 +510,7 @@ function shellScripts(seg: ShellSegment): string[] {
 
 // Every segment that runs, in order: the splitter's segments, each followed by the segments of
 // any `bash -c` script it runs.
-function executed(command: string): ShellSegment[] {
+export function executed(command: string): ShellSegment[] {
 	const out: ShellSegment[] = [];
 	for (const seg of splitShell(command)) {
 		out.push(seg);
@@ -531,6 +533,16 @@ function pushesOrMerges(seg: ShellSegment): boolean {
 		return subs[0] === "pr" && subs[1] === "merge";
 	}
 	return false;
+}
+
+/** True when a segment changes a remote and cannot be put back: a push or merge, a package `publish`, or `release create`. */
+export function remoteEffect(seg: ShellSegment): boolean {
+	if (pushesOrMerges(seg)) return true;
+	const cmd = commandOf(seg);
+	const valueOpts = cmd && SUBCMD_TOOLS[cmd.name]?.valueOpts;
+	if (!valueOpts) return false;
+	const [sub, op] = cliSubcommands(cmd.args, valueOpts);
+	return sub === "publish" || (sub === "release" && op === "create");
 }
 
 const GIT_PROSE_SUBS: Record<string, true> = {

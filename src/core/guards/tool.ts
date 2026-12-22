@@ -3,6 +3,7 @@
 import path from "node:path";
 import type { Decision, RunSource, ToolEvent } from "../adapter.ts";
 import { currentPlanner, currentTier, takeGo } from "../autonomy.ts";
+import { executed, remoteEffect } from "../blockers.ts";
 import { nowSec } from "../clock.ts";
 import type { Config } from "../config.ts";
 import { removalFlags, stagedDiff, type RemovalFlag } from "../diff-check.ts";
@@ -136,10 +137,11 @@ function forceClaimRelease(input: Record<string, unknown>): boolean {
 	});
 }
 
-// True when a command segment lands work on a remote (plan 20261025_1940 P2): `git push`,
-// `glab mr merge`, `gh pr merge`. Segment splitting and launcher skipping match startsOwnerUi,
-// so `sh -c "git push"`, `sudo git push` and chained pushes are seen too.
+// True when a call changes a remote (plan 20261213_0203): a push, a merge, a publish or a release in
+// a shell segment it runs. The text walk below stays: it alone sees `bash <<EOF` bodies and
+// `ssh h "cd x && git push"`.
 function landingCommand(input: Record<string, unknown>): boolean {
+	if (executed(shellText(input)).some(remoteEffect)) return true;
 	const text = Object.values(input).filter((v): v is string => typeof v === "string").join("\n");
 	return text.split(q.SHELL_SEGMENT).some(seg => {
 		const words = q.shellWords(seg);

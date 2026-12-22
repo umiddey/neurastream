@@ -347,6 +347,31 @@ test("tier strict sees the push through sh -c, sudo, env and chains", () => {
 	}
 });
 
+test("tier strict sees every spelling of a push, merge, publish and release", () => {
+	setTier("strict");
+	for (const command of [
+		"git -C . push",
+		"gh -R o/r pr merge 3",
+		"timeout 60 git push",
+		"xargs git push < b",
+		"for b in a b; do git push origin $b; done",
+		"if git push; then echo ok; fi",
+		"npm publish",
+		"gh release create v1",
+		"bash <<EOF\ngit push\nEOF",
+		'ssh h "cd x && git push"',
+	])
+		expect([command, checkTool(mainEvent("bash", { command }), cfg).allow]).toEqual([command, false]);
+	for (const code of ["await Bun.$`git -C . push`", "!git push"])
+		expect([code, checkTool(mainEvent("eval", { code }), cfg).allow]).toEqual([code, false]);
+});
+
+test("tier strict lets commands that only name a push or publish through", () => {
+	setTier("strict");
+	for (const command of ['git commit -m "never git push here"', "git stash push", "npm run publish-docs", "git log --grep push"])
+		expect([command, checkTool(mainEvent("bash", { command }), cfg).allow]).toEqual([command, true]);
+});
+
 test("a standing go lets exactly one landing through", () => {
 	setTier("strict");
 	expect(chatGo("go push", cfg, "interactive").applied).toBe(true);

@@ -92,6 +92,12 @@ describe("no-push (plan P2): commands, not words", () => {
 		expect(refused(noPush, bash('bash -c "git push"'), [])).toBe(true);
 	});
 
+	test("refuses a push behind a shell keyword", () => {
+		expect(refused(noPush, bash("for b in a b; do git push origin $b; done"), [])).toBe(true);
+		expect(refused(noPush, bash("if true; then git push; else git push -f; fi"), [])).toBe(true);
+		expect(refused(noPush, bash("npm publish"), [])).toBe(false);
+	});
+
 	test("refuses MR and PR merges", () => {
 		expect(refused(noPush, bash("glab mr merge 3"), [])).toBe(true);
 		expect(refused(noPush, bash("gh pr merge 3"), [])).toBe(true);
