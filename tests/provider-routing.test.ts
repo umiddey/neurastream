@@ -16,7 +16,7 @@ import { runSpawn } from "../src/cli/spawn.ts";
 import { strftime } from "../src/core/clock.ts";
 import { ConfigError, configFile, loadConfig, type Config } from "../src/core/config.ts";
 import { checkSpawn, preferProblem, providerOutProblem, spawnProblem, taskLaunch } from "../src/core/guards.ts";
-import { agentProvider, outUntil, providersLine, quotaAdvisories, reachableAgentsLine, readOut, recordOut, resetEpochFromText } from "../src/core/provider-state.ts";
+import { agentProvider, agentsForWork, harnessProviderLines, outUntil, providersLine, quotaAdvisories, reachableAgentsLine, readOut, recordOut, resetEpochFromText, type QuotaReport, type QuotaWindow } from "../src/core/provider-state.ts";
 import { quotaReset } from "../src/core/quota-reset.ts";
 import { wallToEpoch } from "../src/core/reset-time.ts";
 import { resolveSpawnProfile, type AgentRunner, type SpawnHandle, type SpawnLaunchSpec } from "../src/core/runner.ts";
@@ -621,6 +621,101 @@ test("resetEpochFromText parses Beijing-time GLM, ISO-8601, relative durations, 
 	);
 	// Time-only rollover when past `now`: 9am UTC is before NOW (10:53:20Z), so rolls forward to Dec 1 09:00Z
 	expect(resetEpochFromText("resets 9am (UTC)", rule, NOW)).toBe(Date.UTC(2025, 11, 1, 9, 0, 0) / 1000);
+});
+
+/** Sandbox with quota routing on. P1 is routine, P2 is hard, P3 has no difficulty. */
+function routedSandbox(name: string): RoutingSandbox {
+	const sb = createRoutingSandbox(name);
+	sb.cfg.quota.routing_enabled = true;
+	const verify = "verify: `bun test`";
+	writeFileSync(sb.planFile, PLAN_BODY.replace(/^- \[ \] P1 .*$/m, `- [ ] P1 easy — difficulty: 2 — ${verify}\n- [ ] P2 hard — difficulty: 6 — ${verify}\n- [ ] P3 plain — ${verify}`));
+	return sb;
+}
+
+function left(provider: string, harness: string, remaining: number, over: Partial<QuotaWindow> = {}): QuotaReport {
+	return { provider, windows: [{ window: "5h", account: `${harness}-login`, scope: "*", remaining, total: 100, unit: "%", resetAt: NOW + 9000, source: "test", observedAt: NOW - 10, harness, ...over }] };
+}
+
+test("routine work goes to the most quota left, unknown agents keep their place, hard work keeps the prefer order", () => {
+	const { cfg } = routedSandbox("routed-order");
+	const order = (difficulty: number | null, ...quota: QuotaReport[]): string[] => {
+		harnessProviderLines(cfg, [], NOW, quota);
+		return agentsForWork(cfg, "implementer", difficulty, NOW);
+	};
+	const legacy = ["haiku", "gemini", "glm"];
+	const [haiku, gemini, glm] = [left("anthropic", "claude", 10), left("google-antigravity", "agy", 50), left("zai", "omp", 80)];
+	expect(order(3, haiku, gemini, glm)).toEqual(["glm", "gemini", "haiku"]);
+	expect(order(4, haiku, gemini, glm)).toEqual(legacy);
+	expect(order(null, haiku, gemini, glm)).toEqual(legacy);
+	expect(order(1)).toEqual(legacy);
+	// gemini is unknown: it stays second
+	expect(order(1, haiku, glm)).toEqual(["glm", "gemini", "haiku"]);
+	expect(order(1, left("anthropic", "claude", 50), gemini, left("zai", "omp", 50))).toEqual(legacy);
+	// the tightest window decides
+	expect(order(1, haiku, glm, left("zai", "omp", 5, { window: "weekly" }))).toEqual(legacy);
+	// stale, or measured for another harness: unknown
+	expect(order(1, haiku, left("zai", "omp", 80, { observedAt: NOW - 300 }))).toEqual(legacy);
+	expect(order(1, haiku, left("zai", "codex", 80))).toEqual(legacy);
+	// a profile environment may select another account, until quota_account names it
+	cfg.spawn.profiles.glm = { harness: "omp", provider: "zai", role: "implementer", env: { X: "1" } };
+	expect(order(1, haiku, glm)).toEqual(legacy);
+	cfg.spawn.profiles.glm.quota_account = "omp-login";
+	expect(order(1, haiku, glm)).toEqual(["glm", "gemini", "haiku"]);
+	cfg.spawn.profiles.glm.quota_account = "other";
+	expect(order(1, haiku, glm)).toEqual(legacy);
+	// a lockout stays a lockout
+	recordOut(cfg, "google-antigravity", NOW + 600, "test", NOW);
+	expect(order(1)).toEqual(["haiku", "glm"]);
+});
+
+test("the spawn gate uses the routed order, suitability, caps and Pick note", () => {
+	const sb = routedSandbox("routed-gate");
+	const pick = (agent: string, phases: string, jobs: string[] = []): string | null => preferProblem(agent, `Work ${sb.planFile} on ${phases}.`, jobs, sb.cfg);
+	harnessProviderLines(sb.cfg, [], NOW, [left("anthropic", "claude", 10), left("zai", "omp", 80)]);
+	expect(pick("haiku", "P1")).toContain("glm is ahead of haiku for difficulty 2 work");
+	expect(pick("glm", "P1")).toBeNull();
+	// glm at its running cap no longer stands before haiku
+	expect(pick("haiku", "P1", Array.from({ length: sb.cfg.ledger.max_running_per_provider }, (_, i) => `Glm${i}`))).toBeNull();
+	expect(preferProblem("haiku", `Work ${sb.planFile} on P1.\nPick note: owner asked.`, [], sb.cfg)).toBeNull();
+	// the hardest named phase decides; a phase without a difficulty keeps the old order and says so
+	expect(pick("haiku", "P1 and P2")).toBeNull();
+	expect(pick("glm", "P1-P2")).toContain("haiku is ahead of glm for difficulty 6 work");
+	expect(pick("glm", "P1-P3")).toContain("quota routing not used: phase P3 has no difficulty");
+	expect(preferProblem("haiku", `Work ${sb.planFile}.\nPhases: P1\nP2 comes later.`, [], sb.cfg)).toContain("glm is ahead of haiku");
+
+	sb.cfg.spawn.profiles.haiku!.max_difficulty = 3;
+	expect(pick("haiku", "P2")).toContain("haiku does not take difficulty 6 work — spawn gemini");
+	recordOut(sb.cfg, "google-antigravity", NOW + 600, "test", NOW);
+	recordOut(sb.cfg, "zai", NOW + 600, "test", NOW);
+	expect(pick("haiku", "P2")).toContain("no free implementer does");
+	expect(providerOutProblem("glm", `Work ${sb.planFile} on P2.`, sb.cfg, NOW)).toContain("no free implementer takes difficulty 6 work");
+	expect(providerOutProblem("glm", `Work ${sb.planFile} on P1.`, sb.cfg, NOW)).toContain("spawn haiku (implementer)");
+
+	sb.cfg.quota.routing_enabled = false;
+	expect(pick("haiku", "P2")).toBeNull();
+});
+
+test("the automatic failover takes the next agent in the routed order", async () => {
+	const sb = routedSandbox("routed-failover");
+	harnessProviderLines(sb.cfg, [], NOW, [left("google-antigravity", "agy", 10), left("zai", "omp", 80)]);
+	const started: string[] = [];
+	const runner: AgentRunner = {
+		name: "herdr",
+		async start(spec: SpawnLaunchSpec): Promise<SpawnHandle> {
+			started.push(spec.name);
+			return { runner: "herdr", target: `pane-${spec.name}`, name: spec.name, paneId: `pane-${spec.name}`, kind: spec.kind, cwd: spec.cwd };
+		},
+		send: async () => ({ state: "done" }),
+		wait: async () => ({ state: "done" }),
+		read: async () => started.at(-1) === "haiku" ? "You've hit your limit · resets Dec 1 at 2pm (Europe/Berlin)" : "done",
+		list: async () => [],
+		stop: async () => {},
+	};
+	const code = await runSpawn(["--agent", "haiku", "--brief", `Work ${sb.planFile} on P1.`, "--json"], {
+		loadConfig: () => sb.cfg, getAdapter, allAdapters, getRunner: () => runner, knownRunners: () => ["herdr"], cwd: () => sb.repoDir, out: () => {}, err: () => {},
+	});
+	expect(code).toBe(0);
+	expect(started).toEqual(["haiku", "glm"]);
 });
 
 test("runSpawn detects rate limits on idle/done and blocked/error outputs, closes failed pane, and fails over to next reachable same-role agent", async () => {

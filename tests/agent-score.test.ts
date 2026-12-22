@@ -464,6 +464,21 @@ test("gate ranks a planner against planner rows only: --role planner and auto-de
 	expect(gateOut(cfg, ["newplan", "--role", "planner"])).toContain("gate: newplan has no scored plans in 7 days (unrated)");
 });
 
+const routingYaml = (on: boolean): string => `quota:\n  routing_enabled: ${on}\nledger:\n  prefer: [easy, strong]\nspawn:\n  profiles:\n    easy: {provider: pa, max_difficulty: 3}\n    strong: {provider: pb}\n`;
+
+test("gate --plan --phase names the first pick for the hardest phase when quota routing is on", () => {
+	const cfg = cfgOf(routingYaml(true));
+	const plan = join(sandbox(), "plan.md");
+	writeFileSync(plan, "## Phases\n- [ ] P1 a — difficulty: 2\n- [ ] P2 b — difficulty: 6\n- [ ] P3 c\n");
+	const at = (phase: string): string[] => ["--plan", plan, "--phase", phase, "strong"];
+	expect(gateOut(cfg, at("P1"))).toBe("gate: easy is first for difficulty 2 work → use it (not strong)\n");
+	expect(gateOut(cfg, at("P1,P2"))).toBe("gate: strong is first for difficulty 6 work → use it\n");
+	expect(gateOut(cfg, [...at("P2"), "--role", "planner"])).toBe("gate: no free planner in prefer takes difficulty 6 work\n");
+	expect(gateOut(cfg, at("P1,P3"))).toContain("gate: quota routing not used (phase P3 has no difficulty)\ngate: strong is free");
+	expect(gateOut(cfg, ["strong"])).toContain("quota routing not used (give --plan and --phase)");
+	expect(gateOut(cfgOf(routingYaml(false)), at("P1"))).toBe("gate: strong is free and no higher prefer agent is free → use it\n");
+});
+
 function scoreCli(cfg: Config, args: string[], source: RunSource): string {
 	let out = "";
 	const spy = spyOn(process.stdout, "write").mockImplementation((chunk) => {
