@@ -1078,6 +1078,8 @@ export function createTranscriptRunSource(
 		listRuns(since: number): Run[] {
 			const runs: Run[] = [];
 			for (const file of findFilesFn()) {
+				// No record is newer than its file's last write, so an older file is never parsed.
+				if ((statMtimeSec(file) ?? since) < since) continue;
 				const run = buildRunFn(file, since);
 				if (run) runs.push(run);
 			}

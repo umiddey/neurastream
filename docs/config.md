@@ -187,6 +187,7 @@ queue:
   auto_close_min: 2
   waiting_check_ttl_sec: 600     # a hold's `still true if` result is reused this long (key: plan mtime, command, HEAD)
   waiting_check_timeout_sec: 60  # one check may run this long; a timeout is "unknown" (card stays, no incident)
+  shares: {}   # main checkout path -> relative weight; queue-check then advises the next repository (advice only, empty = off)
 
 guards:
   sub_warn_calls: 90
@@ -362,6 +363,22 @@ traces:
 `secrets.*` feeds `src/core/secret-redact.ts`. With `secrets.redact` on, every tool result (Main and every subagent, before the model, the chat and the session log see it), every notify post and `neurastream redact` (stdin → stdout, hit summary on stderr) go through the redactor; each hit prints as `[REDACTED:<type>]` and only types and counts are ever logged. Detection is by content, never by file name: built-in shapes (npm, GitHub, GitLab, `sk-` keys, AWS, Google, Slack, Discord webhooks, Stripe, JWT, PEM private keys, URL credentials, `.npmrc` `_authToken`/`_password`, generic `password|secret|token|api_key|…` assignments of 8+ characters), then `secrets.extra_patterns` (`{type, regex}`), then the exact known values (8+ characters) from credential-named env vars, the `KEY=value` lines of `secrets.known_value_files`, every top-level `.env…` file under `paths.work_roots` and the notify webhook secret files; known values are re-read when a file's mtime or size changes. `secrets.proxy: secretgate` launches the harness as `secretgate wrap -- <cmd>` as a second net on outbound traffic; a missing `secretgate` binary prints one warning and launches normally. `neurastream doctor` shows the redactor state, the number of known values (count only) and the proxy state.
 
 `ledger.idle_not_live_min` is the idle time, in minutes, after which `agent-ledger --cap` stops counting a RUNNING or WAITING agent as using a provider slot. Such agents are listed on a `NOT LIVE` line; their session has been dead or stalled that long. Default 60.
+
+`queue.shares` (default `{}` = off) gives each repository a relative weight, keyed by its main checkout path. `queue-check` then prints how the helper calls of the last `ledger.default_hours` were divided and which plan is next by share. Two repositories, half each:
+
+```yaml
+queue:
+  shares:
+    ~/projects/app: 1
+    ~/projects/lib: 1
+```
+
+```text
+Shares (24h calls): app 80% of 50%, lib 20% of 50%; other repositories 12, no plan 3
+Next by share: /home/me/projects/lib/docs/plans/a.md (#4, lib)
+```
+
+A run counts whole in the window it starts in; a run that started earlier counts 0. Claude, Codex and AGY runs do not record their plan, so they count under `no plan`. A repository without a ready plan is skipped (`borrowed: …`) until it has one. With no usable history the line says `usage unknown, index order applies`. This is advice only: spawn gates still decide, and a `needs:` line names the higher plan the priority gate would ask about.
 
 `guards.protected` starts empty. Init and adapter install append the paths they own (package bins, notes, blockers, and, for the omp adapter, the pin dir and extension dir). Core does not hardcode those paths.
 

@@ -135,6 +135,15 @@ function priorityIdle(p: Plan, dependencies: q.QueueDependencies, paths?: Pick<q
 	return p.status === "open" && !p.waiting && !(paths ? q.awaitingMerge(p, paths) : false) && !p.errors.length && unticked(p).length > 0;
 }
 
+/** The plans, in index order, a subagent could start on now: idle, unstaffed and without an open MR in a fresh cache. */
+export function readyPlans(plans: Plan[], dependencies: q.QueueDependencies, staffed: string[], now: number, cfg?: Config): Plan[] {
+	const cache = cfg ? readMrCache(cfg.paths) : { at: 0, repos: {} };
+	const fresh = cfg ? now - cache.at < cfg.review.mr_cache_minutes * 60 : false;
+	return plans.filter(p =>
+		priorityIdle(p, dependencies, cfg?.paths) && !staffed.includes(p.file)
+		&& !(fresh && p.branch && (cache.repos[p.repo] ?? []).some(mr => mr.branch === p.branch)));
+}
+
 /**
  * Pure priority gate: for the brief's named plans, any named plan with an open `Waits on:`
  * prerequisite in the active index is refused immediately (even in a batch, when the parent is
@@ -177,12 +186,7 @@ export function priorityProblem(plans: Plan[], named: string[], staffed: string[
 		if (plan && why) skipLines[plan] = why;
 	}
 	const skips: PrioritySkip[] = [];
-	const cache = cfg ? readMrCache(cfg.paths) : { at: 0, repos: {} };
-	const fresh = cfg ? now - cache.at < cfg.review.mr_cache_minutes * 60 : false;
-	for (let i = 0; i < higher.length; i++) {
-		const p = higher[i]!;
-		if (!priorityIdle(p, dependencies, cfg?.paths) || staffed.includes(p.file)) continue;
-		if (fresh && p.branch && (cache.repos[p.repo] ?? []).some(mr => mr.branch === p.branch)) continue;
+	for (const p of readyPlans(higher, dependencies, staffed, now, cfg)) {
 		const why = skipLines[p.file];
 		// Tier full (20261025_1940 P2): Main's own >= 4-word reason is proof enough; every other
 		// tier refuses it exactly as before — only the owner's recorded words let a skip through.
@@ -196,7 +200,7 @@ export function priorityProblem(plans: Plan[], named: string[], staffed: string[
 			skips.push({ plan: p.file, why });
 			continue;
 		}
-		return { problem: `higher plan ${p.file} (rank ${i + 1}) is idle; a skip needs the owner's words (Priority skip: ${p.file} — owner: "<quote>") or a "Waits on: ${p.file}" line in that plan` };
+		return { problem: `higher plan ${p.file} (rank ${dependencies.rank.get(p.file)}) is idle; a skip needs the owner's words (Priority skip: ${p.file} — owner: "<quote>") or a "Waits on: ${p.file}" line in that plan` };
 	}
 	return skips.length ? { skips } : null;
 }
