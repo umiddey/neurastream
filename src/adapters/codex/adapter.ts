@@ -5,7 +5,7 @@ import { basename, join } from "node:path";
 import type { OwnerTurn, Run, RunSource, TraceEvent, TraceRun, TraceSource, TraceUsage } from "../../core/adapter.ts";
 import { nowSec } from "../../core/clock.ts";
 import type { Config } from "../../core/config.ts";
-import { percentWindow, QUOTA_MAX_AGE, type QuotaReport } from "../../core/provider-state.ts";
+import { percentWindow, quotaMaxAge, type QuotaReport } from "../../core/provider-state.ts";
 import type { SpawnProfile } from "../../core/runner.ts";
 import { asObj } from "../../core/pyjson.ts";
 import { LEGACY_PRE_TOOL_CMD, LEGACY_STOP_CMD } from "../hook-bridge.ts";
@@ -585,7 +585,7 @@ export function codexSubagentLaunchSpec(profile: SpawnProfile): { kind: string; 
 }
 
 /**
- * Takes the newest rate-limit event the Codex CLI logged in the last few minutes.
+ * Takes the newest rate-limit event the Codex CLI logged within the quota age limit.
  *
  * Args:
  *     cfg (Config): Loaded configuration
@@ -599,7 +599,7 @@ export async function codexQuota(cfg: Config): Promise<QuotaReport | null> {
 	const now = nowSec();
 	let newest: { at: number; limits: Record<string, unknown> } | null = null;
 	for (const file of findCodexTranscripts(codexRoot(cfg))) {
-		if ((statMtimeSec(file) ?? 0) <= now - QUOTA_MAX_AGE) continue;
+		if ((statMtimeSec(file) ?? 0) <= now - quotaMaxAge(cfg)) continue;
 		for (const rec of parseJsonlRecords(file)) {
 			const payload = asObj(rec.payload);
 			if (rec.type !== "event_msg" || payload?.type !== "token_count") continue;

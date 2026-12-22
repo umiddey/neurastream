@@ -91,6 +91,14 @@ test("with no watch installed the preflight says nothing about the watch", async
 	// The doctor section runs `neurastream doctor`, which always prints its own watch line; only the
 	// main-start health lines (last run / NOT RUNNING) must be absent when nothing is installed.
 	expect(text).not.toMatch(/^watch: (last run|NOT RUNNING)/m);
+	expect(text).not.toContain("quota shares go unknown");
+});
+
+test.each([[false, true], [true, false]])("quota routing with the watch installed=%p says the shares go unknown: %p", async (installed, shown) => {
+	const { cfg } = sandbox("quota-watch", installed);
+	cfg.quota.routing_enabled = true;
+	const lines = (await mainStartText([], cfg, { inheritStdin: false }, STUB_DOCTOR)).split("\n");
+	expect(lines.includes("watch: off — quota shares go unknown 30 min after this start; run neurastream watch on")).toBe(shown);
 });
 
 // P5 (plan 20261027_1130): the last wip run's state is printed above the sections, from wip-last.json.

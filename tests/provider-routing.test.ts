@@ -5,7 +5,7 @@
 
 import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { allAdapters, getAdapter } from "../src/adapters/index.ts";
 import { agyQuota, agyQuotaWindows, handleAgyHook } from "../src/adapters/agy/adapter.ts";
@@ -17,7 +17,7 @@ import { strftime } from "../src/core/clock.ts";
 import { utcDate, writeFreeCache } from "../src/core/free-models.ts";
 import { ConfigError, configFile, loadConfig, type Config } from "../src/core/config.ts";
 import { checkSpawn, preferProblem, providerOutProblem, spawnProblem, taskLaunch } from "../src/core/guards.ts";
-import { agentProvider, agentsForWork, harnessProviderLines, outUntil, providersLine, quotaAdvisories, reachableAgentsLine, readOut, recordOut, resetEpochFromText, type QuotaReport, type QuotaWindow } from "../src/core/provider-state.ts";
+import { agentProvider, agentsForWork, harnessProviderLines, outUntil, providersLine, quotaAdvisories, reachableAgentsLine, readOut, recordOut, resetEpochFromText, saveQuota, type QuotaReport, type QuotaWindow } from "../src/core/provider-state.ts";
 import { quotaReset } from "../src/core/quota-reset.ts";
 import { wallToEpoch } from "../src/core/reset-time.ts";
 import { resolveSpawnProfile, type AgentRunner, type SpawnHandle, type SpawnLaunchSpec } from "../src/core/runner.ts";
@@ -121,7 +121,7 @@ test("codexQuota takes the newest account-wide event of the recent session files
 		utimesSync(join(dir, name), mtime, mtime);
 	};
 	expect(await codexQuota(sb.cfg)).toBeNull();
-	file("old.jsonl", [event(NOW - 1, 99)], NOW - 301);
+	file("old.jsonl", [event(NOW - 1, 99)], NOW - 1801);
 	expect(await codexQuota(sb.cfg)).toBeNull();
 	file("a.jsonl", [event(NOW - 50, 20), "broken", event(NOW - 5, 80, "codex_other")], NOW - 5);
 	file("b.jsonl", [event(NOW - 90, 5)], NOW - 90);
@@ -689,7 +689,7 @@ test("routine work goes to the most quota left, unknown agents keep their place,
 	// the tightest window decides
 	expect(order(1, haiku, glm, left("zai", "omp", 5, { window: "weekly" }))).toEqual(legacy);
 	// stale, or measured for another harness: unknown
-	expect(order(1, haiku, left("zai", "omp", 80, { observedAt: NOW - 300 }))).toEqual(legacy);
+	expect(order(1, haiku, left("zai", "omp", 80, { observedAt: NOW - 1800 }))).toEqual(legacy);
 	expect(order(1, haiku, left("zai", "codex", 80))).toEqual(legacy);
 	// a profile environment may select another account, until quota_account names it
 	cfg.spawn.profiles.glm = { harness: "omp", provider: "zai", role: "implementer", env: { X: "1" } };
@@ -702,6 +702,77 @@ test("routine work goes to the most quota left, unknown agents keep their place,
 	recordOut(cfg, "google-antigravity", NOW + 600, "test", NOW);
 	expect(order(1)).toEqual(["haiku", "glm"]);
 });
+
+test("shares saved by a watch run hours after main-start still route, up to the age limit", () => {
+	const { cfg } = routedSandbox("routed-refresh");
+	harnessProviderLines(cfg, [], NOW, [left("anthropic", "claude", 80), left("zai", "omp", 10)]);
+	const later = NOW + 4 * 3600;
+	const fresh = { observedAt: later, resetAt: later + 9000 };
+	saveQuota(cfg, [], [left("anthropic", "claude", 10, fresh), left("google-antigravity", "agy", 50, fresh), left("zai", "omp", 80, fresh)]);
+	const order = (now: number): string[] => agentsForWork(cfg, "implementer", 2, now);
+	expect(order(later)).toEqual(["glm", "gemini", "haiku"]);
+	expect(order(later + 1799)).toEqual(["glm", "gemini", "haiku"]);
+	expect(order(later + 1800)).toEqual(["haiku", "gemini", "glm"]);
+});
+
+/** Runs the real `neurastream watch` in a sandbox whose slow `agy` first copies the watch heartbeat. */
+function runWatch(name: string, extraYaml: string, preload?: string) {
+	const sb = createRoutingSandbox(name, { extraYaml });
+	const bin = join(sb.home, "bin");
+	const beatFile = join(sb.cfg.paths.queue_state, "heartbeats/watch.json");
+	const beatCopy = join(sb.home, "beat.json");
+	mkdirSync(bin);
+	writeFileSync(join(sb.home, "usage.json"), AGY_USAGE);
+	writeFileSync(join(bin, "agy"), `#!/bin/sh\ncp "${beatFile}" "${beatCopy}"\nsleep 1\ncat "${join(sb.home, "usage.json")}"\n`);
+	chmodSync(join(bin, "agy"), 0o755);
+	harnessProviderLines(sb.cfg, [], NOW, []);
+	const snapshot = join(sb.cfg.paths.queue_state, "harness-providers.json");
+	const before = readFileSync(snapshot, "utf8");
+	const args = [join(REPO, "src/cli/main.ts"), "watch"];
+	if (preload !== undefined) {
+		writeFileSync(join(sb.home, "preload.ts"), preload);
+		args.unshift("--preload", join(sb.home, "preload.ts"));
+	}
+	const r = spawnSync(process.execPath, args, { cwd: sb.home, env: { HOME: sb.home, PATH: `${bin}:/usr/bin:/bin` }, encoding: "utf8" });
+	return { ...sb, r, before, after: readFileSync(snapshot, "utf8"), beatFile, beatCopy };
+}
+
+test("the watch command saves fresh shares after its heartbeat, and only with routing on", () => {
+	const on = runWatch("watch-on", "quota:\n  routing_enabled: true\n");
+	expect(on.r.status, on.r.stderr).toBe(0);
+	expect(JSON.parse(readFileSync(on.beatCopy, "utf8")).ok).toBe(true);
+	const { at, quota } = JSON.parse(on.after);
+	expect(at).toBe(NOW);
+	expect(quota.map((q: QuotaReport) => [q.provider, q.windows.map(w => w.remaining)])).toEqual([["google-antigravity", [90, 50, 0]]]);
+
+	const off = runWatch("watch-off", "");
+	expect(off.r.status).toBe(0);
+	expect(existsSync(off.beatCopy)).toBe(false);
+	expect(off.after).toBe(off.before);
+}, 60_000);
+
+test("a failed quota refresh leaves the watch run, its posts and the saved shares alone", () => {
+	const root = join(TMP, "watch-fail");
+	const posted = join(root, "posted");
+	const hook = join(root, "slack");
+	mkdirSync(root);
+	writeFileSync(hook, "https://hooks.example/fake\n");
+	const run = runWatch("watch-fail", `quota:\n  routing_enabled: true\nnotify:\n  slack_webhook_file: "${hook}"\n`, `
+import { writeFileSync } from "node:fs";
+import { getAdapter } from "${join(REPO, "src/adapters/index.ts")}";
+getAdapter({ harness: "codex" }).quota = () => Promise.reject(new Error("quota boom"));
+globalThis.fetch = (async () => {
+	await Bun.sleep(300);
+	writeFileSync("${posted}", "");
+	return new Response("ok");
+}) as unknown as typeof fetch;
+`);
+	expect(run.r.status, run.r.stderr).toBe(0);
+	expect(JSON.parse(readFileSync(run.beatFile, "utf8")).ok).toBe(true);
+	expect(existsSync(posted)).toBe(true);
+	expect(run.after).toBe(run.before);
+	expect(readFileSync(run.cfg.paths.guard_log, "utf8")).toContain("watch quota refresh failed: quota boom");
+}, 60_000);
 
 test("the spawn gate uses the routed order, suitability, caps and Pick note", () => {
 	const sb = routedSandbox("routed-gate");

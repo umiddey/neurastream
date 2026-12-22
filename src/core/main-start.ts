@@ -13,7 +13,7 @@ import { log as logGuard } from "./guards.ts";
 import { dailyChecks, readBlocks, readMetricEvents, worseThanMean } from "./metrics.ts";
 import { buildReport } from "./report.ts";
 import { loadavgLine } from "./host.ts";
-import { harnessProviderLines, providersLine, quotaLines, syncHarnessOut, type ProviderStatus, type QuotaReport } from "./provider-state.ts";
+import { harnessProviderLines, providersLine, quotaLines, quotaMaxAge, syncHarnessOut, type ProviderStatus, type QuotaReport } from "./provider-state.ts";
 import { WIP_EVIDENCE_ENV } from "./main-health.ts";
 import { mrSweep } from "./mr-sweep.ts";
 import { watchHealth } from "./watch.ts";
@@ -147,7 +147,7 @@ export async function mainStartText(args: string[], cfg: Config, opts: { inherit
 		const due = metricsDueLine(cfg, Date.now());
 		if (due) say(due);
 	}
-	// Watcher health (plan 20261027_1430 P4): silent unless `watch on` installed the timer. A run older
+	// Watcher health (plan 20261027_1430 P4): without `watch on` only quota routing gets a line. A run older
 	// than 3 intervals (or never) prints NOT RUNNING and opens a watch incident; watchOnce closes it
 	// again on the next successful pass.
 	const watchState = watchHealth(cfg, Date.now());
@@ -172,6 +172,8 @@ export async function mainStartText(args: string[], cfg: Config, opts: { inherit
 				logGuard(cfg.paths.guard_log, `watch incident failed: ${err instanceof Error ? err.message : String(err)}`);
 			}
 		}
+	} else if (cfg.quota.routing_enabled) {
+		say(`watch: off — quota shares go unknown ${quotaMaxAge(cfg) / 60} min after this start; run neurastream watch on`);
 	}
 	// WIP health (plan 20261027_1130 P5): the last snapshot and backup runs, one incident per state
 	// and one post per new state; nothing prints when both are fresh and clean.

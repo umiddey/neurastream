@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { doctorReport } from "../src/adapters/omp/doctor.ts";
 import { ompProviders, readOmpProviders } from "../src/adapters/omp/providers.ts";
 import { loadConfig } from "../src/core/config.ts";
-import type { ProviderStatus } from "../src/core/provider-state.ts";
+import { capacityEvidence, type ProviderStatus } from "../src/core/provider-state.ts";
 
 const roots: string[] = [];
 const CANARY = "SECRET-TOKEN-x";
@@ -239,7 +239,7 @@ test("recent usage rows become windows: newest per limit, known scopes only, no 
 	usage(db, "zai", CANARY, "zai:tokens:5h", 0.5, NOW_MS - 300_000);
 	usage(db, "zai", CANARY, "zai:tokens:7d", null);
 	db.close();
-	const list = readOmpProviders(home, NOW_MS);
+	const list = readOmpProviders(home, NOW_MS, 300);
 	const windows = byName(list, "anthropic").windows ?? [];
 	expect(windows.map(w => [w.scope, w.remaining, w.total, w.unit, w.harness])).toEqual([["*", 75, 100, "%", "omp"], ["model:claude-fable*", 0, 100, "%", "omp"]]);
 	expect(windows[0]).toMatchObject({ window: "5h", observedAt: sec(NOW_MS - 1000), resetAt: sec(NOW_MS + HOUR) });
@@ -261,11 +261,26 @@ test("two accounts stay two windows, and neither proves which one the harness us
 	// One account seen, but a second login could be the one in use.
 	usage(db, "zai", "one", "zai:tokens:5h", 0.5);
 	db.close();
-	const list = readOmpProviders(home, NOW_MS);
+	const list = readOmpProviders(home, NOW_MS, 300);
 	const windows = byName(list, "xai-oauth").windows ?? [];
 	expect(windows.map(w => w.remaining).toSorted()).toEqual([25, 75]);
 	expect(new Set(windows.map(w => w.account)).size).toBe(2);
 	expect([...windows, ...(byName(list, "zai").windows ?? [])].map(w => w.harness)).toEqual([undefined, undefined, undefined]);
+});
+
+test("the usage scan reaches as far back as a share stays valid", () => {
+	const home = freshHome();
+	const db = usageDb(home);
+	cred(db, 1, "anthropic", 1, null);
+	cred(db, 2, "zai", 1, null);
+	usage(db, "anthropic", "one", "anthropic:5h", 0.5, NOW_MS - 4_499_000);
+	usage(db, "zai", "one", "zai:tokens:5h", 0.5, NOW_MS - 4_500_000);
+	db.close();
+	const cfg = loadConfig({ home, env: {} });
+	cfg.watch.interval_min = 60;
+	const list = ompProviders(cfg, NOW_MS) ?? [];
+	expect(capacityEvidence(cfg, byName(list, "anthropic"), sec(NOW_MS))).toMatchObject([{ remaining: 50, reason: null }]);
+	expect(byName(list, "zai").windows).toBeUndefined();
 });
 
 test("a changed usage table hides the quota, never the provider list", () => {
