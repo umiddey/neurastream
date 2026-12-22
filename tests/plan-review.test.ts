@@ -306,7 +306,7 @@ test("queue-check passes with review.agents [] even for a plan without Reuse (I-
 	const before = readFileSync(index, "utf8");
 	writeFileSync(index, `${before}${plan}\n`);
 	try {
-		expect(queueCheck(["--no-mr-sweep"], withAgents([]))).toBe(0);
+		expect(queueCheck(["--no-mr-sweep"], withAgents([]), { listRuns: () => [], mainSession: () => null })).toBe(0);
 	} finally {
 		writeFileSync(index, before);
 	}

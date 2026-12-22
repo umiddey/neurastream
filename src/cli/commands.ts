@@ -208,7 +208,7 @@ export async function runPorted(cmd: string, args: string[]): Promise<number> {
 		case "main-health":
 			return mainHealth(args, rt.cfg, rt.source);
 		case "queue-check":
-			return queueCheck(args, rt.cfg);
+			return queueCheck(args, rt.cfg, combinedRunSource(rt.cfg));
 		case "queue-trim":
 			return queueTrim(args, rt.cfg);
 		case "queue-close":
