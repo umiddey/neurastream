@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { dirname, join } from "node:path";
 import type { SpawnEvent, ToolEvent } from "../src/core/adapter.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
-import { checkSpawn, checkTool, explainRefusal } from "../src/core/guards.ts";
+import { checkSpawn, checkTool, explainRefusal, isGuardRuleId, resolveRefusal } from "../src/core/guards.ts";
 import { writeLevels, type RuleLevels } from "../src/core/rule-levels.ts";
 
 const REPO = dirname(dirname(import.meta.path));
@@ -186,4 +186,27 @@ test("tuning.guards on, corrupt levels file: every id blocks", () => {
 	writeFileSync(join(cfg.paths.queue_state, "rule-levels.json"), "{ not json");
 	const d = checkTool(shellPlanWrite(), on);
 	expect(d.allow).toBe(false);
+});
+
+test("resolveRefusal: guard id boundary, unconditional tool.unjudged, disabled tuning and corrupt levels", () => {
+	expect(isGuardRuleId("tool.shell-plan")).toBe(true);
+	expect(isGuardRuleId("spawn.agent-allowed")).toBe(true);
+	expect(isGuardRuleId("main.push-merge")).toBe(true);
+	expect(isGuardRuleId("sub.wait")).toBe(true);
+	expect(isGuardRuleId("tool-crash")).toBe(false);
+	expect(isGuardRuleId("tool.")).toBe(false);
+	expect(isGuardRuleId("other.rule")).toBe(false);
+
+	expect(resolveRefusal("tool.unjudged", { rules: { "tool.unjudged": entry("off") } }, true)).toEqual({
+		id: "tool.unjudged", configured: null, effective: "block", cause: "unconditional",
+	});
+	expect(resolveRefusal("tool.unjudged", { rules: { "tool.unjudged": entry("tell") } }, false)).toEqual({
+		id: "tool.unjudged", configured: null, effective: "block", cause: "unconditional",
+	});
+	expect(resolveRefusal(RELATIVE, { rules: { [RELATIVE]: entry("off") } }, false)).toEqual({
+		id: RELATIVE, configured: "off", effective: "block", cause: "disabled",
+	});
+	expect(resolveRefusal(RELATIVE, { rules: {}, corrupt: true }, true)).toEqual({
+		id: RELATIVE, configured: null, effective: "block", cause: "corrupt",
+	});
 });

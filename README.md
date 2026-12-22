@@ -113,6 +113,24 @@ Every command runs through one entrypoint (`src/cli/main.ts`), invoked either as
 
 Run `neurastream --help` for full usage.
 
+### Preview a rule change
+
+`rules replay` compares recorded history under the current and a proposed policy. It changes nothing and runs no recorded tool. The window is `[from, to)` in Unix seconds.
+
+```sh
+# a guard level, over the BLOCK lines in the guard logs
+neurastream rules replay tool.shell-plan tell --from 1700000000 --to 1700086400
+
+# trace rule lists, over the tool calls of the runs you name
+echo '{"allowed_hosts": ["localhost", "api.example.com"]}' > candidate.json
+neurastream rules replay --actions candidate.json --run "MAIN 09-00-00" --from 1700000000 --to 1700086400 --json
+```
+
+- `added` / `removed`: firings that would start / stop blocking, or calls that would start / stop being flagged. A logged firing is not proof that the call was refused.
+- A list in the file replaces that list in your config; the built-in secret globs always stay. Allowed keys: `secret_globs`, `net_tools`, `allowed_hosts`, `write_roots`, `deny_globs`, `shell_patterns`, `shell_tools`, `write_tools`.
+- `coverage` is `scored / (scored + unscorable)`, or unknown (`null` in JSON) when the window holds nothing to judge. Incomplete, redacted or ambiguous records are `unscorable`, never counted as clean.
+- Outcome labels are always `unknown`: the report never says whether a change is harmful or safe.
+
 ## Develop
 
 ```sh
