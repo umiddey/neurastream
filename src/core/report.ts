@@ -4,6 +4,7 @@
 
 import type { Config } from "./config.ts";
 import type { RunSource } from "./adapter.ts";
+import { activityLines, type ActivityComparison } from "./results.ts";
 import { readEvents } from "./agent-score.ts";
 import { flipRecords, gitOut, readLabels } from "./labels.ts";
 import { readIncidents, type IncidentView } from "./incidents.ts";
@@ -356,7 +357,7 @@ export interface BloatSummary {
 	largest: { runId: string; firstCall: number } | null;
 }
 
-export function buildReport(cfg: Config, source: RunSource, days: number, now: number, provider?: ProviderSummary, bloat?: BloatSummary, spend?: SpendEconomics): Report {
+export function buildReport(cfg: Config, source: RunSource, days: number, now: number, provider?: ProviderSummary, bloat?: BloatSummary, spend?: SpendEconomics, activity?: ActivityComparison): Report {
 	const inp = loadInputs(cfg, source, now, days);
 	const events = [...inp.events, ...readMetricEvents(cfg)];
 	const blocks = readBlocks(cfg);
@@ -417,6 +418,7 @@ export function buildReport(cfg: Config, source: RunSource, days: number, now: n
 		"",
 		...detail(c),
 		...spendLines(spend ?? spendEconomics(cfg, [], events, cur)),
+		...(activity ? ["", ...activityLines(activity)] : []),
 		"",
 		...quality,
 		"",

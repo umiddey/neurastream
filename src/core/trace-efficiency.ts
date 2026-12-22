@@ -62,7 +62,7 @@ function emptyByRule(): Record<WasteRule, number> {
  * (repeat-fail, failed-edit, guard blocks) read the paired result. A write-tool call breaks the
  * read/fail chains — the agent changed something, so a rerun after it is not a blind repeat.
  */
-export function runEfficiency(events: TraceEvent[], rules: EfficiencyRules): Efficiency {
+export function runEfficiency(events: readonly TraceEvent[], rules: EfficiencyRules): Efficiency {
 	const calls = events.filter((e) => e.kind === "toolCall");
 	const resultByCallId = new Map<string, TraceEvent>();
 	for (const e of events) {

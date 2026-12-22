@@ -46,6 +46,12 @@ All trace commands read session files read-only and support `<runId | --since <w
   - **M4**: Owner corrections (`metrics.correction_patterns`) and Main questions
   - **M5**: Guard blocks, false alarms, and top 3 block reasons
   - **M6**: Incidents opened / planned / dismissed / fixed and median time to fix
+
+- **Activity / orchestration overhead** (`metrics report`): current vs prior window, computed from the same prepared ledger the economics reuse. Main messages are joined by source-message identity (never by timestamp or responseId); sub attempts retain their whole first-valuation at entry time, and nominal usage is event-dated through `nominalCost`, not invoices. A fixture-reproducible 2D comparison:
+  - Explicit Main compliance requests (e.g. `brief-lint`, `queue-check`, `guard`) versus nested outcomes from generated handoffs — the report shows the calls, recorded valuation, nominal valuation and shares per category.
+  - Zero extra Main requests after a successful generated handoff: a hand-off that closes with an accepted commit adds no new Main call in the current window, so the activity delta comes from sub/nominal entries, not Main.
+  - Legitimate recovery after unknown/failed checks: a failed self-repo review counts as investigation + maintenance; a linked incident fix counts as recovery. Neither is automatically waste, and neither converts every failure into compliance.
+  Coverage (retained attempts, trace-covered attempts, priced/missing units, confidence) and samples are printed alongside; overlays (repository kind, abandonment, recovery, waste) are non-additive and overlap. Nominal valuation uses `traces.provider.prices`, so it differs from invoices and fixed fees — association is not causal savings. Mixed-message valuation uses equal tool shares (estimated, not measured per-tool billing); missing valuation is not free usage.
 - **`metrics features [--days N] [--json]`**: Cost per finished feature chain.
 - **`metrics releases [--days N] [--json]`**: Before/after stats per `v*` tag (`$/feature`, `features/day`, `main calls/feature`, `tokens/call`, `fix plans/feature`, and configured `metrics.product_cmds`).
 - Recording helpers: `metrics ci <repo-dir> <mr-id>`, `metrics false-alarm <log-ts> --why "<text>"`, `metrics rule "<text>" --approved|--rejected`.

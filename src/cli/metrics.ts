@@ -7,20 +7,20 @@ import { join } from "node:path";
 import { ConfigError, loadConfig, type Config } from "../core/config.ts";
 import { appendMetric, isCharge, readMetricEvents, replayRequest, replaySpans, replayPartition, replayMeasurements, measuredAttention, prepareReplayAttention, replayAttention, replayAlerts, replayComparison, spendEconomics, type ReplayCoverage, type ReplayMetric, type ReplayDeltas, type Window, type SpendEconomics } from "../core/metrics.ts";
 import { efficiencyRules } from "../core/trace-efficiency.ts";
-import { readIncidents, readOwnerMessages, readOwnerAnswers } from "../core/incidents.ts";
+import { readIncidents, readOwnerAnswers, readOwnerMessages } from "../core/incidents.ts";
 import { readRecoveryReservations } from "../core/recovery.ts";
 import { readRunRows } from "../core/oc-run.ts";
 import { readLabelHistory } from "../core/labels.ts";
 import { prepareReplayRecovery, replayRecovery } from "../core/episodes.ts";
 import { recordCiMr } from "../core/ci.ts";
 import { nowSec } from "../core/clock.ts";
-import type { RunSource } from "../core/adapter.ts";
+import type { RunSource, TraceEvent, TraceRun, TraceSource } from "../core/adapter.ts";
 import { buildReport, type BloatSummary, type ProviderSummary } from "../core/report.ts";
 import { providerFindings } from "../core/trace-provider.ts";
 import { bloatRules } from "../core/trace-bloat.ts";
 import { getAdapter } from "../adapters/index.ts";
 import { readEvents } from "../core/agent-score.ts";
-import { featuresReport, gatherTags, incompleteReasons, loadPlans, prepareLedger, prepareReplayResults, replayResults, releasesReport, type FeaturesReport, type ReleasesReport } from "../core/results.ts";
+import { collectActivity, compareActivity, featuresReport, gatherTags, incompleteReasons, loadPlans, prepareLedger, prepareReplayResults, releasesReport, replayResults, type FeaturesReport, type ReleasesReport } from "../core/results.ts";
 import { activePlans, gitTop } from "../core/queue/lib.ts";
 import { recheckHolds, spawnHoldRunner, staleHoldLines, type HoldRunner } from "../core/waiting-check.ts";
 import { assignDumps, bloatReport } from "./traces.ts";
@@ -89,15 +89,12 @@ export function recordRule(cfg: Config, text: string, decision: "approved" | "re
 
 /** Provider-honesty counts over every run touched inside the window, folded from the five
  *  rules of src/core/trace-provider.ts under the config's provider rules and price table. */
-function providerSummary(cfg: Config, now: number, days: number): ProviderSummary {
-	const root = cfg.adapter?.sessions || join(cfg.paths.home, ".omp", "agent", "sessions");
-	const a = getAdapter(cfg);
+function providerSummary(cfg: Config, now: number, days: number, src: TraceSource, allRuns: TraceRun[]): ProviderSummary {
 	const cutoff = now - days * 86400;
-	const src = a.traceSource(root);
 	const rules = cfg.traces.provider;
 	const byKind: Record<string, number> = {};
 	let runs = 0;
-	for (const r of a.traceRuns(root)) {
+	for (const r of allRuns) {
 		if (r.mtimeSec < cutoff) continue;
 		runs++;
 		for (const f of providerFindings(src.events(r.runId), rules, rules.prices)) byKind[f.kind] = (byKind[f.kind] ?? 0) + 1;
@@ -108,17 +105,14 @@ function providerSummary(cfg: Config, now: number, days: number): ProviderSummar
 /** Prompt-bloat counts over every run touched inside the window, folded from the
  *  src/core/trace-bloat.ts findings the same scans build (dump flag included, since a
  *  rejected call flags only through its dump). */
-function bloatSummary(cfg: Config, now: number, days: number): BloatSummary {
-	const root = cfg.adapter?.sessions || join(cfg.paths.home, ".omp", "agent", "sessions");
+function bloatSummary(cfg: Config, now: number, days: number, src: TraceSource, allRuns: TraceRun[]): BloatSummary {
 	const a = getAdapter(cfg);
 	const cutoff = now - days * 86400;
-	const src = a.traceSource(root);
 	const rules = bloatRules(cfg);
 	const dumps = a.dumps(cfg.paths.home);
 	let runs = 0;
 	let flagged = 0;
 	let largest: BloatSummary["largest"] = null;
-	const allRuns = a.traceRuns(root);
 	const { owners, events: assignmentEvents } = assignDumps(allRuns, src, dumps, a);
 	for (const r of allRuns) {
 		if (r.mtimeSec < cutoff) continue;
@@ -267,7 +261,25 @@ export function reportCmd(cfg: Config, source: RunSource, args: string[], now: n
 		console.error(METRICS_USAGE);
 		return 2;
 	}
-	const { md, text } = buildReport(cfg, source, days, now, providerSummary(cfg, now, days), bloatSummary(cfg, now, days), readSpend(cfg, { from: now - days * 86400, to: now }));
+	const adapter = getAdapter(cfg);
+	const root = cfg.adapter?.sessions || join(cfg.paths.home, ".omp", "agent", "sessions");
+	const rawTraces = adapter.scoreTraces(cfg);
+	const cached = new Map<string, TraceEvent[]>();
+	const traces: TraceSource = { events(id) {
+		let events = cached.get(id);
+		if (!events) { events = rawTraces.events(id); cached.set(id, events); }
+		return events;
+	} };
+	const traceRuns = adapter.traceRuns(root);
+	const runs = source.listRuns(0);
+	const retained: RunSource = { listRuns: since => runs.filter(r => r.lastWriteAt >= since), mainSession: file => source.mainSession(file) };
+	const ledger = prepareLedger(runs, loadPlans(cfg), gitTop(import.meta.dir)?.repo ?? null, readEvents(cfg));
+	const activity = compareActivity(collectActivity(cfg, ledger, traces, { incidents: readIncidents(cfg) }, traceRuns.map(r => r.runId)), now, days);
+	function* usage() {
+		for (const r of traceRuns) yield* traces.events(r.runId);
+	}
+	const spend = spendEconomics(cfg, usage(), readMetricEvents(cfg), { from: now - days * 86400, to: now });
+	const { md, text } = buildReport(cfg, retained, days, now, providerSummary(cfg, now, days, traces, traceRuns), bloatSummary(cfg, now, days, traces, traceRuns), spend, activity);
 	mkdirSync(cfg.paths.notes, { recursive: true });
 	writeFileSync(join(cfg.paths.notes, "metrics.md"), md);
 	console.log(text);

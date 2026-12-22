@@ -9,6 +9,86 @@ import { join } from "node:path";
 import type { IncidentView } from "../src/core/incidents.ts";
 import { flipRows, topFlipFiles, type EpisodeKey } from "../src/core/report.ts";
 import { kindStats, m7, noisyDetectors, silentFailures } from "../src/core/report.ts";
+import { loadConfig } from "../src/core/config.ts";
+import { buildReport } from "../src/core/report.ts";
+import type { ActivityWindow } from "../src/core/results.ts";
+import type { RunSource } from "../src/core/adapter.ts";
+
+// P3: activity rendering in the weekly report (plan 20261213_0505).
+const activityFixture = (over: Partial<ActivityWindow> = {}): ActivityWindow => ({
+	from: 1_000_000_000 - 7 * 86400,
+	to: 1_000_000_000,
+	buckets: ["routine-compliance", "verification", "implementation", "investigation", "steering", "unknown"].map(category => ({
+		category,
+		calls: 0,
+		recorded: 0,
+		nominal: null,
+		callShare: null,
+		recordedShare: null,
+		nominalShare: null,
+	})),
+	calls: 4,
+	recorded: 12,
+	nominal: 9,
+	nominalCurrency: "USD",
+	undated: { recorded: 0, calls: 0, assistantUnits: 0 },
+	ownership: { direct: 8, estimated: 4, unattributed: 0, overhead: 2 },
+	confidence: {
+		recorded: { units: 2, recorded: 8 },
+		estimated: { units: 2, recorded: 4 },
+		unknown: { units: 0, recorded: 0 },
+	},
+	coverage: {
+		historyFrom: 0,
+		retainedAttempts: 2,
+		attempts: 2,
+		traceCoveredAttempts: 2,
+		assistantUnits: 4,
+		pricedUnits: 4,
+		missingUnits: 0,
+		nominalPriced: 2,
+		nominalMissing: 0,
+		nominalUndated: 0,
+		reasons: {},
+	},
+	overlays: {
+		repository: { product: 10, maintenance: 2, unknown: 0 },
+		abandoned: 0,
+		abandonmentUnknown: 12,
+		recovery: 0,
+		recoveryUnknown: 0,
+		waste: { calls: 0, recorded: 0 },
+	},
+	...over,
+} as ActivityWindow);
+
+test("activity section renders current→prior calls, recorded and nominal valuation, shares, confidence and coverage", () => {
+	const home = mkdtempSync(join(tmpdir(), "report-activity-"));
+	const cfg = loadConfig({ home });
+	const source = { listRuns: () => [], mainSession: () => null } as unknown as RunSource;
+	const act = activityFixture();
+	const r = buildReport(cfg, source, 7, 1_000_000_000, undefined, undefined, undefined, { cur: act, prev: act });
+	expect(r.text).toContain("Activity / orchestration overhead");
+	expect(r.text).toContain("| activity | calls (share) current → prior |");
+	expect(r.text).toContain("current [");
+	expect(r.text).toContain("ownership: direct");
+	expect(r.text).toContain("overhead subset");
+	expect(r.text).toContain("non-additive overlays");
+	expect(r.text).toContain("recorded valuation");
+	expect(r.text).toContain("nominal valuation");
+	rmSync(home, { recursive: true, force: true });
+});
+
+test("overhead subset appears in ownership and activity is absent when not supplied", () => {
+	const home = mkdtempSync(join(tmpdir(), "report-overhead-"));
+	const cfg = loadConfig({ home });
+	const source = { listRuns: () => [], mainSession: () => null } as unknown as RunSource;
+	expect(buildReport(cfg, source, 7, 1_000_000_000).text).not.toContain("Activity / orchestration overhead");
+	const act = activityFixture({ ownership: { direct: 8, estimated: 4, unattributed: 0, overhead: 3 } });
+	const r = buildReport(cfg, source, 7, 1_000_000_000, undefined, undefined, undefined, { cur: act, prev: act });
+	expect(r.text).toContain("overhead subset 3.000000");
+	rmSync(home, { recursive: true, force: true });
+});
 
 const W = { from: 1000, to: 2000 };
 const NOISY = { noisy_min: 5, noisy_ratio: 0.5 };

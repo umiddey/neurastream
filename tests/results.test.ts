@@ -9,11 +9,13 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ompRunSource } from "../src/adapters/omp/sessions.ts";
-import type { Run, RunMessage } from "../src/core/adapter.ts";
+import type { Run, RunMessage, TraceEvent } from "../src/core/adapter.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
-import { attributeCosts, chainTimeline, chains, closeTime, featuresReport, gatherTags, loadPlans, prepareLedger, prepareReplayResults, replayResults, verifiedCloses, registryTags, releasesReport, type PlanNode } from "../src/core/results.ts";
+import { activityWindow, attributeCosts, chains, chainTimeline, closeTime, featuresReport, gatherTags, loadPlans, prepareActivity, prepareLedger, prepareReplayResults, registryTags, releasesReport, replayResults, toolActivity, verifiedCloses, type PlanNode, type ActivityAttempt, type ActivityCategory } from "../src/core/results.ts";
+import { MultiRunSource } from "../src/core/adapter.ts";
 import { appendMetric, type Ev } from "../src/core/metrics.ts";
 import { realish } from "../src/core/queue/lib.ts";
+import type { IncidentView } from "../src/core/incidents.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "ns-results-"));
 const HOME = join(TMP, "home");
@@ -109,8 +111,12 @@ writeFileSync(join(ARCHIVE, "20261019_1200_old-progress.md"), "# Progress archiv
 writeFileSync(join(PLANS, "CANCELLED.md"), "# Cancelled\n");
 writeFileSync(join(NSREPO, "docs/plans", `${NS}.md`), planText("Ns", ["engine work"], "complete", ["- 2026-10-20 10:00 CEST Main: ns done. Findings: none"]));
 
+// Real repos live outside TMP: it is a work root, and loadPlans would list their plans.
+const PROOF = realpathSync(mkdtempSync(join(tmpdir(), "closure-proof-")));
+afterAll(() => rmSync(PROOF, { recursive: true, force: true }));
+
 test("overnight closure requires historical complete archive and locally reachable accepted commits", () => {
-	const repo = join(TMP, "closure-proof"), stem = "20261213_0405_delivery", file = join(repo, "docs/plans", `${stem}.md`);
+	const repo = join(PROOF, "closure-proof"), stem = "20261213_0405_delivery", file = join(repo, "docs/plans", `${stem}.md`);
 	mkdirSync(join(repo, "docs/plans/archive/202612"), { recursive: true });
 	const who = ["-c", "user.email=t@t", "-c", "user.name=t"];
 	git(["init", "-q", "--initial-branch=trunk"], repo);
@@ -137,14 +143,14 @@ test("overnight closure requires historical complete archive and locally reachab
 	git(["symbolic-ref", "--delete", "refs/remotes/test/HEAD"], repo);
 	expect(verifiedCloses([node], [accept])[0]?.reason).toContain("remote-default");
 	git(["symbolic-ref", "refs/remotes/test/HEAD", "refs/remotes/test/trunk"], repo);
-	const shallow = join(TMP, "shallow-proof");
+	const shallow = join(PROOF, "shallow-proof");
 	git(["clone", "-q", "--depth=1", `file://${repo}`, shallow], TMP);
 	expect(verifiedCloses([{ ...node, repo: shallow, file: join(shallow, "docs/plans", `${stem}.md`) }], [accept])[0]?.reason).toContain("shallow");
 });
 
 test("archive-only, cancelled historical content and CI/worker success never prove delivery", () => {
 	for (const status of ["cancelled", "complete"] as const) {
-		const repo = join(TMP, `not-delivered-${status}`), stem = "20261213_0405_no_delivery", file = join(repo, "docs/plans", `${stem}.md`);
+		const repo = join(PROOF, `not-delivered-${status}`), stem = "20261213_0405_no_delivery", file = join(repo, "docs/plans", `${stem}.md`);
 		mkdirSync(join(repo, "docs/plans/archive"), { recursive: true });
 		git(["init", "-q"], repo);
 		writeFileSync(file, planText("No delivery", [], status, []));
@@ -207,6 +213,179 @@ test("overnight regressions require exact delivered-plan evidence and dated labe
 	expect(replayResults(prep, { from: 0, to: 100 }).regressions).toBe(0);
 	const validation = prepareReplayResults([worker], [tlNode(stem, repo, [])], [{ ...accept, type: "validate", commits: [] }], [], null);
 	expect(replayResults(validation, { from: 0, to: 100 })).toMatchObject({ closures: 0, validations: 1 });
+});
+
+/** Fixture charge-bearing tool part; copied usage is intentional. */
+function activityTool(key: string | undefined, tool: string, cost: number | null = 6, command?: string, ts: number | null = 100): TraceEvent {
+	return { kind: "toolCall", ts, runId: "activity", messageKey: key, tool, args: command ? { command } : { path: "x" },
+		usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost } };
+}
+/** Prepare one fixture attempt without touching history. */
+function activityFixture(run: Run, trace: TraceEvent[]): ActivityAttempt {
+	return prepareActivity(CFG, prepareLedger([run], [], null), new Map([[run, trace]])).attempts[0]!;
+}
+/** Sum a partition, including unknown valuation. */
+function activityAmounts(attempt: ActivityAttempt) {
+	const amounts: Record<string, number> = {};
+	for (const u of attempt.units) for (const s of u.shares) amounts[s.category] = (amounts[s.category] ?? 0) + (u.cost ?? 0) * s.share;
+	return amounts;
+}
+test("activity: mixed tools plus text split one charge, coalesce equal categories and keep unknown shares", () => {
+	const r = fakeRun("activity", "main", 6, [{ ...msg("assistant", 6, 100, "opaque"), messageKey: "a" }]);
+	const trace = [activityTool("a", "edit"), activityTool("a", "read"), activityTool("a", "read"), activityTool("a", "opaque"),
+		{ kind: "assistantText", ts: 100, runId: r.id, messageKey: "a", text: "bun test is only prose" } as TraceEvent];
+	const a = activityFixture(r, trace);
+	expect(activityAmounts(a)).toEqual({ implementation: 1.5, investigation: 3, unknown: 1.5 });
+	expect(a.units[0]!.shares.filter(s => s.category !== "unknown").every(s => s.confidence === "estimated")).toBe(true);
+	expect(a.calls).toHaveLength(4);
+});
+test("activity: structural precedence rejects opaque scripts and unwraps only heavy-run argv", () => {
+	const cases: [string, ActivityCategory][] = [
+		["queue-check", "routine-compliance"], ["main-start", "routine-compliance"],
+		["bun test tests/x.ts", "verification"], ["bun run typecheck", "verification"], ["bun run lint", "verification"],
+		["heavy-run label 'P1 verify' -- bun test", "verification"], ["queue-close plan", "steering"],
+		["sh -ec 'bun test'", "unknown"], ["bun test && queue-close x", "unknown"],
+		["echo 'bun test'", "unknown"], ["bun test | cat", "unknown"], ["bun test > out", "unknown"],
+	];
+	for (const [command, expected] of cases) expect(toolActivity(CFG, activityTool("a", "bash", 1, command))).toBe(expected);
+	expect(toolActivity(CFG, activityTool("a", "task"), "reviewer")).toBe("investigation");
+	expect(toolActivity(CFG, activityTool("a", "edit"), "reviewer")).toBe("implementation");
+	expect(toolActivity(CFG, activityTool("a", "bash", 1, "bun test"), "reviewer")).toBe("verification");
+});
+test("activity: text-only and empty reviewer messages are investigation; unjoined Main valuation stays unknown", () => {
+	for (const text of ["review failed", ""]) {
+		const r = { ...fakeRun("activity", "main", 4, [{ ...msg("assistant", 4, 100, text), messageKey: "a" }]), role: "reviewer" };
+		const a = activityFixture(r, [{ kind: "assistantText", ts: 100, runId: r.id, messageKey: "a", text }]);
+		expect(activityAmounts(a)).toEqual({ investigation: 4 });
+		expect(a.units[0]!.shares[0]!.confidence).toBe("recorded");
+		expect(activityAmounts(activityFixture(r, []))).toEqual({ unknown: 4 });
+	}
+	const r = fakeRun("activity", "main", 3, [msg("assistant", 3, 100, "read x")]);
+	expect(activityAmounts(activityFixture(r, [activityTool("other", "read")]))).toEqual({ unknown: 3 });
+});
+test("activity: identical timestamp response and usage never merge distinct messages; ambiguous Main keys stay unknown", () => {
+	const messages = ["a", "b"].map(messageKey => ({ role: "assistant", cost: 6, ts: 100, text: "", messageKey }));
+	const r = fakeRun("activity", "main", 12, messages);
+	const trace = [activityTool("a", "edit"), activityTool("b", "read")];
+	for (const event of trace) event.responseId = "same";
+	expect(activityAmounts(activityFixture(r, trace))).toEqual({ implementation: 6, investigation: 6 });
+	r.messages[1]!.messageKey = "a";
+	expect(activityAmounts(activityFixture(r, trace))).toEqual({ unknown: 12 });
+});
+test("activity: sub copied usage charges once; partial or missing traces conserve residual valuation", () => {
+	const r = fakeRun("activity", "sub", 10, [msg("user", 0, 100, "")]);
+	expect(activityAmounts(activityFixture(r, [activityTool("a", "read"), activityTool("a", "read")]))).toEqual({ investigation: 6, unknown: 4 });
+	expect(activityAmounts(activityFixture(r, []))).toEqual({ unknown: 10 });
+	expect(activityAmounts(activityFixture(r, [activityTool(undefined, "read")]))).toEqual({ unknown: 10 });
+	expect(activityAmounts(activityFixture(r, [activityTool("a", "read", null)]))).toEqual({ investigation: 0, unknown: 10 });
+});
+test("activity: conflicting sub usage or overcount puts the whole ledger valuation in unknown", () => {
+	const r = fakeRun("activity", "sub", 10, [msg("user", 0, 100, "")]);
+	for (const trace of [
+		[activityTool("a", "read", 6), activityTool("a", "edit", 7)],
+		[activityTool("a", "read", 6), activityTool("b", "read", 6)],
+	]) {
+		const a = activityFixture(r, trace);
+		expect(activityAmounts(a)).toEqual({ unknown: 10 });
+		expect(a.reasons.length).toBeGreaterThan(0);
+	}
+});
+test("activity: waste joins first-match full-trace ordinal to its single mixed-message charge", () => {
+	const r = fakeRun("activity", "main", 6, [{ ...msg("assistant", 6, 100, ""), messageKey: "a" }]);
+	const first = activityTool("a", "bash", 6, "bun test");
+	first.callId = "first";
+	const second = activityTool("a", "bash", 6, "bun test");
+	second.callId = "second";
+	const a = activityFixture(r, [
+		first,
+		{ kind: "toolResult", ts: 100, runId: r.id, callId: "first", tool: "bash", isError: true, text: "main-guard: refused" },
+		second,
+		{ kind: "toolResult", ts: 100, runId: r.id, callId: "second", tool: "bash", isError: true, text: "main-guard: refused" },
+	]);
+	expect(activityAmounts(a)).toEqual({ verification: 6 });
+	expect(a.calls.map(c => c.wasted)).toEqual([false, true]);
+	expect(a.units[0]!.wasteShare).toBe(0.5);
+});
+
+test("activity windows: Main message/call dates, sub-entry dates, undated lanes and half-open boundaries reconcile", () => {
+	const main = fakeRun("main", "main", 15, [99, 100, 199, 200, null].map((ts, i) => ({ role: "assistant", cost: 3, ts, text: "", messageKey: `m${i}` })));
+	const prior = fakeRun("prior", "sub", 6, [msg("user", 0, 99, "")]);
+	const current = fakeRun("current", "sub", 6, [msg("user", 0, 100, "")]);
+	const traces = new Map<Run, TraceEvent[]>([
+		[main, main.messages.map(m => activityTool(m.messageKey, "read", 3, undefined, m.ts))],
+		[prior, [activityTool("p", "edit", 6, undefined, 150)]],
+		[current, [activityTool("c", "edit", 6, undefined, 250)]],
+	]);
+	const runs = [main, prior, current];
+	const ledger = prepareLedger(runs, [], null);
+	const prep = prepareActivity(CFG, ledger, traces);
+	const view = activityWindow(prep, 100, 200);
+	expect(view.recorded).toBe(12);
+	expect(view.buckets.reduce((sum, b) => sum + b.recorded, 0)).toBe(view.recorded);
+	expect(view.calls).toBe(3);
+	expect(view.undated).toEqual({ recorded: 3, calls: 1, assistantUnits: 1 });
+	expect(view.coverage).toMatchObject({ attempts: 2, traceCoveredAttempts: 2, assistantUnits: 3, pricedUnits: 3 });
+	const att = attributeCosts(runs, [], 100, 200);
+	expect(view.ownership.direct + view.ownership.estimated + view.ownership.unattributed).toBe(att.spend);
+	expect(view.ownership.overhead).toBe(att.overhead);
+	const prev = activityWindow(prep, 0, 100);
+	expect(prev.recorded).toBe(9);
+	expect(prev.calls).toBe(2);
+	expect(view.buckets.find(b => b.category === "implementation")!.recorded).toBe(6);
+	expect(activityWindow(prep, 300, 400).buckets.every(b => b.callShare === null && b.recordedShare === null && b.nominalShare === null)).toBe(true);
+});
+test("activity windows: first user then startedAt then lastWriteAt determines the whole retained sub", () => {
+	const runs = [
+		{ ...fakeRun("first", "sub", 2, [msg("user", 0, 150, "")]), startedAt: 50, lastWriteAt: 300 },
+		{ ...fakeRun("start", "sub", 3, [msg("user", 0, null, "")]), startedAt: 110, lastWriteAt: 300 },
+		{ ...fakeRun("write", "sub", 4, []), startedAt: null, lastWriteAt: 120 },
+	];
+	const prep = prepareActivity(CFG, prepareLedger(runs, [], null), new Map());
+	expect(prep.attempts.map(a => a.enteredAt).toSorted()).toEqual([110, 120, 150]);
+	const view = activityWindow(prep, 100, 200);
+	expect(view.recorded).toBe(9);
+	expect(view.buckets.find(b => b.category === "unknown")!.recorded).toBe(9);
+	expect(view.coverage).toMatchObject({ attempts: 3, traceCoveredAttempts: 0 });
+});
+test("activity outcomes: failed self-review is investigation plus maintenance; only cancellation and explicit recovery qualify", () => {
+	const own = tlNode(ALPHA, NSREPO, []);
+	const cancelled = { ...tlNode(GAMMA, REPO, []), cancelled: true };
+	const active = tlNode(FIX, REPO, []);
+	const review = { ...fakeRun("review", "sub", 6, [msg("user", 0, 100, "")]), plan: own.file, role: "reviewer", phase: "P1", status: "died" as const };
+	const abandon = { ...fakeRun("cancel", "sub", 2, [msg("user", 0, 100, "")]), plan: cancelled.file, phase: "P1" };
+	const runs: Run[] = [review, abandon];
+	for (const status of ["running", "waiting", "died"] as const) runs.push({ ...fakeRun(status, "sub", 1, [msg("user", 0, 100, "")]), plan: active.file, phase: "P1", status });
+	const ledger = prepareLedger(runs, [own, cancelled, active], NSREPO);
+	const incidents = [{ id: "incident", summary: "explicit fix", evidence: "", resolution: { type: "fixed", id: "incident", plan: own.file, ts: 150 } }] as IncidentView[];
+	const prep = prepareActivity(CFG, ledger, new Map([[review, [{ kind: "assistantText", runId: review.id, messageKey: "r", ts: 100, text: "FAIL", usage: { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1, cost: 6 } }]]]), { incidents });
+	const view = activityWindow(prep, 100, 200);
+	expect(view.recorded).toBe(11);
+	expect(view.buckets.find(b => b.category === "investigation")!.recorded).toBe(6);
+	expect(view.overlays).toMatchObject({ repository: { maintenance: 6, product: 5, unknown: 0 }, abandoned: 2, abandonmentUnknown: 9, recovery: 6, recoveryUnknown: 5, waste: { calls: 0, recorded: 0 } });
+});
+test("activity ownership: same-stem cross-repo Main ambiguity stays unknown without changing exclusive or 3B sums", () => {
+	const nodes = [tlNode(ALPHA, REPO, []), tlNode(ALPHA, NSREPO, [])];
+	const main = fakeRun("main", "main", 4, [msg("user", 0, 100, ALPHA), { ...msg("assistant", 4, 101, ""), messageKey: "m" }]);
+	const prep = prepareActivity(CFG, prepareLedger([main], nodes, NSREPO), new Map([[main, [activityTool("m", "read", 4)]]]));
+	const view = activityWindow(prep, 100, 200);
+	expect(view.recorded).toBe(4);
+	expect(view.ownership.estimated).toBe(4);
+	expect(view.overlays.repository).toEqual({ product: 0, maintenance: 0, unknown: 4 });
+	expect(view.buckets.find(b => b.category === "investigation")!.recorded).toBe(4);
+});
+test("activity retention: rollover duplicates collapse once, retries and uncertain unknown starts survive", () => {
+	const old = { ...fakeRun("same", "sub", 1, []), startedAt: 100, launchStart: 100, lastWriteAt: 110 };
+	const newer = { ...old, cost: 2, lastWriteAt: 150 };
+	const retry = { ...old, cost: 3, startedAt: 120, launchStart: 120, lastWriteAt: 160 };
+	const uncertain = { ...fakeRun("unknown", "sub", 4, []), startedAt: null, lastWriteAt: 130 };
+	const other = { ...uncertain, cost: 5, lastWriteAt: 140 };
+	const sources = [old, newer, retry, uncertain, other].map(r => ({ listRuns: () => [r], mainSession: () => null }));
+	const runs = new MultiRunSource(sources).listRuns(0);
+	const prep = prepareActivity(CFG, prepareLedger(runs, [], null), new Map());
+	const view = activityWindow(prep, 100, 200);
+	expect(view.recorded).toBe(14);
+	expect(view.coverage).toMatchObject({ retainedAttempts: 4, attempts: 4, traceCoveredAttempts: 0, historyFrom: 100 });
+	expect(view.confidence.unknown.recorded).toBe(14);
 });
 
 // --- P1: the omp mapper stamps messages ---
@@ -833,7 +1012,8 @@ test("P4: pre-window attempt + in-window fix sums retained work < to, keeps over
 // --- P1: execution timeline join (plan 20261213_0503) ---
 
 function tlNode(stem: string, repo: string, progress: { ts: number | null; text: string }[], parents: string[] = []): PlanNode {
-	return { stem, file: `${repo}/docs/plans/${stem}.md`, repo, parents, ambiguous: [], archived: false, closed: true, closedAt: null, progress };
+	// `repo` is canonical, as loadPlans yields it (macOS tmpdir is a symlink: /var → /private/var); `file` stays as walked.
+	return { stem, file: `${repo}/docs/plans/${stem}.md`, repo: realish(repo), parents, ambiguous: [], archived: false, closed: true, closedAt: null, progress };
 }
 
 test("P1 timeline: recorded joins only; equal stems in another repo, untimed progress and mention-only incidents stay unjoined", () => {

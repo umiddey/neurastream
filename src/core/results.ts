@@ -5,11 +5,14 @@
 
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
-import type { Run } from "./adapter.ts";
+import type { Run, TraceEvent, TraceSource } from "./adapter.ts";
+import { splitShell } from "./blockers.ts";
+import { efficiencyRules, runEfficiency } from "./trace-efficiency.ts";
+import { nominalCost } from "./trace-provider.ts";
 import type { Config } from "./config.ts";
 import { buildEpisodes, canonicalPlan, matchRunEvidence, type Episode, type EpisodeScoreEvent } from "./episodes.ts";
 import { MultiRunSource } from "./adapter.ts";
-import type { Ev } from "./metrics.ts";
+import { windows, type Ev } from "./metrics.ts";
 import type { IncidentView } from "./incidents.ts";
 import type { EpisodeLabel } from "./labels.ts";
 import { gitTop, gitOut, parsePlan, realish } from "./queue/lib.ts";
@@ -36,6 +39,7 @@ export interface PlanNode {
 	/** Goal stems only other repos hold: real links loadPlans cannot resolve locally, flagged rather than followed. */
 	ambiguous: string[];
 	archived: boolean;
+	cancelled?: boolean;
 	closed: boolean;
 	/** Newest dated Progress entry, unix seconds; null when none parses. */
 	closedAt: number | null;
@@ -116,6 +120,7 @@ export function loadPlans(cfg: Config): PlanNode[] {
 				parents: [],
 				ambiguous: [],
 				archived,
+				cancelled: status === "cancelled",
 				closed: archived || status === "complete" || status === "cancelled",
 				closedAt: closeTime(text),
 				progress: progressEntries(text),
@@ -214,6 +219,8 @@ export interface Attribution {
 /** Matches (P2 links), charge keys (P1 repo+stem) and dated Main charges built once over all
  *  runs (plan 20261213_0302 P3); `attributeWindow` applies each [from, to) to them separately. */
 export interface PreparedCosts {
+	/** Retained, deduplicated attempts shared by every partition. */
+	runs: Run[];
 	/** Earliest timestamp across retained runs; null when no run history is available. */
 	historyFrom: number | null;
 	/** Matched episodes (P2 launch evidence), built once. */
@@ -287,7 +294,7 @@ export function prepareCosts(runs: Run[], keys: string[], events: EpisodeScoreEv
 		const key = explicit ? (keys.includes(explicit) ? explicit : undefined) : named ? keyOf.get(named) : undefined;
 		subs.push({ run, enteredAt: first?.ts ?? run.startedAt ?? run.lastWriteAt, key: key ?? null, direct: key !== undefined && explicit !== undefined });
 	}
-	return { historyFrom: historyStart(listed), episodes, subs, main, keyOf };
+	return { runs: listed, historyFrom: historyStart(listed), episodes, subs, main, keyOf };
 }
 
 /** Apply one window to charges prepared once: direct + estimated + unattributed === spend, with
@@ -414,6 +421,7 @@ const KINDS = ["product", "neurastream"] as const;
 /** Chains, cost keys and dated charges prepared once for every window a report sums
  *  (plan 20261213_0302 P3): the release loop builds this one, not per before/after side. */
 export interface PreparedLedger {
+	plans: PlanNode[];
 	chains: Chain[];
 	stemKey: Map<string, string>;
 	costs: PreparedCosts;
@@ -434,7 +442,7 @@ export function prepareLedger(runs: Run[], plans: PlanNode[], selfRepo: string |
 			const curRepo = cur === undefined ? "" : cur.slice(0, cur.lastIndexOf("/"));
 			if (cur === undefined || (selfRepo !== null && c.repo === selfRepo && curRepo !== selfRepo) || (curRepo !== selfRepo && c.repo < curRepo)) stemKey.set(s, k);
 		}
-	return { chains: all, stemKey, costs: prepareCosts(runs, [...stemKey.values()], events, sharedEpisodes) };
+	return { plans, chains: all, stemKey, costs: prepareCosts(runs, [...stemKey.values()], events, sharedEpisodes) };
 }
 
 /** One row per finished chain closed in [from, to), summing retained attempts before `to` (including pre-window work), plus a per-kind summary with windowed overhead. A closed chain with no dated Progress entry has no place in a window and is left out. `ledger` reuses chains and charges prepared once. */
@@ -667,6 +675,374 @@ export function replayResults(prep: ReplayResultsInput, w: { from: number; to: n
 			return start === null || prep.ledger.costs.historyFrom === null || start < prep.ledger.costs.historyFrom;
 		}).length,
 	};
+}
+
+
+// Activity is a partition of the existing ledger, not a second billing model.
+export const ACTIVITY_CATEGORIES = ["routine-compliance", "verification", "implementation", "investigation", "steering", "unknown"] as const;
+export type ActivityCategory = typeof ACTIVITY_CATEGORIES[number];
+export type ActivityConfidence = "recorded" | "estimated" | "unknown";
+export interface ActivityShare {
+	category: ActivityCategory;
+	share: number;
+	confidence: ActivityConfidence;
+}
+export interface ActivityUnit {
+	ts: number | null;
+	cost: number | null;
+	shares: ActivityShare[];
+	assistant: boolean;
+	wasteShare: number;
+}
+export interface ActivityCall {
+	ts: number | null;
+	category: ActivityCategory;
+	wasted: boolean;
+}
+export interface ActivityAttempt {
+	run: Run;
+	enteredAt: number | null;
+	key: string | null;
+	trace: readonly TraceEvent[];
+	calls: ActivityCall[];
+	units: ActivityUnit[];
+	messages: Map<string, ActivityShare[]>;
+	reasons: string[];
+}
+export interface PreparedActivity {
+	ledger: PreparedLedger;
+	attempts: ActivityAttempt[];
+	nominal: { ts: number | null; cost: number | null; shares: ActivityShare[] }[];
+	nominalCurrency: string;
+	recoveryKeys: Set<string>;
+}
+const UNKNOWN_ACTIVITY: ActivityShare[] = [{ category: "unknown", share: 1, confidence: "unknown" }];
+
+/** Classify one structural operation; prose, outcomes and opaque shell code are not evidence. */
+export function toolActivity(cfg: Config, event: TraceEvent, role?: string): ActivityCategory {
+	const tool = event.tool ?? "";
+	let operation: string[] = [tool];
+	if (cfg.guards.shell_tools.includes(tool)) {
+		const command = event.args?.command;
+		if (typeof command !== "string") return "unknown";
+		let redirected = false;
+		const segments = splitShell(command, () => { redirected = true; });
+		if (redirected || segments.length !== 1 || segments[0]!.bodies.length) return "unknown";
+		const words = segments[0]!.words;
+		if (words.some(w => /[$`]/.test(w.raw))) return "unknown";
+		operation = words.map(w => w.text);
+		if (path.basename(operation[0] ?? "") === path.basename(cfg.brief.heavy_path)) {
+			if (operation[3] !== "--" || operation.length < 5) return "unknown";
+			operation = operation.slice(4);
+		}
+	}
+	const bin = path.basename(operation[0] ?? "");
+	const command = bin === "neurastream" ? operation[1] ?? "" : bin;
+	if (["main-start", "brief-lint", "queue-check", "wip-check", "machine-guard"].includes(command) ||
+		(bin === "neurastream" && command === "guard")) return "routine-compliance";
+	if (bin === "bun" && (operation[1] === "test" || (operation[1] === "run" && ["typecheck", "lint"].includes(operation[2] ?? "")))) return "verification";
+	if (cfg.guards.write_tools.includes(tool)) return "implementation";
+	if (cfg.guards.read_tools.includes(tool)) return "investigation";
+	if (role === "planner" || role === "reviewer") return "investigation";
+	if (["task", "wait"].includes(tool) || ["agent-score", "agent-ledger", "queue-close", "queue-cancel", "queue-finished", "queue-trim"].includes(command)) return "steering";
+	return "unknown";
+}
+
+/** Prepare charge units and original full-trace waste ordinals once, using exact message identities. */
+export function prepareActivity(cfg: Config, ledger: PreparedLedger, traces: ReadonlyMap<Run, readonly TraceEvent[]>, inputs: TimelineInputs = {}, unlinkedUsage: readonly TraceEvent[] = []): PreparedActivity {
+	const attempts: ActivityAttempt[] = [];
+	const subs = new Map(ledger.costs.subs.map(s => [s.run, s]));
+	for (const run of ledger.costs.runs) {
+		const trace = traces.get(run) ?? [];
+		const reasons: string[] = [];
+		if (!trace.length) reasons.push("missing trace");
+		const waste = new Set(runEfficiency(trace, efficiencyRules(cfg)).steps.map(s => s.index));
+		const calls: ActivityCall[] = [];
+		const groups = new Map<string, TraceEvent[]>();
+		const ordinals = new Map<TraceEvent, number>();
+		for (const event of trace) {
+			if (event.kind === "toolCall") {
+				ordinals.set(event, calls.length);
+				calls.push({ ts: run.kind === "sub" ? subs.get(run)!.enteredAt : event.ts, category: toolActivity(cfg, event, run.role), wasted: waste.has(calls.length) });
+			}
+			if ((event.kind === "toolCall" || event.kind === "assistantText") && event.messageKey) {
+				const group = groups.get(event.messageKey) ?? [];
+				group.push(event);
+				groups.set(event.messageKey, group);
+			}
+		}
+		const messages = new Map<string, ActivityShare[]>();
+		const wasteShares = new Map<string, number>();
+		for (const [key, group] of groups) {
+			const tools = group.filter(e => e.kind === "toolCall");
+			const shares = new Map<ActivityCategory, number>();
+			for (const e of tools) {
+				const category = calls[ordinals.get(e)!]!.category;
+				shares.set(category, (shares.get(category) ?? 0) + 1 / tools.length);
+			}
+			const fallback: ActivityCategory = run.role === "planner" || run.role === "reviewer" ? "investigation" : "unknown";
+			messages.set(key, tools.length ? [...shares].map(([category, share]) => ({
+				category, share, confidence: category === "unknown" ? "unknown" : tools.length > 1 ? "estimated" : "recorded",
+			})) : [{ category: fallback, share: 1, confidence: fallback === "unknown" ? "unknown" : "recorded" }]);
+			wasteShares.set(key, tools.length ? tools.filter(e => waste.has(ordinals.get(e)!)).length / tools.length : 0);
+		}
+		const units: ActivityUnit[] = [];
+		if (run.kind === "main") {
+			const counts = new Map<string, number>();
+			for (const m of run.messages) if (m.role === "assistant" && m.messageKey) counts.set(m.messageKey, (counts.get(m.messageKey) ?? 0) + 1);
+			for (const m of run.messages) {
+				if (m.role !== "assistant" && m.cost === null) continue;
+				const exact = m.role === "assistant" && m.messageKey && counts.get(m.messageKey) === 1 && messages.has(m.messageKey);
+				if (m.role === "assistant" && !exact) reasons.push("missing or ambiguous message identity");
+				units.push({ ts: m.ts, cost: m.cost, shares: exact ? messages.get(m.messageKey!)! : UNKNOWN_ACTIVITY, assistant: m.role === "assistant", wasteShare: exact ? wasteShares.get(m.messageKey!)! : 0 });
+				if (m.messageKey && !exact) messages.delete(m.messageKey);
+			}
+		} else {
+			let sum = 0;
+			let conflict = false;
+			for (const [key, group] of groups) {
+				const usages = group.flatMap(e => e.usage ? [e.usage] : []);
+				const first = usages[0];
+				if (usages.some(u => JSON.stringify(u) !== JSON.stringify(first))) conflict = true;
+				const cost = first?.cost ?? null;
+				if (cost !== null) sum += cost;
+				units.push({ ts: subs.get(run)!.enteredAt, cost, shares: messages.get(key)!, assistant: true, wasteShare: wasteShares.get(key)! });
+			}
+			if (conflict || sum > run.cost + 1e-9) {
+				reasons.push(conflict ? "conflicting group usage" : "trace valuation exceeds ledger");
+				units.length = 0;
+				units.push({ ts: subs.get(run)!.enteredAt, cost: run.cost, shares: UNKNOWN_ACTIVITY, assistant: false, wasteShare: 0 });
+			} else {
+				const residual = Math.max(0, run.cost - sum);
+				if (residual > 0) {
+					reasons.push("unjoined residual valuation");
+					units.push({ ts: subs.get(run)!.enteredAt, cost: residual, shares: UNKNOWN_ACTIVITY, assistant: false, wasteShare: 0 });
+				}
+			}
+		}
+		attempts.push({ run, enteredAt: subs.get(run)?.enteredAt ?? null, key: subs.get(run)?.key ?? null, trace, calls, units, messages, reasons: [...new Set(reasons)] });
+	}
+	const nominal: PreparedActivity["nominal"] = [];
+	for (const attempt of attempts) {
+		for (const e of attempt.trace) {
+			if (e.kind !== "usage" || !e.usage) continue;
+			nominal.push({
+				ts: e.ts, cost: e.model ? nominalCost(e.model, e.usage, cfg.traces.provider.prices) : null,
+				shares: e.messageKey ? attempt.messages.get(e.messageKey) ?? UNKNOWN_ACTIVITY : UNKNOWN_ACTIVITY,
+			});
+		}
+	}
+	for (const e of unlinkedUsage) if (e.kind === "usage" && e.usage) nominal.push({
+		ts: e.ts, cost: e.model ? nominalCost(e.model, e.usage, cfg.traces.provider.prices) : null, shares: UNKNOWN_ACTIVITY,
+	});
+	const recoveryKeys = new Set<string>();
+	for (const incident of inputs.incidents ?? []) {
+		const res = incident.resolution;
+		if (res && (res.type === "plan" || res.type === "fixed")) {
+			const repo = repoOfPlan(res.plan);
+			if (repo) recoveryKeys.add(`${realish(repo)}/${stemOfPlan(res.plan)}`);
+		}
+	}
+	return { ledger, attempts, nominal, nominalCurrency: cfg.quota.nominal_currency, recoveryKeys };
+}
+
+export interface ActivityBucket {
+	category: ActivityCategory;
+	calls: number;
+	recorded: number;
+	nominal: number | null;
+	callShare: number | null;
+	recordedShare: number | null;
+	nominalShare: number | null;
+}
+/** Numeric-only cache contract. Repository/outcome/waste overlays must never be added to activity. */
+export interface ActivityWindow {
+	from: number;
+	to: number;
+	buckets: ActivityBucket[];
+	calls: number;
+	recorded: number;
+	nominal: number | null;
+	nominalCurrency: string;
+	undated: { recorded: number; calls: number; assistantUnits: number };
+	ownership: { direct: number; estimated: number; unattributed: number; overhead: number };
+	confidence: Record<ActivityConfidence, { units: number; recorded: number }>;
+	coverage: {
+		historyFrom: number | null;
+		retainedAttempts: number;
+		attempts: number;
+		traceCoveredAttempts: number;
+		assistantUnits: number;
+		pricedUnits: number;
+		missingUnits: number;
+		nominalPriced: number;
+		nominalMissing: number;
+		nominalUndated: number;
+		reasons: Record<string, number>;
+	};
+	overlays: {
+		repository: { product: number; maintenance: number; unknown: number };
+		abandoned: number;
+		abandonmentUnknown: number;
+		recovery: number;
+		recoveryUnknown: number;
+		waste: { calls: number; recorded: number };
+	};
+}
+
+/** Apply [from,to) without rescanning traces: sub valuation/calls use entry time, nominal uses event time. */
+export function activityWindow(prep: PreparedActivity, from: number, to: number): ActivityWindow {
+	const inside = (t: number | null): boolean => t !== null && t >= from && t < to;
+	const att = attributeWindow(prep.ledger.costs, from, to);
+	const buckets: ActivityBucket[] = ACTIVITY_CATEGORIES.map(category => ({ category, calls: 0, recorded: 0, nominal: null, callShare: null, recordedShare: null, nominalShare: null }));
+	const byCategory = new Map(buckets.map(b => [b.category, b]));
+	const result: ActivityWindow = {
+		from, to, buckets, calls: 0, recorded: att.spend, nominal: null, nominalCurrency: prep.nominalCurrency,
+		undated: { recorded: att.undated, calls: 0, assistantUnits: 0 },
+		ownership: { direct: att.direct, estimated: att.estimated, unattributed: att.unattributed, overhead: att.overhead },
+		confidence: { recorded: { units: 0, recorded: 0 }, estimated: { units: 0, recorded: 0 }, unknown: { units: 0, recorded: 0 } },
+		coverage: { historyFrom: prep.ledger.costs.historyFrom, retainedAttempts: prep.attempts.length, attempts: 0, traceCoveredAttempts: 0,
+			assistantUnits: 0, pricedUnits: 0, missingUnits: 0, nominalPriced: 0, nominalMissing: 0, nominalUndated: 0, reasons: {} },
+		overlays: { repository: { product: 0, maintenance: 0, unknown: 0 }, abandoned: 0, abandonmentUnknown: 0, recovery: 0, recoveryUnknown: 0, waste: { calls: 0, recorded: 0 } },
+	};
+	const kinds = new Map<string, "product" | "maintenance">();
+	const stemCopies = new Map<string, number>();
+	for (const c of prep.ledger.chains) for (const stem of c.stems) {
+		kinds.set(`${c.repo}/${stem}`, c.kind === "neurastream" ? "maintenance" : "product");
+		stemCopies.set(stem, (stemCopies.get(stem) ?? 0) + 1);
+	}
+	const cancelled = new Set(prep.ledger.plans.filter(p => p.cancelled).map(p => `${p.repo}/${p.stem}`));
+	const hourKeys = new Map<number, Set<string>>();
+	for (const message of prep.ledger.costs.main) {
+		if (!inside(message.ts)) continue;
+		const hour = Math.floor(message.ts! / HOUR);
+		const keys = hourKeys.get(hour) ?? new Set<string>();
+		for (const [stem, key] of prep.ledger.costs.keyOf) {
+			if (message.text.includes(stem)) keys.add(stemCopies.get(stem) === 1 ? key : "");
+		}
+		hourKeys.set(hour, keys);
+	}
+	for (const attempt of prep.attempts) {
+		const active = attempt.run.kind === "sub" ? inside(attempt.enteredAt) : attempt.run.messages.some(m => inside(m.ts));
+		if (active) {
+			result.coverage.attempts++;
+			if (attempt.trace.length) result.coverage.traceCoveredAttempts++;
+			for (const reason of attempt.reasons) result.coverage.reasons[reason] = (result.coverage.reasons[reason] ?? 0) + 1;
+		}
+		for (const call of attempt.calls) {
+			if (call.ts === null) { result.undated.calls++; continue; }
+			if (!inside(call.ts)) continue;
+			result.calls++;
+			byCategory.get(call.category)!.calls++;
+			if (call.wasted) result.overlays.waste.calls++;
+		}
+		for (const unit of attempt.units) {
+			if (unit.ts === null) {
+				if (unit.assistant) result.undated.assistantUnits++;
+				continue;
+			}
+			if (!inside(unit.ts)) continue;
+			if (unit.assistant) {
+				result.coverage.assistantUnits++;
+				if (unit.cost === null) result.coverage.missingUnits++;
+				else result.coverage.pricedUnits++;
+			}
+			const confidence: ActivityConfidence = unit.shares.some(s => s.confidence === "estimated") ? "estimated" :
+				unit.shares.some(s => s.confidence === "unknown") ? "unknown" : "recorded";
+			result.confidence[confidence].units++;
+			result.confidence[confidence].recorded += unit.cost ?? 0;
+			for (const share of unit.shares) byCategory.get(share.category)!.recorded += (unit.cost ?? 0) * share.share;
+			result.overlays.waste.recorded += (unit.cost ?? 0) * unit.wasteShare;
+			const keys = attempt.run.kind === "sub" ? new Set(attempt.key ? [attempt.key] : []) : hourKeys.get(Math.floor(unit.ts / HOUR));
+			const key = keys?.size === 1 ? [...keys][0] : undefined;
+			const kind = key ? kinds.get(key) ?? "unknown" : "unknown";
+			result.overlays.repository[kind] += unit.cost ?? 0;
+			if (key && cancelled.has(key)) result.overlays.abandoned += unit.cost ?? 0;
+			if ((key && prep.recoveryKeys.has(key)) || (attempt.run.fixes?.length ?? 0) > 0) result.overlays.recovery += unit.cost ?? 0;
+		}
+	}
+	for (const unit of prep.nominal) {
+		if (unit.ts === null) { result.coverage.nominalUndated++; continue; }
+		if (!inside(unit.ts)) continue;
+		if (unit.cost === null) { result.coverage.nominalMissing++; continue; }
+		result.coverage.nominalPriced++;
+		result.nominal = (result.nominal ?? 0) + unit.cost;
+		for (const share of unit.shares) {
+			const bucket = byCategory.get(share.category)!;
+			bucket.nominal = (bucket.nominal ?? 0) + unit.cost * share.share;
+		}
+	}
+	for (const bucket of buckets) {
+		bucket.callShare = result.calls ? bucket.calls / result.calls : null;
+		bucket.recordedShare = result.recorded ? bucket.recorded / result.recorded : null;
+		if (result.nominal !== null && bucket.nominal === null) bucket.nominal = 0;
+		bucket.nominalShare = result.nominal ? (bucket.nominal ?? 0) / result.nominal : null;
+	}
+	result.overlays.abandonmentUnknown = result.recorded - result.overlays.abandoned;
+	result.overlays.recoveryUnknown = result.recorded - result.overlays.recovery;
+	return result;
+}
+
+export interface ActivityComparison {
+	cur: ActivityWindow;
+	prev: ActivityWindow;
+}
+
+/** Adapter-neutral build boundary: one read per trace id; ambiguous attempts keep nominal usage but no guessed activity join. */
+export function collectActivity(cfg: Config, ledger: PreparedLedger, source: TraceSource, inputs: TimelineInputs = {}, traceIds: readonly string[] = []): PreparedActivity {
+	const byId = new Map<string, Run[]>();
+	for (const run of ledger.costs.runs) {
+		const group = byId.get(run.id) ?? [];
+		group.push(run);
+		byId.set(run.id, group);
+	}
+	const traces = new Map<Run, readonly TraceEvent[]>();
+	const unlinked: TraceEvent[] = [];
+	for (const id of new Set([...byId.keys(), ...traceIds])) {
+		const events = source.events(id);
+		const runs = byId.get(id);
+		if (runs?.length === 1) traces.set(runs[0]!, events);
+		else for (const e of events) if (e.kind === "usage") unlinked.push(e);
+	}
+	return prepareActivity(cfg, ledger, traces, inputs, unlinked);
+}
+
+/** Both comparable half-open windows over the same prepared population. */
+export function compareActivity(prep: PreparedActivity, now: number, days: number): ActivityComparison {
+	const { cur, prev } = windows(now, days);
+	return { cur: activityWindow(prep, cur.from, cur.to), prev: activityWindow(prep, prev.from, prev.to) };
+}
+
+const activityMoney = (n: number | null): string => n === null ? "n/a" : n.toFixed(6);
+const activityPct = (n: number | null): string => n === null ? "n/a" : `${(n * 100).toFixed(1)}%`;
+
+/** Shared human presentation; values are valuations, not apportioned invoices or causal savings. */
+export function activityLines(view: ActivityComparison): string[] {
+	const lines = [
+		"Activity / orchestration overhead (current → prior)",
+		"Recorded: Main message dates; sub-entry basis (whole retained attempt, not event-time billing). Nominal: usage event dates; traces.provider.prices, not invoices.",
+		"| activity | calls (share) current → prior | recorded valuation (share) current → prior | nominal valuation (share) current → prior |",
+		"|---|---|---|---|",
+	];
+	for (let i = 0; i < view.cur.buckets.length; i++) {
+		const c = view.cur.buckets[i]!;
+		const p = view.prev.buckets[i]!;
+		lines.push(`| ${c.category} | ${c.calls} (${activityPct(c.callShare)}) → ${p.calls} (${activityPct(p.callShare)}) | ${activityMoney(c.recorded)} (${activityPct(c.recordedShare)}) → ${activityMoney(p.recorded)} (${activityPct(p.recordedShare)}) | ${activityMoney(c.nominal)} (${activityPct(c.nominalShare)}) → ${activityMoney(p.nominal)} (${activityPct(p.nominalShare)}) |`);
+	}
+	for (const [label, w] of [["current", view.cur], ["prior", view.prev]] as const) {
+		const c = w.coverage;
+		const o = w.overlays;
+		lines.push(
+			`${label} [${w.from}, ${w.to}): calls ${w.calls}; recorded ${activityMoney(w.recorded)}; nominal ${w.nominalCurrency} ${activityMoney(w.nominal)}.`,
+			`${label} coverage: history start ${c.historyFrom ?? "unknown"}; retained attempts ${c.retainedAttempts}, in-window ${c.attempts}, trace-covered ${c.traceCoveredAttempts}; assistant charge units ${c.assistantUnits}, priced ${c.pricedUnits}, missing ${c.missingUnits}; nominal priced ${c.nominalPriced}, missing ${c.nominalMissing}, undated ${c.nominalUndated}; undated Main valuation ${activityMoney(w.undated.recorded)}, calls ${w.undated.calls}, charge units ${w.undated.assistantUnits}.`,
+			`${label} activity confidence (units / valuation): ${Object.entries(w.confidence).map(([k, v]) => `${k} ${v.units} / ${activityMoney(v.recorded)}`).join(", ")}; unknown activity valuation ${activityMoney(w.buckets.find(b => b.category === "unknown")!.recorded)}.`,
+			`${label} ownership: direct ${activityMoney(w.ownership.direct)}, estimated ${activityMoney(w.ownership.estimated)}, unattributed ${activityMoney(w.ownership.unattributed)}; overhead subset ${activityMoney(w.ownership.overhead)}.`,
+			`${label} non-additive overlays: product ${activityMoney(o.repository.product)}, maintenance ${activityMoney(o.repository.maintenance)}, unknown repository ${activityMoney(o.repository.unknown)}; recorded cancellation ${activityMoney(o.abandoned)}, abandonment unknown ${activityMoney(o.abandonmentUnknown)}; linked recovery ${activityMoney(o.recovery)}, recovery unknown ${activityMoney(o.recoveryUnknown)}; waste ${o.waste.calls} calls / ${activityMoney(o.waste.recorded)} estimated valuation.`,
+			`${label} coverage reasons: ${Object.entries(c.reasons).map(([k, n]) => `${k}: ${n}`).join(", ") || "none"}.`,
+		);
+	}
+	lines.push("Mixed-message valuation uses equal tool shares (estimated, not measured per-tool billing). Missing valuation is not free usage. Overlays overlap; failed checks and guard blocks are not automatically waste. Invoice currencies and fixed fees remain separate context. Coverage differs; association is not causal savings.");
+	return lines;
 }
 
 // ---- P3: releases ----
