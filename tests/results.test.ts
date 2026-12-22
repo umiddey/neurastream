@@ -908,7 +908,8 @@ test("P4: pre-window attempt + in-window fix sums retained work < to, keeps over
 // --- P1: execution timeline join (plan 20261213_0503) ---
 
 function tlNode(stem: string, repo: string, progress: { ts: number | null; text: string }[], parents: string[] = []): PlanNode {
-	return { stem, file: `${repo}/docs/plans/${stem}.md`, repo, parents, ambiguous: [], archived: false, closed: true, closedAt: null, progress };
+	// `repo` is canonical, as loadPlans yields it (macOS tmpdir is a symlink: /var → /private/var); `file` stays as walked.
+	return { stem, file: `${repo}/docs/plans/${stem}.md`, repo: realish(repo), parents, ambiguous: [], archived: false, closed: true, closedAt: null, progress };
 }
 
 test("P1 timeline: recorded joins only; equal stems in another repo, untimed progress and mention-only incidents stay unjoined", () => {
