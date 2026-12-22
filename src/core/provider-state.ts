@@ -9,10 +9,11 @@
 // must not grow a second out-until store. Only a record this feed wrote is cleared when the
 // list says that provider is ready again.
 
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Config } from "./config.ts";
 import { nowSec, strftime } from "./clock.ts";
+import { withFileLock, writeAtomicSync } from "./file-lock.ts";
 import { isObj } from "./pyjson.ts";
 import { allowedAgents } from "./queue/lib.ts";
 import { parseWhen, wallToEpoch, type WallTime } from "./reset-time.ts";
@@ -286,7 +287,7 @@ function routingFraction(cfg: Config, agent: string, list: ProviderStatus[], now
 	const ownEnv = Object.keys(profile?.env ?? {}).length > 0;
 	const windows = applicableWindows(cfg, agent, status.windows ?? [])
 		.filter(w => profile?.quota_account ? w.account === profile.quota_account : w.harness === harness && !ownEnv);
-	return tightestWindow(cfg, capacityEvidence({ ...status, windows }, now))?.fraction ?? null;
+	return tightestWindow(cfg, capacityEvidence(cfg, { ...status, windows }, now))?.fraction ?? null;
 }
 
 /**
@@ -654,8 +655,10 @@ export interface QuotaReport {
 	windows: QuotaWindow[];
 }
 
-/** Seconds an observation stays valid. */
-export const QUOTA_MAX_AGE = 300;
+/** Seconds an observation stays valid: one watch interval, plus 15 minutes for the run itself and for late source rows. */
+export function quotaMaxAge(cfg: Config): number {
+	return (cfg.watch.interval_min + 15) * 60;
+}
 
 /** Work up to this difficulty is routine: it goes to the agent with the most quota left. */
 const ROUTINE_MAX_DIFFICULTY = 3;
@@ -707,7 +710,7 @@ export interface CapacityEvidence {
 }
 
 /** A missing or expired observation is unknown, not an empty or replenished quota. */
-export function capacityEvidence(status: ProviderStatus, now = nowSec(), maxAge = QUOTA_MAX_AGE): CapacityEvidence[] {
+export function capacityEvidence(cfg: Config, status: ProviderStatus, now = nowSec()): CapacityEvidence[] {
 	return (status.windows ?? []).map(window => {
 		let reason: string | null = null;
 		if (!window.account || !window.scope || !window.unit || !window.source ||
@@ -715,7 +718,7 @@ export function capacityEvidence(status: ProviderStatus, now = nowSec(), maxAge 
 		else if (![window.remaining, window.total, window.observedAt, window.resetAt].every(Number.isFinite) ||
 			window.remaining < 0 || window.total <= 0 || window.remaining > window.total ||
 			window.observedAt > now || window.resetAt <= window.observedAt) reason = "inconsistent";
-		else if (now - window.observedAt >= maxAge || window.resetAt <= now) reason = "stale";
+		else if (now - window.observedAt >= quotaMaxAge(cfg) || window.resetAt <= now) reason = "stale";
 		return { window, remaining: reason === null ? window.remaining! : null, reason };
 	});
 }
@@ -801,7 +804,7 @@ export function quotaAdvisories(cfg: Config, list: ProviderStatus[], now: number
 		if (provider === null) continue;
 		const status = statusByProvider.get(provider);
 		const applicable = applicableWindows(cfg, agent, status?.windows ?? []);
-		const evidence = status === undefined ? [] : capacityEvidence({ ...status, windows: applicable }, now);
+		const evidence = status === undefined ? [] : capacityEvidence(cfg, { ...status, windows: applicable }, now);
 		const chosen = tightestWindow(cfg, evidence);
 		if (chosen === null) {
 			const first = applicable[0];
@@ -863,7 +866,7 @@ export function quotaLines(cfg: Config, now: number = nowSec()): string[] {
 			unknown.push(provider);
 			continue;
 		}
-		const parts = capacityEvidence(status, now).map(e => {
+		const parts = capacityEvidence(cfg, status, now).map(e => {
 			const w = e.window;
 			const left = tightestWindow(cfg, [e]);
 			if (left === null) return `${w.window} unknown (${e.reason})`;
@@ -1062,23 +1065,60 @@ function savedStatuses(cfg: Config): ProviderStatus[] {
 	return snap === null ? [] : withQuota(snap.providers, snap.quota);
 }
 
-function writeHarnessSnapshot(cfg: Config, snap: HarnessSnapshot): void {
+/**
+ * Replaces the snapshot under its lock, so main-start and the watch run cannot undo each other.
+ * Readers take no lock: the file is renamed into place. A failed lock or write changes nothing.
+ *
+ * Args:
+ *     cfg (Config): Loaded configuration
+ *     next (function): Gets the saved snapshot and returns the new one, or null to write nothing
+ *
+ * Returns:
+ *     HarnessSnapshot | null: The snapshot from before the write
+ */
+function updateSnapshot(cfg: Config, next: (prev: HarnessSnapshot | null) => HarnessSnapshot | null): HarnessSnapshot | null {
+	const file = harnessSnapshotFile(cfg);
 	try {
-		mkdirSync(cfg.paths.queue_state, { recursive: true });
-		writeFileSync(harnessSnapshotFile(cfg), `${JSON.stringify(snap)}\n`);
-	} catch {}
+		return withFileLock(`${file}.lock`, () => {
+			const prev = readHarnessSnapshot(cfg);
+			const snap = next(prev);
+			if (snap !== null) writeAtomicSync(file, `${JSON.stringify(snap)}\n`);
+			return prev;
+		});
+	} catch {
+		return readHarnessSnapshot(cfg);
+	}
+}
+
+/**
+ * Saves only new quota numbers. The provider rows and their time stay, because the next
+ * main-start compares against them. Without a snapshot nothing is saved.
+ *
+ * Args:
+ *     cfg (Config): Loaded configuration
+ *     list (ProviderStatus[] | null): The harness's list; only its windows are used, null keeps the saved ones
+ *     quota (QuotaReport[]): The adapters' extra windows
+ */
+export function saveQuota(cfg: Config, list: ProviderStatus[] | null, quota: QuotaReport[]): void {
+	updateSnapshot(cfg, prev => prev && {
+		...prev,
+		providers: list === null ? prev.providers : prev.providers.map(row => ({ ...row, windows: list.find(s => s.provider === row.provider)?.windows })),
+		quota,
+	});
 }
 
 /**
  * The harness lines for a start: the current picture, then what moved since the last snapshot.
- * null means the harness store could not be read — the snapshot and provider-out stay untouched.
+ * null means the harness store could not be read — only `quota` is saved, provider-out stays untouched.
  * `quota` holds the adapters' extra windows; it is saved with the snapshot. Never throws.
  */
 export function harnessProviderLines(cfg: Config, list: ProviderStatus[] | null, now = nowSec(), quota: QuotaReport[] = []): string[] {
 	try {
-		if (list === null) return ["harness providers: unreadable — run neurastream doctor"];
-		const prev = readHarnessSnapshot(cfg);
-		writeHarnessSnapshot(cfg, { at: now, providers: list, quota });
+		if (list === null) {
+			saveQuota(cfg, null, quota);
+			return ["harness providers: unreadable — run neurastream doctor"];
+		}
+		const prev = updateSnapshot(cfg, () => ({ at: now, providers: list, quota }));
 		const lines: string[] = [];
 		const picture = statusLine(list, now);
 		if (picture !== null) lines.push(picture);

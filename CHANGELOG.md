@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Quota routing keeps working hours after main-start: with `quota.routing_enabled`, each `neurastream watch` run saves every provider's quota left, and a share stays valid for `watch.interval_min` + 15 minutes instead of 5. Without the watch, main-start says when the shares go unknown.
 - `tier strict` holds every push, merge, package publish and `release create`, by Main and by helpers, also behind options, `xargs`, `timeout` or a loop. One approval pays for one of them, run in its own call.
 - In `tier strict`, or once Main's edit window is full, a push mixed with other work (`git commit … && git push`) is refused before it runs. It used to be pushed first and refused after.
 - `no-push` also sees a push behind a shell keyword (`do git push`).

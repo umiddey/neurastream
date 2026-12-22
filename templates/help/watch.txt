@@ -25,6 +25,8 @@ still opens and nothing posts; already-open problems post nothing; every post go
 the secret redactor (a job name, a time, a first error line — never file contents). A
 recovered problem closes its incident again.
 
+Quota: with quota.routing_enabled the run then saves each provider's quota left for the next spawns.
+
 Timer: `watch on` installs the systemd user timer neurastream-watch.{service,timer} (or the
 LaunchAgent neurastream-watch.plist on macOS) running one pass every watch.interval_min;
 `watch off` removes it. The service manager is probed first; a failed probe writes nothing.

@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { pagesDoctor } from "../core/pages-doctor.ts";
 import { ConfigError, configFile, loadConfig, type Config } from "../core/config.ts";
-import { beat, withHeartbeat } from "../core/heartbeat.ts";
+import { beat, errorLine, withHeartbeat } from "../core/heartbeat.ts";
 import { helpDoc } from "../core/help.ts";
 import { watchOnce, systemUnitLister, watchDoctorLine, watchHealth, timerStaffedPlans } from "../core/watch.ts";
 import { runRecall } from "./recall.ts";
@@ -13,7 +13,8 @@ import { nowSec } from "../core/clock.ts";
 import { postReply } from "../core/notify.ts";
 import { log } from "../core/guards.ts";
 import { loadKnownSecrets, redactSecrets, redactSummary } from "../core/secret-redact.ts";
-import { getAdapter, type HarnessAdapter } from "../adapters/index.ts";
+import { saveQuota } from "../core/provider-state.ts";
+import { getAdapter, quotaReports, type HarnessAdapter } from "../adapters/index.ts";
 import { GUARD_USAGE, runGuard } from "./guard.ts";
 import { packageBinNames, runInit } from "./init.ts";
 import { realSetupDeps, runSetup } from "./setup.ts";
@@ -318,6 +319,14 @@ export async function run(cmd: string, args: string[]): Promise<number> {
 				return 0;
 			});
 			await Promise.allSettled(sends);
+			// The pass is already recorded and posted: a failed quota read must not fail it.
+			if (cfg.quota.routing_enabled) {
+				try {
+					saveQuota(cfg, getAdapter(cfg).providers(cfg), await quotaReports(cfg));
+				} catch (err) {
+					log(cfg.paths.guard_log, `watch quota refresh failed: ${errorLine(err)}`);
+				}
+			}
 			return code;
 		} catch (err) {
 			console.error(err instanceof ConfigError ? err.message : String(err));

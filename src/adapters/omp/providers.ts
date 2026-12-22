@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Config } from "../../core/config.ts";
-import { percentWindow, QUOTA_MAX_AGE, type ProviderStatus, type QuotaWindow } from "../../core/provider-state.ts";
+import { percentWindow, quotaMaxAge, type ProviderStatus, type QuotaWindow } from "../../core/provider-state.ts";
 
 const DISABLED_REASON = "disabledProviders in config.yml";
 
@@ -156,16 +156,17 @@ const LIMIT_SCOPES: [RegExp, (tier: string) => string][] = [
  *     db (Database): Open read-only agent.db
  *     creds (Cred[]): Credentials, to prove a provider has one usable account
  *     nowMs (number): Current time in milliseconds
+ *     quotaAgeSec (number): Read rows younger than this
  *
  * Returns:
  *     Map<string, QuotaWindow[]>: Newest window per provider, account and limit; empty when the table is missing or damaged
  */
-function readWindows(db: Database, creds: Cred[], nowMs: number): Map<string, QuotaWindow[]> {
+function readWindows(db: Database, creds: Cred[], nowMs: number, quotaAgeSec: number): Map<string, QuotaWindow[]> {
 	const out = new Map<string, QuotaWindow[]>();
 	let rows: Record<string, unknown>[];
 	try {
 		rows = db.query("SELECT provider, account_key, limit_id, window_label, used_fraction, resets_at, recorded_at FROM usage_history WHERE recorded_at > ? ORDER BY recorded_at")
-			.all(nowMs - QUOTA_MAX_AGE * 1000) as Record<string, unknown>[];
+			.all(nowMs - quotaAgeSec * 1000) as Record<string, unknown>[];
 	} catch {
 		return out;
 	}
@@ -237,8 +238,8 @@ function disabledProviderNames(home: string): string[] {
 	});
 }
 
-/** Throws on any read or schema error. The secret column is never selected. */
-export function readOmpProviders(home: string, nowMs: number): ProviderStatus[] {
+/** Throws on any read or schema error. The secret column is never selected. Without `quotaAgeSec` no quota row is read. */
+export function readOmpProviders(home: string, nowMs: number, quotaAgeSec = 0): ProviderStatus[] {
 	const db = new Database(join(home, ".omp/agent/agent.db"), { readonly: true });
 	try {
 		const creds = readCreds(db);
@@ -250,7 +251,7 @@ export function readOmpProviders(home: string, nowMs: number): ProviderStatus[] 
 			byProvider.set(cred.provider, group);
 		}
 		const list: ProviderStatus[] = [];
-		const quota = readWindows(db, creds, nowMs);
+		const quota = readWindows(db, creds, nowMs, quotaAgeSec);
 		for (const [provider, group] of byProvider) {
 			const windows = quota.get(provider);
 			list.push({ ...statusFor(provider, group, blocks), ...(windows?.length ? { windows } : {}) });
@@ -275,7 +276,7 @@ export function readOmpProviders(home: string, nowMs: number): ProviderStatus[] 
 /** null when the store cannot be read; doctor names the error. */
 export function ompProviders(cfg: Config, nowMs = Date.now()): ProviderStatus[] | null {
 	try {
-		return readOmpProviders(cfg.paths.home, nowMs);
+		return readOmpProviders(cfg.paths.home, nowMs, quotaMaxAge(cfg));
 	} catch {
 		return null;
 	}

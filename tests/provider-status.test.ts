@@ -2,11 +2,12 @@
 // two lines main-start prints from a ProviderStatus list. No harness files, no real home.
 
 import { afterAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { strftime } from "../src/core/clock.ts";
 import type { Config } from "../src/core/config.ts";
 import { loadConfig } from "../src/core/config.ts";
+import { lock, writeAtomicSync } from "../src/core/file-lock.ts";
 import {
 	harnessProviderLines,
 	capacityEvidence,
@@ -16,8 +17,10 @@ import {
 	syncHarnessOut,
 	quotaAdvisories,
 	quotaAdvisoryLines,
+	quotaLines,
 	percentWindow,
 	reachableAgentsLine,
+	saveQuota,
 	type ProviderStatus,
 	type QuotaWindow,
 } from "../src/core/provider-state.ts";
@@ -216,7 +219,7 @@ test("quota windows survive snapshots without changing partial blocks or manual 
 	syncHarnessOut(cfg, [row], NOW);
 	harnessProviderLines(cfg, [row], NOW);
 	expect(JSON.parse(readFileSync(snapPath(cfg), "utf8")).providers[0].windows).toEqual(windows);
-	expect(capacityEvidence(row, NOW).map(e => e.remaining)).toEqual([20, 500]);
+	expect(capacityEvidence(cfg, row, NOW).map(e => e.remaining)).toEqual([20, 500]);
 	expect(outUntil(cfg, "alpha", NOW)).toBe(OTHER_DAY);
 	expect(harnessProviderLines(cfg, [row], NOW + 1)).toEqual([
 		"harness providers: ready 1: alpha · partly blocked: alpha pool:api until 10:02",
@@ -234,10 +237,10 @@ test("capacity is unknown for legacy, stale, absent or inconsistent observations
 		window: "short", account: "shared", scope: "*", remaining: 0, total: 100,
 		unit: "requests", resetAt: NOW + 3600, source: "adapter", observedAt: NOW,
 	};
-	expect(capacityEvidence(status("legacy"), NOW)).toEqual([]);
-	expect(capacityEvidence({ ...status("alpha"), windows: [window] }, NOW)[0]?.remaining).toBe(0);
+	expect(capacityEvidence(cfg, status("legacy"), NOW)).toEqual([]);
+	expect(capacityEvidence(cfg, { ...status("alpha"), windows: [window] }, NOW)[0]?.remaining).toBe(0);
 	const cases: [Partial<QuotaWindow>, number, string][] = [
-		[{}, NOW + 300, "stale"],
+		[{}, NOW + 1800, "stale"],
 		[{ resetAt: NOW + 10 }, NOW + 10, "stale"],
 		[{ remaining: undefined }, NOW, "incomplete"],
 		[{ total: undefined }, NOW, "incomplete"],
@@ -249,7 +252,7 @@ test("capacity is unknown for legacy, stale, absent or inconsistent observations
 	];
 	for (const [patch, at, reason] of cases) {
 		const row = { ...status("alpha"), windows: [{ ...window, ...patch }] };
-		expect(capacityEvidence(row, at)[0]).toMatchObject({ remaining: null, reason });
+		expect(capacityEvidence(cfg, row, at)[0]).toMatchObject({ remaining: null, reason });
 	}
 	// Legacy snapshots remain readable for change detection.
 	harnessProviderLines(cfg, [status("legacy")], NOW);
@@ -297,6 +300,58 @@ test("a null list prints unreadable and leaves the snapshot untouched", () => {
 	expect(existsSync(snapPath(cfg))).toBe(true);
 });
 
+test("a quota-only save keeps the rows and time the next start compares with", () => {
+	const cfg = sandbox();
+	saveQuota(cfg, [status("alpha")], []);
+	expect(existsSync(snapPath(cfg))).toBe(false);
+
+	const windows = [win({ remaining: 70 })];
+	harnessProviderLines(cfg, [{ ...status("alpha"), windows: [win({})] }], NOW);
+	const blocked = { ...status("alpha", { blockedUntil: SAME_DAY }), windows };
+	saveQuota(cfg, [blocked], []);
+	expect(JSON.parse(readFileSync(snapPath(cfg), "utf8"))).toEqual({ at: NOW, providers: [{ ...status("alpha"), windows }], quota: [] });
+
+	const quota = [{ provider: "bravo", windows: [win({})] }];
+	expect(harnessProviderLines(cfg, null, NOW + 30, quota)).toEqual(["harness providers: unreadable — run neurastream doctor"]);
+	expect(JSON.parse(readFileSync(snapPath(cfg), "utf8"))).toEqual({ at: NOW, providers: [{ ...status("alpha"), windows }], quota });
+	expect(harnessProviderLines(cfg, [blocked], NOW + 60)).toContain("provider changes since 09:27: alpha blocked until 10:02");
+});
+
+test("a quota save waits for main-start's save and keeps its newer rows; readers never wait", async () => {
+	const cfg = advisoryCfg();
+	const file = snapPath(cfg);
+	const quota = [{ provider: "alpha", windows: [win({ remaining: 90 })] }];
+	harnessProviderLines(cfg, [status("alpha")], NOW);
+	const first = readFileSync(file, "utf8");
+	const held = lock(`${file}.lock`);
+	const src = join(import.meta.dir, "../src/core");
+	const child = Bun.spawn([process.execPath, "-e", `
+import { writeSync } from "node:fs";
+import { loadConfig } from "${src}/config.ts";
+import { saveQuota } from "${src}/provider-state.ts";
+const cfg = loadConfig({ home: "${cfg.paths.home}", env: {} });
+writeSync(1, "go");
+saveQuota(cfg, null, ${JSON.stringify(quota)});
+`], { stdout: "pipe", stderr: "inherit" });
+	const newer = `${JSON.stringify({ at: NOW + 60, providers: [status("alpha", { blockedUntil: SAME_DAY })], quota: [] })}\n`;
+	let fd: number;
+	try {
+		await child.stdout.getReader().read();
+		await Bun.sleep(300); // a child blocked in flock sends no signal to wait for
+		expect(child.exitCode).toBeNull();
+		expect(readFileSync(file, "utf8")).toBe(first);
+		expect(quotaLines(cfg, NOW)).toEqual(["quota left: unknown for alpha, bravo"]);
+		writeAtomicSync(file, newer);
+		fd = openSync(file, "r");
+	} finally {
+		held.release();
+	}
+	expect(await child.exited).toBe(0);
+	expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ ...JSON.parse(newer), quota });
+	expect(readFileSync(fd, "utf8")).toBe(newer);
+	closeSync(fd);
+});
+
 function advisoryCfg(enabled = true): Config {
 	const cfg = sandbox();
 	cfg.spawn.profiles = { a1: { provider: "alpha" }, a2: { provider: "bravo" } };
@@ -328,7 +383,7 @@ test("quota advisory picks the tightest applicable window after reserves, with e
 
 test("quota advisory is unknown for expired, stale, absent and non-applicable windows", () => {
 	const cfg = advisoryCfg();
-	const stale = { ...status("alpha"), windows: [win({ observedAt: NOW - 301 })] };
+	const stale = { ...status("alpha"), windows: [win({ observedAt: NOW - 1801 })] };
 	const legacy = status("bravo");
 	const byAgent = new Map(quotaAdvisories(cfg, [stale, legacy], NOW).map(a => [a.agent, a] as const));
 	expect(byAgent.get("a1")).toMatchObject({ fraction: null, unknown: "short: stale" });

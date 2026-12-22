@@ -169,7 +169,7 @@ test("quota lines show share, reset, source and age per window and account; no s
 	expect(quotaLines(cfg, now)[0]).toContain("short 20%, resets");
 	cfg.quota.reserves = { "one|short": 15 };
 	expect(quotaLines(cfg, now)[0]).toContain("short 20% scarce, resets");
-	expect(quotaLines(cfg, now + 180)[0]).toBe("quota left: zai — short unknown (stale); weekly unknown (stale); short unknown (stale)");
+	expect(quotaLines(cfg, now + 1680)[0]).toBe("quota left: zai — short unknown (stale); weekly unknown (stale); short unknown (stale)");
 
 	// quota left never frees a spent or manual block, and no quota never makes one
 	expect(providersLine(cfg, now)).toBeNull();
