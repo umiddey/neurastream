@@ -176,7 +176,7 @@ function weightFor(args: string[], plan: string, phase: string, cfg: Config, fal
 	throw new Error("stop");
 }
 
-interface Row {
+export interface Row {
 	model: string;
 	runs: number;
 	done: number;
@@ -633,6 +633,11 @@ function table(days: number, cfg: Config, source: RunSource): {
 		return out;
 	};
 	return { rows: finalize(rows), plannerRows: finalize(plannerRows), byAgent, plannerAgents };
+}
+
+/** Board-window evidence, keeping planner points separate from worker points. */
+export function scoreRows(cfg: Config, source: RunSource, role: "worker" | "planner"): Row[] {
+	return table(cfg.score.board_days, cfg, source)[role === "planner" ? "plannerRows" : "rows"];
 }
 
 /** Ranked worker models (best first) from the same table the gate reads; models with no accepted work drop out. For the worker-intervention handoff (P3): the score check behind the pick. */

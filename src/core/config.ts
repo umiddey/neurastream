@@ -23,6 +23,12 @@ export class ConfigError extends Error {
 export interface Config {
 	/** Which adapter (src/adapters/index.ts) serves runs, traces, launch, install and doctor. The template ships the only one; a second harness adds its name here (docs/adapter.md). */
 	harness: string;
+	free_fallback: {
+		enabled: boolean;
+		provider: string;
+		warn_days: number;
+		url: string;
+	};
 	/** Cross-harness helper spawn runner settings and per-agent overrides. */
 	spawn: {
 		default_runner: string;
@@ -678,6 +684,16 @@ function checkSpawnConfig(spawn: Config["spawn"]): void {
 function check(cfg: Config): void {
 	if (typeof cfg.harness !== "string" || cfg.harness === "") throw new ConfigError("harness must be a non-empty string");
 	checkSpawnConfig(cfg.spawn);
+	const fallback = cfg.free_fallback;
+	if (typeof fallback.enabled !== "boolean") throw new ConfigError("free_fallback.enabled must be a boolean");
+	if (!SPAWN_SLUG_RE.test(fallback.provider)) throw new ConfigError("free_fallback.provider must be a provider slug");
+	if (!Number.isInteger(fallback.warn_days) || fallback.warn_days < 0) throw new ConfigError("free_fallback.warn_days must be an integer >= 0");
+	try {
+		const url = new URL(fallback.url);
+		if (url.protocol !== "https:" || url.username || url.password) throw new Error("invalid");
+	} catch {
+		throw new ConfigError("free_fallback.url must be an https URL without credentials");
+	}
 	try {
 		const pattern = cfg.quota.reset_pattern;
 		RegExp(pattern);

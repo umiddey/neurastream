@@ -8,6 +8,7 @@ import { lintText } from "../brief-lint.ts";
 import { heldByOther, type ClaimStore } from "../claims.ts";
 import { nowSec, strftime } from "../clock.ts";
 import type { Config } from "../config.ts";
+import { freeFallbackProblem, freshFreeCache, readFreeCache, utcDate } from "../free-models.ts";
 import { ownerSaid, readOwnerMessages, type OwnerMessage } from "../incidents.ts";
 import { defaultRunner, type CommandRunner } from "../mr-sweep.ts";
 import { approvalProblem } from "../plan-approval.ts";
@@ -260,7 +261,21 @@ export function providerOutProblem(agent: string, brief: string, cfg: Config, no
 		alts.length > 0
 			? ` — spawn ${alts.join(" or ")} (${role}) instead, or add "Pick note: <why>" to override.`
 			: ` — add "Pick note: <why>" to override.`;
-	return `provider ${provider} is out until ${when} (local)${altText}`;
+	let fallbackText = "";
+	if (alts.length === 0 && cfg.free_fallback.enabled) {
+		const problem = freeFallbackProblem(cfg, now);
+		if (problem === null) {
+			const cache = readFreeCache(cfg);
+			if (freshFreeCache(cache, cfg.free_fallback.provider, now)) {
+				const today = utcDate(now);
+				const models = cache.models.filter(m => m.expiresOn === null || m.expiresOn >= today).slice(0, 3);
+				if (models.length) fallbackText = ` Free models (unranked): ${models.map(m => `${m.id} (expires ${m.expiresOn ?? "none listed"})`).join(", ")} — run neurastream free-models --role ${role} for ranked evidence and manual setup.`;
+			}
+		} else if (outUntil(cfg, cfg.free_fallback.provider, now) !== null) {
+			fallbackText = ` ${problem}.`;
+		}
+	}
+	return `provider ${provider} is out until ${when} (local)${altText}${fallbackText}`;
 }
 
 /** P4 (plan 20261031_1207): `agent-ledger --cap`'s FULL line at spawn time — the agent's provider already runs its full share of live subagents. Counted from the caller's running job labels, the live data preferProblem counts (a caller without job info counts 0). */

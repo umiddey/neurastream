@@ -40,6 +40,7 @@ import { runLabels } from "./labels.ts";
 import { runRules } from "./rules.ts";
 import { runDiffCheck } from "./diff-check.ts";
 import { runSpawn } from "./spawn.ts";
+import { runFreeModels } from "./free-models.ts";
 
 export function helpText(): string {
 	return [
@@ -155,6 +156,9 @@ export function helpText(): string {
 		"                                publish --plan <plan.md> adds the Approve bar that records the plan's approval",
 		"  neurastream notes check <page>               list the notes without an answer, exit 1 while any is open",
 		"  neurastream diagram check <html> <plan.md>   every phase and path of the plan is in a box, 2+ kids per drilldown",
+		"  neurastream free-models [--refresh] [--role implementer|planner|reviewer]",
+		"                                list free tool-capable models; suggest only locally proven ones",
+		"                                opt in via free_fallback.enabled; setup commands are printed, never run",
 		"  neurastream agents list | allow <slug>... | deny <slug>...",
 		"                                the subagent allow-list (## Allowed in notes/subagents.md)",
 		"",
@@ -343,6 +347,7 @@ export async function run(cmd: string, args: string[]): Promise<number> {
 		return runGuard(args[0] ?? "");
 	}
 	if (cmd === "agents") return runAgents(args);
+	if (cmd === "free-models") return await runFreeModels(args);
 	if ((PORTED as readonly string[]).includes(cmd)) {
 		try {
 			loadConfig();
