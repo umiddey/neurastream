@@ -4,11 +4,11 @@
 
 import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, type Config } from "../src/core/config.ts";
-import { cancelledMatches, DONE_CLAIM_SINCE, holdWarnings, queueProblems, queueSummary, readPlans, type Plan } from "../src/core/queue/lib.ts";
+import { activePlans, cancelledMatches, DONE_CLAIM_SINCE, holdWarnings, queueDependencies, queueProblems, queueReadiness, queueSummary, readPlans, type Plan } from "../src/core/queue/lib.ts";
 
 const BAN = "ban-blocks-guard-noted-recorded-be9d";
 const OTHER = "ban-other-name-not-this-one";
@@ -203,4 +203,51 @@ afterAll(() => {
 	for (const k of Object.keys(process.env)) if (k.startsWith("QUEUE_")) delete process.env[k];
 	for (const [k, v] of Object.entries(queueEnvBefore)) if (v !== undefined) process.env[k] = v;
 	rmSync(TMP, { recursive: true, force: true });
+});
+
+// Cross-plan revision (plan 20261213_0104 P3): each snapshot re-reads disk, as a restarted Main does.
+const CLI = join(import.meta.dir, "../src/cli/main.ts");
+const INDEX = join(AGENT, "INDEX.md");
+
+function revisionPlan(name: string, hold: boolean, ...extra: string[]): string {
+	const file = join(REPO, "docs/plans", `${name}.md`);
+	const lines = hold ? [`WAITING on owner: ask Main to reconcile revision r1 if interrupted — still true if: \`! grep -Fqx -- '  Replan released: r1' '${file}'\``] : [`- ${DONE_CLAIM_SINCE} Main: released`, "  Replan released: r1", "  Findings: none"];
+	writeFileSync(file, donePlanText("").replace("# Done claims", `# ${name}\nWorktree: ${join(TMP, "wt", name)}`).replace("Status: open\n", `${["Status: open", ...lines, ...extra].join("\n")}\n`));
+	return file;
+}
+
+const eligible = (): number[] => queueReadiness(queueDependencies(activePlans(cfg.paths))).eligible;
+const problems = (): string[] => queueProblems(cfg.paths).map(p => p.problem);
+const queueAdd = (file: string): number | null => spawnSync(process.execPath, [CLI, "queue", "add", file, "--rank", "1"], { env: { HOME, PATH: process.env.PATH } }).status;
+
+test("an interrupted split exposes nothing before release, only disjoint work between releases, and queue add replays safely", () => {
+	const source = revisionPlan("20261101_1000_source", true);
+	writeFileSync(INDEX, `${source}\n`);
+	expect(eligible()).toEqual([]);
+	const child = revisionPlan("20261101_1001_child", true);
+	expect(eligible()).toEqual([]);
+
+	expect(queueAdd(child)).toBe(0);
+	expect(queueAdd(child)).toBe(1);
+	expect(readFileSync(INDEX, "utf8")).toBe(`${child}\n${source}\n`);
+	expect(eligible()).toEqual([]);
+
+	revisionPlan("20261101_1000_source", true, `Waits on: ${child}`);
+	expect(problems()).toEqual([]);
+	expect(eligible()).toEqual([]);
+	revisionPlan("20261101_1001_child", false);
+	expect(eligible()).toEqual([1]);
+	revisionPlan("20261101_1000_source", false, `Waits on: ${child}`);
+	expect(problems()).toEqual([]);
+	expect(eligible()).toEqual([1]);
+});
+
+test("a combine or retire releases only the survivor while the unproven source stays held and open", () => {
+	const source = revisionPlan("20261101_1100_source", true);
+	const survivor = revisionPlan("20261101_1101_survivor", false);
+	chmodSync(INDEX, 0o644);
+	writeFileSync(INDEX, `${source}\n${survivor}\n`);
+	expect(problems()).toEqual([]);
+	expect(eligible()).toEqual([2]);
+	expect(activePlans(cfg.paths)[0]).toMatchObject({ status: "open", waiting: true });
 });

@@ -25,6 +25,13 @@ PRIORITY-ID: <optional, e.g. PR01>
 - [ ] P1 <what> — difficulty: <N> — verify: `<command that proves P1>`
 - [ ] P2 <what> — difficulty: <N> — verify: `<command>`
 <!-- difficulty: set by Main at plan time, before any result (agent-score reads it): 1 mechanical · 2 rules · 3 new spec · 4 root-cause · 5 product fix · 8 engine. Owner may override. -->
+<!-- Revising remaining work (protocol: the neurastream package's docs/guards.md). Propose only with
+     evidence, affected unchecked phases, benefit and every original acceptance check mapped to one
+     remaining scope; keep completed phases and prior Progress. One unexplained failure: keep the
+     plan unchanged and investigate. A proven shared decoder: a child plan owns it and its
+     malformed-input check, this plan keeps both integration checks and waits on the child. A child's
+     Goal names this plan's file stem (never the reverse) and it has no Status, WAITING or Waits on
+     line: Main adds those. -->
 
 ## Done check
 `<one command, run in the worktree; exit 0 = the Goal is met and the work is landed>`

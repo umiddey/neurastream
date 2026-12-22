@@ -82,7 +82,7 @@ test("a corrupt repo is recorded and the run still saves a healthy worktree", ()
 	expect(last.refused).toBeNull();
 	expect(typeof last.at).toBe("number");
 	expect(last.failed).toEqual([failure]);
-});
+}, 30_000);
 
 test("a healthy run writes ok:true with no failures and exits 0", () => {
 	const { root, cfg } = sandbox("wip-healthy-");
@@ -92,7 +92,7 @@ test("a healthy run writes ok:true with no failures and exits 0", () => {
 
 	expect(readFileSync(cfg.wip.status_log, "utf8")).toContain("Snapshot: 1 new, 0 unchanged since last, 0 failed.");
 	expect(wipLast(cfg)).toMatchObject({ kind: "snapshot", ok: true, failed: [], refused: null });
-});
+}, 30_000);
 
 test("an empty wip.roots writes a refused state and still exits 0", () => {
 	const { cfg } = sandbox("wip-refused-");

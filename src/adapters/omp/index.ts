@@ -241,6 +241,7 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 
 	let callsSinceStop = 0;
 	let idleStops = 0;
+	let lastQueue = ""; // the last queue summary sent this context; cleared at compaction
 	let timer: unknown;
 	let latestSessionCtx: HostCtx | null = null;
 	const calls = new Map<string, number>(); // subagent call budget, by agent id
@@ -545,13 +546,13 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 		const hostPrompt = asRecord(event).systemPrompt;
 		const hasMainRules = typeof hostPrompt === "string" ? hostPrompt.includes(BEGIN_MARK)
 			: Array.isArray(hostPrompt) && hostPrompt.some(part => typeof part === "string" && part.includes(BEGIN_MARK));
+		// An owner prompt whose summary equals the last one sent gets one line instead of the whole list.
+		const queue = d.state && d.inject === lastQueue ? "Queue unchanged since the last summary." : d.inject;
+		if (d.state) lastQueue = d.inject ?? "";
+		const content = [queue, notice, ...reviewNotes, ...rules].filter(Boolean).join("\n\n");
 		return {
 			...(!hasMainRules ? { systemPrompt: [...(Array.isArray(hostPrompt) ? hostPrompt : []), mainRules] } : {}),
-			message: {
-				customType: "main-guard.queue",
-				content: [d.inject, notice, ...reviewNotes, ...rules].filter(Boolean).join("\n\n"),
-				display: false,
-			},
+			...(content ? { message: { customType: "main-guard.queue", content, display: false } } : {}),
 		};
 	});
 
@@ -976,6 +977,7 @@ export function createOmpAdapter(pi: ExtensionHost, initial: Config, freshConfig
 	// Compaction keeps the owner's holds true: a summary may state a hold only as a plans' WAITING on owner line says it.
 	pi.on("session.compacting", (_e, ctx) => {
 		if (!isMain(ctx)) return undefined;
+		lastQueue = ""; // the summary is gone from the compacted context: send it whole next time
 		const holds = q.ownerHolds(cfg.paths);
 		return {
 			context: [

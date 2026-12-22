@@ -240,7 +240,7 @@ export function addUsageTotals(
 ): void {
 	totals.tokens += usage.totalTokens;
 	totals.cacheRead += usage.cacheRead;
-	totals.cost += usage.cost;
+	totals.cost += usage.cost ?? 0;
 	const prefill = usage.input + usage.cacheRead + usage.cacheWrite;
 	totals.inputTokens = prefill;
 	totals.prefillTokens += prefill;

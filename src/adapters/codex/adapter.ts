@@ -156,7 +156,7 @@ function normalizeCodexUsage(u: Record<string, unknown>): TraceUsage {
 
 interface CodexTokenTracker {
 	lastCumulativeTotal: number | null;
-	prevTotals: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number; cost: number } | null;
+	prevTotals: TraceUsage | null;
 }
 
 function extractTokenCountUsage(payload: Record<string, unknown>, tracker: CodexTokenTracker): TraceUsage | undefined {
@@ -182,7 +182,7 @@ function extractTokenCountUsage(payload: Record<string, unknown>, tracker: Codex
 			cacheRead: Math.max(0, current.cacheRead - prev.cacheRead),
 			cacheWrite: Math.max(0, current.cacheWrite - prev.cacheWrite),
 			totalTokens: Math.max(0, current.totalTokens - prev.totalTokens),
-			cost: Math.max(0, current.cost - prev.cost),
+			cost: current.cost === null || prev.cost === null ? null : Math.max(0, current.cost - prev.cost),
 		};
 	}
 

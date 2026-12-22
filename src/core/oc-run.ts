@@ -11,9 +11,19 @@ function isIdent(s: string): boolean {
 	return /^[A-Za-z_][A-Za-z0-9_]*$/.test(s);
 }
 
+/** One closed, in-code list of task categories. No config override, no second copy. */
+export const TASK_CATEGORIES = ["plan", "implement", "fix", "test", "review", "research", "ops", "other"] as const;
+
+/** True only for an exact, case-sensitive member of `TASK_CATEGORIES`. */
+export function isTaskCategory(v: unknown): v is (typeof TASK_CATEGORIES)[number] {
+	return typeof v === "string" && TASK_CATEGORIES.includes(v as (typeof TASK_CATEGORIES)[number]);
+}
+
 /**
  * Appends an open run row under the log lock, retaining the caller's pre-launch start
  * as both the row key and explicit launch evidence. Returns that unchanged start for sweeps.
+ * A validated `category` is recorded with the row; anything else is omitted (read paths
+ * re-validate and bucket missing/off-list rows as missing).
  */
 export function ocRunsLog(cfg: Config): string {
 	return join(cfg.paths.score_state, "oc-runs.jsonl");
@@ -30,7 +40,7 @@ export function readRunRows(cfg: Config): OcRunRow[] {
 	} catch { return []; }
 }
 
-export function appendRunRow(cfg: Config, row: { agent: string; model: string; plan: string; cwd: string; start: number; phase?: string; role?: string; recoveryRoot?: number; attempt?: number; profile?: string; briefHash?: string; revision?: string; callBudget?: number; timeoutMs?: number }): number {
+export function appendRunRow(cfg: Config, row: { agent: string; model: string; plan: string; cwd: string; start: number; phase?: string; role?: string; category?: string; recoveryRoot?: number; attempt?: number; profile?: string; briefHash?: string; revision?: string; callBudget?: number; timeoutMs?: number }): number {
 	const log = join(cfg.paths.score_state, "oc-runs.jsonl");
 	mkdirSync(dirname(log), { recursive: true });
 	return withFileLock(`${log}.lock`, () => {
@@ -44,6 +54,7 @@ export function appendRunRow(cfg: Config, row: { agent: string; model: string; p
 			launchStart: new PyFloat(start),
 			...(row.phase ? { phase: row.phase } : {}),
 			...(row.role ? { role: row.role } : {}),
+			...(isTaskCategory(row.category) ? { category: row.category } : {}),
 		...(row.recoveryRoot !== undefined ? { recoveryRoot: row.recoveryRoot } : {}),
 		...(row.attempt !== undefined ? { attempt: row.attempt } : {}),
 		...(row.profile ? { profile: row.profile } : {}),

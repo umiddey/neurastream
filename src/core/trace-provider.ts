@@ -171,6 +171,7 @@ export function costMismatch(events: TraceEvent[], prices: Record<string, Provid
 		const expected = nominalCost(e.model, u, prices);
 		if (expected === null) continue;
 		const billed = u.cost;
+		if (billed === null) continue;
 		const off = expected > 0 ? Math.abs(billed - expected) / expected : Math.abs(billed);
 		if (!(off > 0.2)) continue;
 		const pct = expected > 0 ? ` (${Math.round((billed / expected - 1) * 100)}%)` : "";

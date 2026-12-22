@@ -1,6 +1,6 @@
 {
   "name": "neurastream",
-  "version": "0.3.80",
+  "version": "0.3.81",
   "description": "Guardrails for running many AI coding agents at once: plan queue, blockers, call budgets, provider caps, scoring, merge-verified close.",
   "keywords": [
     "ai-agents",
@@ -29,6 +29,7 @@
     "src",
     "bin",
     "templates",
+    "docs/guards.md",
     "blockers",
     "README.md",
     "LICENSE"
