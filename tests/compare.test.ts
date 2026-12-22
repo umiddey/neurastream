@@ -9,6 +9,7 @@ import { runSpawn } from "../src/cli/spawn.ts";
 import { nowSec, strftime } from "../src/core/clock.ts";
 import { armRows, checkPair } from "../src/core/compare.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
+import { recordBudgets, subCallCap } from "../src/core/guards.ts";
 import { appendRunRow } from "../src/core/oc-run.ts";
 import { recordOut } from "../src/core/provider-state.ts";
 import type { AgentRunner, SpawnHandle, SpawnLaunchSpec } from "../src/core/runner.ts";
@@ -281,3 +282,111 @@ test("with both arms spent start prints their states and checks nothing else", a
 	expect(r.out).toContain("cmp-t1-1: lost");
 	expect(r.out).toContain("cmp-t1-2: lost");
 });
+
+/** The panes a fixture runner was asked to open. */
+function started(fake: { calls: string[] }): string[] {
+	return fake.calls.filter((c) => c.startsWith("start "));
+}
+
+test("start records the row and the call cap before each pane opens", async () => {
+	const seen: unknown[] = [];
+	const fake = panes((spec) => {
+		const row = armRows(cfg, "t1").find((r) => r.agent === spec.name)!;
+		seen.push([row.compare.arm, row.model, row.cwd, row.end, row.callBudget, subCallCap(spec.name, cfg)]);
+	});
+	expect((await cli(start(), fake)).code).toBe(0);
+	expect(seen).toEqual([
+		[1, "acme/zz-nine", TREES[0], undefined, 100, 100],
+		[2, "bolt/qq-seven", TREES[1], undefined, 100, 100],
+	]);
+	expect(armRows(cfg).map((r) => r.end)).toEqual([undefined, undefined]);
+});
+
+test("an unwritable ledger opens no pane for an arm", async () => {
+	mkdirSync(join(SCORE, "oc-runs.jsonl"), { recursive: true });
+	const fake = panes();
+	expect((await cli(start(), fake)).code).toBe(1);
+	expect(started(fake)).toEqual([]);
+});
+
+test("an unwritable ledger does not stop an ordinary spawn", async () => {
+	mkdirSync(join(SCORE, "oc-runs.jsonl"), { recursive: true });
+	const fake = panes();
+	const code = await runSpawn(["--agent", "zebra", "--name", "plain", "--plan", PLANS[0], "--cwd", TREES[0], "--brief", "Do P1", "--no-wait"], { loadConfig: () => cfg, getRunner: () => fake.runner, env: {}, out: () => {}, err: () => {} });
+	expect(code).toBe(0);
+	expect(started(fake)).toEqual(["start plain"]);
+});
+
+test("an open row without a pane is never launched again, also after both phases are ticked", async () => {
+	recordArms(1, 2);
+	inBothPlans("- [ ] P1", "- [x] P1");
+	const fake = panes();
+	expect((await cli(start(), fake)).code).toBe(0);
+	expect(started(fake)).toEqual([]);
+});
+
+test("two starts at once open one pane per arm", async () => {
+	const fake = panes();
+	const codes = (await Promise.all([cli(start(), fake), cli(start(), fake)])).map((r) => r.code);
+	expect(codes).toContain(0);
+	expect(codes).toContain(1);
+	expect(started(fake)).toEqual(["start cmp-t1-1", "start cmp-t1-2"]);
+	expect(armRows(cfg)).toHaveLength(2);
+});
+
+test("a start that loses the arm to other terms cannot change the winner's cap or row", async () => {
+	const fake = panes();
+	let lookups = 0;
+	const r = await cli(start({ "--calls": "160" }), fake, () => {
+		// The second lookup comes after every check, right before the launch.
+		if (++lookups === 2) {
+			recordArms(1);
+			recordBudgets({ "cmp-t1-1": 100 }, cfg.paths);
+		}
+		return fake.runner;
+	});
+	expect(r.code).toBe(1);
+	expect(r.err).toContain("already recorded");
+	expect(started(fake)).toEqual([]);
+	expect(subCallCap("cmp-t1-1", cfg)).toBe(100);
+	expect(armRows(cfg).map((row) => [row.agent, row.end])).toEqual([["cmp-t1-1", undefined]]);
+});
+
+test("a failed budget write ends the row, opens no pane and spends the arm", async () => {
+	mkdirSync(join(STATE, "spawn-budgets.json"));
+	const fake = panes();
+	const r = await cli(start(), fake);
+	expect(r.code).toBe(1);
+	expect(r.err).toContain("could not record the call budget of cmp-t1-1");
+	expect(armRows(cfg)).toMatchObject([{ agent: "cmp-t1-1", exit: 1, final: false }]);
+	await cli(start(), fake);
+	expect(armRows(cfg).filter((row) => row.agent === "cmp-t1-1")).toHaveLength(1);
+	expect(started(fake)).toEqual([]);
+});
+
+test("when a gate refuses arm 2 the same command later starts only arm 2", async () => {
+	writeFileSync(SUBAGENTS, "## Allowed\n\n- `zebra`\n");
+	const fake = panes();
+	const refused = await cli(start(), fake);
+	expect(refused.code).toBe(1);
+	expect(refused.err).toContain('agent "walrus" is not in');
+	expect(started(fake)).toEqual(["start cmp-t1-1"]);
+
+	edit(PLANS[0], "- [ ] P1", "- [x] P1");
+	commit(TREES[0], { "src/a.ts": "good\n" });
+	writeFileSync(SUBAGENTS, "## Allowed\n\n- `zebra`\n- `walrus`\n");
+	const resumed = await cli(start(), fake);
+	expect(resumed.code).toBe(0);
+	expect(resumed.out).toContain("cmp-t1-1: running");
+	expect(started(fake)).toEqual(["start cmp-t1-1", "start cmp-t1-2"]);
+});
+
+for (const [kind, message] of [["harness start", "no such binary"], ["rate limit", "429 rate limit"]] as const)
+	test(`a ${kind} error opens no other pane for the arm`, async () => {
+		const fake = panes(() => {
+			throw new Error(message);
+		});
+		expect((await cli(start(), fake)).code).toBe(1);
+		expect(started(fake)).toEqual(["start cmp-t1-1"]);
+		expect(armRows(cfg)).toMatchObject([{ agent: "cmp-t1-1", exit: 1, final: false }]);
+	});

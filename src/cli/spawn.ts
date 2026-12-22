@@ -6,12 +6,12 @@ import path from "node:path";
 import { allAdapters, getAdapter, helperBusy, reviewHookProblemForAgent, type HarnessAdapter } from "../adapters/index.ts";
 import { MultiRunSource } from "../core/adapter.ts";
 import { nowSec } from "../core/clock.ts";
-import { checkPair, type ArmRow } from "../core/compare.ts";
+import { checkPair, type ArmLaunch, type ArmRow } from "../core/compare.ts";
 import { canonicalPlan } from "../core/episodes.ts";
 import { ConfigError, loadConfig, type Config } from "../core/config.ts";
 import { appendRunRow, endRunRow, isTaskCategory, TASK_CATEGORIES } from "../core/oc-run.ts";
 import { briefHashOf, escalateRecovery, gatherRecoveryEvidence, gitRevisionClean, markRecoveryDispatched, recoveryKey, reserveRecovery } from "../core/recovery.ts";
-import { briefBudget, checkSpawn, reviewSpawnEnd } from "../core/guards.ts";
+import { briefBudget, checkSpawn, recordBudgets, reviewSpawnEnd, subCallCap } from "../core/guards.ts";
 import { defaultRunner } from "../core/mr-sweep.ts";
 import { agentProvider, agentRole, isKeySpentText, reachableAgentsForRole, recordOut, resetEpochFromText, SPENT_UNTIL } from "../core/provider-state.ts";
 import { readIndex } from "../core/queue/lib.ts";
@@ -427,7 +427,15 @@ async function runCompare(args: string[], cfg: Config, deps: Required<SpawnDeps>
 		deps.out(`would start ${launch.map((l) => l.name).join(", ")}; the spawn gates run only at launch`);
 		return 0;
 	}
-	return refuse("only --dry-run works");
+	// One after the other: a refused first arm must not leave a paid second one without a partner.
+	const launchAll = async ([l, ...later]: ArmLaunch[]): Promise<number> => {
+		if (!l) return 0;
+		const code = await runSpawn(["--agent", l.agent, "--name", l.name, "--plan", l.plan, "--phase", flags["--phase"]!, "--cwd", l.cwd, "--category", "implement", "--brief", brief, "--no-wait"], deps, l);
+		if (code === 0) return launchAll(later);
+		deps.err(`spawn compare: ${l.name} did not start; the same command starts only arms without a record`);
+		return 1;
+	};
+	return launchAll(launch);
 }
 
 /**
@@ -617,11 +625,13 @@ function nextSameRoleAgent(cfg: Config, failedAgent: string, now: number): strin
  * Args:
  *     args (string[]): CLI arguments after `spawn`
  *     injectedDeps (SpawnDeps): Optional dependency overrides for tests
+ *     arm (ArmLaunch): Comparison arm, passed only by `spawn compare`: its row and call cap are
+ *         recorded before the pane opens, and it never falls back to another harness or agent
  *
  * Returns:
  *     Promise<number>: Process exit code (0 success, 1 runtime/blocked/rate-limited error, 2 gate refusal or usage error)
  */
-export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Promise<number> {
+export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}, arm?: ArmLaunch): Promise<number> {
 	const deps: Required<SpawnDeps> = {
 		loadConfig: injectedDeps.loadConfig ?? (() => loadConfig()),
 		getAdapter: injectedDeps.getAdapter ?? getAdapter,
@@ -793,6 +803,23 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 			const resolvedProfile = profile;
 			runner = deps.getRunner(resolvedProfile.runner);
 			const activeRunner = runner;
+			const writeRow = (harnessName: string): number => appendRunRow(cfg, {
+				agent: agentId,
+				model: resolvedProfile.model ?? `${harnessName}:${resolvedProfile.agent}`,
+				plan: planPath ? canonicalPlan(planPath) : "",
+				phase: parsed.phase,
+				role: resolvedProfile.role,
+				category: parsed.category,
+				start: launchStart!,
+				cwd,
+				profile: resolvedProfile.agent,
+				briefHash: briefHashOf(brief),
+				revision: gitRevisionClean(cwd).revision ?? undefined,
+				callBudget: arm?.calls ?? briefBudget(brief) ?? undefined,
+				timeoutMs: resolvedProfile.timeoutMs,
+				compare: arm?.compare,
+				...(parsed.recoverRoot !== undefined ? { recoveryRoot: parsed.recoverRoot, attempt: recoveryAttempt } : {}),
+			});
 
 			const startWithHarness = async (harnessName: string): Promise<SpawnHandle> => {
 				const targetAdapter = deps.getAdapter({ harness: harnessName });
@@ -813,6 +840,13 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 					extra: { ...resolvedProfile.env, ...spec.env },
 				});
 				targetAdapter.prepareSubagentCwd?.(cwd, cfg);
+				if (arm) {
+					// The row comes first: a crash from here on costs a void trial, never a second paid run.
+					// Only the start that owns the row may write the cap.
+					run = writeRow(harnessName);
+					recordBudgets({ [agentId]: arm.calls }, cfg.paths);
+					if (subCallCap(agentId, cfg) !== arm.calls) throw new Error(`spawn: could not record the call budget of ${agentId}; no pane opened`);
+				}
 				return activeRunner.start({
 					name: agentId,
 					kind: spec.kind,
@@ -829,7 +863,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 			try {
 				handle = await startWithHarness(resolvedProfile.harness);
 			} catch (primaryErr) {
-				if (!resolvedProfile.fallbackHarness) throw primaryErr;
+				if (arm || !resolvedProfile.fallbackHarness) throw primaryErr;
 				const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
 				if (!parsed.json) {
 					deps.err(`spawn: ${resolvedProfile.harness} failed to start (${primaryMsg}); falling back to ${resolvedProfile.fallbackHarness}`);
@@ -839,25 +873,10 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 				handle = await startWithHarness(resolvedProfile.fallbackHarness);
 			}
 
-			// The pane exists: give the run its oc-runs row. A failed write leaves `run` undefined
-			// and every later end call skips — a ledger write must never fail the spawn.
+			// The pane exists: give the run its oc-runs row (an arm has one already). A failed write leaves
+			// `run` undefined and every later end call skips — a ledger write must never fail the spawn.
 			try {
-				run = appendRunRow(cfg, {
-					agent: agentId,
-					model: resolvedProfile.model ?? `${activeHarness}:${resolvedProfile.agent}`,
-					plan: planPath ? canonicalPlan(planPath) : "",
-					phase: parsed.phase,
-					role: resolvedProfile.role,
-					category: parsed.category,
-					start: launchStart!,
-					cwd,
-					profile: resolvedProfile.agent,
-					briefHash: briefHashOf(brief),
-					revision: gitRevisionClean(cwd).revision ?? undefined,
-					callBudget: briefBudget(brief) ?? undefined,
-					timeoutMs: resolvedProfile.timeoutMs,
-					...(parsed.recoverRoot !== undefined ? { recoveryRoot: parsed.recoverRoot, attempt: recoveryAttempt } : {}),
-				});
+				run ??= writeRow(activeHarness);
 			} catch {
 				// a failed ledger write must never fail the spawn
 			}
@@ -965,7 +984,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 			}
 			const eventNow = nowSec();
 			const rateLimitHit = profile ? maybeRecordSpawnRateLimit(cfg, profile.agent, msg, eventNow) : false;
-			if (rateLimitHit && profile && attempt === 0) {
+			if (rateLimitHit && profile && !arm && attempt === 0) {
 				const nextAgent = nextSameRoleAgent(cfg, profile.agent, eventNow);
 				if (nextAgent) {
 					keepPane = false;
