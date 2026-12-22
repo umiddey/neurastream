@@ -119,6 +119,19 @@ test("a blocked harness provider is fed into the providers line and the harness 
 	expect(text).toContain("blocked: alpha until");
 });
 
+test("quota read at this start is shown at this start, before the harness lines", async () => {
+	const { cfg } = sandbox("quota", false);
+	cfg.spawn.profiles = { a: { provider: "alpha" }, b: { provider: "bravo" } };
+	const now = Math.floor(Date.now() / 1000);
+	const text = await mainStartText([], cfg, { inheritStdin: false }, {
+		...STUB_DOCTOR,
+		providers: [{ provider: "alpha", unusable: null, blockedUntil: null, partial: [] }],
+		quota: async () => [{ provider: "alpha", windows: [{ window: "5h", account: "one", scope: "*", remaining: 40, total: 100, unit: "%", resetAt: now + 3600, source: "test", observedAt: now }] }],
+	});
+	expect(text).toContain("quota left: alpha — 5h 40%, resets ");
+	expect(text).toContain("quota left: unknown for bravo\nharness providers: ready 1: alpha");
+});
+
 test("a null provider list prints unreadable and leaves the recorded state alone", async () => {
 	const { cfg } = sandbox("unread", false);
 	const text = await mainStartText([], cfg, { inheritStdin: false }, { ...STUB_DOCTOR, providers: null });

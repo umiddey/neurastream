@@ -7,7 +7,7 @@ import type { CompleteRequest, CompleteResult, DumpRef, LaunchOptions, OwnerTurn
 import type { Config } from "../core/config.ts";
 import type { AgentRunner, RunnerAgentInfo, SpawnProfile } from "../core/runner.ts";
 import { resolveSpawnProfile } from "../core/runner.ts";
-import type { ProviderStatus } from "../core/provider-state.ts";
+import type { ProviderStatus, QuotaReport } from "../core/provider-state.ts";
 import type { Episode, EpisodeScoreEvent } from "../core/episodes.ts";
 import type { DumpParts, DumpTokens } from "../core/trace-bloat.ts";
 import type { SpawnBrief } from "../core/trace-briefs.ts";
@@ -54,6 +54,8 @@ export interface HarnessAdapter {
 	doctor(): number;
 	/** Providers the harness knows and their state now; null = its store could not be read (doctor names why); [] = the harness has no such data. */
 	providers(cfg: Config): ProviderStatus[] | null;
+	/** Optional quota read from the harness's own login (bounded time, never throws); null = unknown. Windows the harness lists itself belong in `providers`. */
+	quota?(cfg: Config): Promise<QuotaReport | null>;
 	/** One stateless text completion through the harness's configured gateway. */
 	complete(req: CompleteRequest): Promise<CompleteResult>;
 	/** Optional subagent launch specification when spawning through an external runner. */
@@ -114,6 +116,20 @@ export function harnessBins(): Pick<HarnessAdapter, "name" | "bin">[] {
  */
 export function allAdapters(): HarnessAdapter[] {
 	return Object.values(adaptersMap());
+}
+
+/**
+ * Reads every adapter's quota at the same time, whichever harness Main runs in.
+ *
+ * Args:
+ *     cfg (Config): Loaded configuration
+ *
+ * Returns:
+ *     Promise<QuotaReport[]>: Reports of the adapters that gave one
+ */
+export async function quotaReports(cfg: Config): Promise<QuotaReport[]> {
+	const reports = await Promise.all(allAdapters().map(a => a.quota?.(cfg) ?? null));
+	return reports.filter(r => r !== null);
 }
 
 /**

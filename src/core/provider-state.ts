@@ -13,6 +13,7 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path";
 import type { Config } from "./config.ts";
 import { nowSec, strftime } from "./clock.ts";
+import { isObj } from "./pyjson.ts";
 import { allowedAgents } from "./queue/lib.ts";
 import { parseWhen, wallToEpoch, type WallTime } from "./reset-time.ts";
 import { SPAWN_ROLES, type SpawnRole } from "./runner.ts";
@@ -124,8 +125,7 @@ export function providersLine(cfg: Config, now: number = nowSec()): string | nul
 				: `${s.provider} out until ${strftime(s.until, "%H:%M")}`,
 	);
 	const base = `providers: ${parts.join(" · ")}`;
-	const snap = readHarnessSnapshot(cfg);
-	const tightest = snap === null ? undefined : quotaAdvisories(cfg, snap.providers, now).find(a => a.fraction !== null);
+	const tightest = quotaAdvisories(cfg, savedStatuses(cfg), now).find(a => a.fraction !== null);
 	return tightest === undefined ? base : `${base} · quota tightest: ${tightest.provider} ${tightest.window} headroom ${tightest.headroom} ${tightest.unit} resets ${fmtWhen(tightest.resetAt!, now)}`;
 }
 
@@ -223,6 +223,70 @@ function reachableAgentsByRole(cfg: Config, now: number): { byRole: Record<Spawn
  */
 export function reachableAgentsForRole(cfg: Config, role: SpawnRole, now: number = nowSec()): string[] {
 	return reachableAgentsByRole(cfg, now).byRole[role];
+}
+
+/**
+ * The one agent order for a piece of work: the reachable order, without agents whose difficulty
+ * range excludes the work. For routine work (difficulty 1..3) the agents with a known quota share
+ * swap places among themselves, greatest share first; agents with unknown quota keep their place.
+ * Harder work keeps the preferred order. Reads the saved snapshot at most once; no process, no write.
+ *
+ * Args:
+ *     cfg (Config): Loaded configuration
+ *     role (SpawnRole): Target role
+ *     difficulty (number | null): Phase difficulty 1..8; null = the plain reachable order
+ *     now (number): Current unix epoch seconds
+ *     keep ((agent: string) => boolean): Extra filter, e.g. the running cap; not used when difficulty is null
+ *
+ * Returns:
+ *     string[]: Agent names, best first
+ */
+export function agentsForWork(cfg: Config, role: SpawnRole, difficulty: number | null, now: number = nowSec(), keep: (agent: string) => boolean = () => true): string[] {
+	const reachable = reachableAgentsForRole(cfg, role, now);
+	if (difficulty === null) return reachable;
+	const agents = reachable.filter(a => takesDifficulty(cfg, a, difficulty) && keep(a));
+	if (difficulty > ROUTINE_MAX_DIFFICULTY) return agents;
+	const list = savedStatuses(cfg);
+	const share = new Map<string, number>();
+	for (const agent of agents) {
+		const fraction = routingFraction(cfg, agent, list, now);
+		if (fraction !== null) share.set(agent, fraction);
+	}
+	const known = [...share.keys()].toSorted((a, b) => share.get(b)! - share.get(a)!);
+	let next = 0;
+	return agents.map(a => share.has(a) ? known[next++]! : a);
+}
+
+/** True when the agent's profile accepts work of this difficulty (no range = 1..8). */
+export function takesDifficulty(cfg: Config, agent: string, difficulty: number): boolean {
+	const profile = cfg.spawn.profiles[agent];
+	return difficulty >= (profile?.min_difficulty ?? 1) && difficulty <= (profile?.max_difficulty ?? 8);
+}
+
+/**
+ * The quota share left for an agent, for routing. A window counts only when its account is proved
+ * to be the agent's: the profile's `quota_account`, or a window the agent's harness marked as its
+ * only account while the profile changes no environment.
+ *
+ * Args:
+ *     cfg (Config): Loaded configuration
+ *     agent (string): Agent or profile name
+ *     list (ProviderStatus[]): Provider rows with quota windows
+ *     now (number): Current unix epoch seconds
+ *
+ * Returns:
+ *     number | null: Tightest share after reserves, or null when unknown
+ */
+function routingFraction(cfg: Config, agent: string, list: ProviderStatus[], now: number): number | null {
+	const provider = agentProvider(cfg, agent);
+	const status = list.find(s => s.provider === provider);
+	if (status === undefined) return null;
+	const profile = cfg.spawn.profiles[agent];
+	const harness = profile?.harness ?? process.env.NEURASTREAM_HARNESS ?? cfg.harness;
+	const ownEnv = Object.keys(profile?.env ?? {}).length > 0;
+	const windows = applicableWindows(cfg, agent, status.windows ?? [])
+		.filter(w => profile?.quota_account ? w.account === profile.quota_account : w.harness === harness && !ownEnv);
+	return tightestWindow(cfg, capacityEvidence({ ...status, windows }, now))?.fraction ?? null;
 }
 
 /**
@@ -580,10 +644,70 @@ export interface QuotaWindow {
 	resetAt?: number;
 	source?: string;
 	observedAt?: number;
+	/** Set only on proof that this harness can use no other account of the provider. */
+	harness?: string;
+}
+
+/** Windows one adapter read for one provider. It carries no usable/blocked claim, so it can never change a lockout. */
+export interface QuotaReport {
+	provider: string;
+	windows: QuotaWindow[];
+}
+
+/** Seconds an observation stays valid. */
+export const QUOTA_MAX_AGE = 300;
+
+/** Work up to this difficulty is routine: it goes to the agent with the most quota left. */
+const ROUTINE_MAX_DIFFICULTY = 3;
+
+/**
+ * Builds one percent window from a used fraction. A list, because a JSON snapshot cannot hold a
+ * NaN: bad numbers give no window at all.
+ *
+ * Args:
+ *     base (Omit<QuotaWindow, "remaining" | "total" | "unit" | "resetAt">): Label, account, scope, source, observation time
+ *     used (unknown): Used share, 0..1 (above 1 counts as fully used)
+ *     resetAt (unknown): Reset time in epoch seconds
+ *
+ * Returns:
+ *     QuotaWindow[]: The window, or an empty list when a value is not a usable number
+ */
+export function percentWindow(base: Omit<QuotaWindow, "remaining" | "total" | "unit" | "resetAt">, used: unknown, resetAt: unknown): QuotaWindow[] {
+	if (typeof used !== "number" || !Number.isFinite(used) || used < 0 || typeof resetAt !== "number" || !Number.isFinite(resetAt)) return [];
+	return [{ ...base, remaining: Math.round(Math.max(0, 1 - used) * 1000) / 10, total: 100, unit: "%", resetAt: Math.floor(resetAt) }];
+}
+
+/**
+ * Adds adapter quota reports to the harness list. Accounts stay separate windows, never summed.
+ *
+ * Args:
+ *     list (ProviderStatus[]): The harness's own provider list
+ *     quota (QuotaReport[]): Extra windows per provider
+ *
+ * Returns:
+ *     ProviderStatus[]: A new list; a provider only a report names gets a plain row
+ */
+function withQuota(list: ProviderStatus[], quota: QuotaReport[]): ProviderStatus[] {
+	const out = [...list];
+	for (const { provider, windows } of quota) {
+		const at = out.findIndex(s => s.provider === provider);
+		const row = out[at] ?? { provider, unusable: null, blockedUntil: null, partial: [] };
+		const merged = { ...row, windows: [...(row.windows ?? []), ...windows] };
+		if (at >= 0) out[at] = merged;
+		else out.push(merged);
+	}
+	return out;
+}
+
+/** One checked window: `remaining` is null when it is unknown, with the reason. */
+export interface CapacityEvidence {
+	window: QuotaWindow;
+	remaining: number | null;
+	reason: string | null;
 }
 
 /** A missing or expired observation is unknown, not an empty or replenished quota. */
-export function capacityEvidence(status: ProviderStatus, now = nowSec(), maxAge = 300): { window: QuotaWindow; remaining: number | null; reason: string | null }[] {
+export function capacityEvidence(status: ProviderStatus, now = nowSec(), maxAge = QUOTA_MAX_AGE): CapacityEvidence[] {
 	return (status.windows ?? []).map(window => {
 		let reason: string | null = null;
 		if (!window.account || !window.scope || !window.unit || !window.source ||
@@ -594,6 +718,14 @@ export function capacityEvidence(status: ProviderStatus, now = nowSec(), maxAge 
 		else if (now - window.observedAt >= maxAge || window.resetAt <= now) reason = "stale";
 		return { window, remaining: reason === null ? window.remaining! : null, reason };
 	});
+}
+
+/** The window that limits an agent most, after its reserve. */
+interface TightestWindow {
+	fraction: number;
+	reserve: number;
+	remaining: number;
+	w: QuotaWindow;
 }
 
 /** Advisory headroom for one eligible profile: the tightest applicable window after its reserve, or explicit unknown. Display only, never routing, never a dollar value. A lockout (provider-out) is separate: locked providers are not eligible here. Exported for the project-capacity view (5D) to reuse. */
@@ -615,6 +747,47 @@ export interface QuotaAdvisory {
 	unknown: string | null;
 }
 
+/**
+ * Selects the windows that cover an agent's model: scope `*`, or a comma list of `model:<name>`
+ * entries where a trailing `*` matches a prefix.
+ *
+ * Args:
+ *     cfg (Config): Loaded configuration
+ *     agent (string): Agent or profile name
+ *     windows (QuotaWindow[]): Windows of the agent's provider
+ *
+ * Returns:
+ *     QuotaWindow[]: Applicable windows, input order
+ */
+function applicableWindows(cfg: Config, agent: string, windows: QuotaWindow[]): QuotaWindow[] {
+	const model = cfg.spawn.profiles[agent]?.model ?? pinModel(cfg, agent);
+	const bare = model === null ? null : `model:${model.slice(model.indexOf("/") + 1)}`;
+	return windows.filter(w => w.scope === "*" || (bare !== null && (w.scope ?? "").split(",").some(s => s.endsWith("*") ? bare.startsWith(s.slice(0, -1)) : s === bare)));
+}
+
+/**
+ * Picks the window with the smallest share left after its reserve; on a tie, the earlier reset.
+ *
+ * Args:
+ *     cfg (Config): Loaded configuration (`quota.reserves`)
+ *     evidence (CapacityEvidence[]): Checked windows
+ *
+ * Returns:
+ *     TightestWindow | null: The tightest valid window, or null when none is valid
+ */
+function tightestWindow(cfg: Config, evidence: CapacityEvidence[]): TightestWindow | null {
+	let chosen: TightestWindow | null = null;
+	for (const { window: w, remaining } of evidence) {
+		if (remaining === null) continue;
+		const reserve = cfg.quota.reserves[`${w.account}|${w.window}`] ?? 0;
+		const fraction = (remaining - reserve) / w.total!;
+		if (chosen === null || chosen.fraction > fraction || (chosen.fraction === fraction && chosen.w.resetAt! > w.resetAt!)) {
+			chosen = { fraction, reserve, remaining, w };
+		}
+	}
+	return chosen;
+}
+
 export function quotaAdvisories(cfg: Config, list: ProviderStatus[], now: number = nowSec()): QuotaAdvisory[] {
 	if (!cfg.quota.advisory_enabled) return [];
 	const statusByProvider = new Map(list.map(s => [s.provider, s] as const));
@@ -627,12 +800,10 @@ export function quotaAdvisories(cfg: Config, list: ProviderStatus[], now: number
 		const provider = agentProvider(cfg, agent);
 		if (provider === null) continue;
 		const status = statusByProvider.get(provider);
-		const model = pinModel(cfg, agent);
-		const bare = model === null ? null : model.includes("/") ? model.slice(model.indexOf("/") + 1) : model;
-		const applicable = (status?.windows ?? []).filter(w => w.scope === "*" || (bare !== null && w.scope === `model:${bare}`));
+		const applicable = applicableWindows(cfg, agent, status?.windows ?? []);
 		const evidence = status === undefined ? [] : capacityEvidence({ ...status, windows: applicable }, now);
-		const valid = evidence.filter(e => e.remaining !== null);
-		if (valid.length === 0) {
+		const chosen = tightestWindow(cfg, evidence);
+		if (chosen === null) {
 			const first = applicable[0];
 			out.push({
 				agent, provider, window: first?.window ?? null, account: first?.account ?? null, scope: first?.scope ?? null, unit: first?.unit ?? null,
@@ -642,20 +813,11 @@ export function quotaAdvisories(cfg: Config, list: ProviderStatus[], now: number
 			});
 			continue;
 		}
-		let chosen: { fraction: number; reserve: number; remaining: number; w: QuotaWindow } | null = null;
-		for (const e of valid) {
-			const w = e.window;
-			const reserve = cfg.quota.reserves[`${w.account}|${w.window}`] ?? 0;
-			const fraction = (e.remaining! - reserve) / w.total!;
-			if (chosen === null || chosen.fraction > fraction || (chosen.fraction === fraction && chosen.w.resetAt! > w.resetAt!)) {
-				chosen = { fraction, reserve, remaining: e.remaining!, w };
-			}
-		}
-		const w = chosen!.w;
+		const w = chosen.w;
 		out.push({
 			agent, provider, window: w.window, account: w.account ?? null, scope: w.scope ?? null, unit: w.unit ?? null,
-			remaining: chosen!.remaining, total: w.total ?? null, reserve: chosen!.reserve,
-			headroom: chosen!.remaining - chosen!.reserve, fraction: chosen!.fraction,
+			remaining: chosen.remaining, total: w.total ?? null, reserve: chosen.reserve,
+			headroom: chosen.remaining - chosen.reserve, fraction: chosen.fraction,
 			resetAt: w.resetAt ?? null, resetInSec: w.resetAt === undefined ? null : w.resetAt - now,
 			source: w.source ?? null, unknown: null,
 		});
@@ -676,6 +838,44 @@ export function quotaAdvisoryLines(cfg: Config, list: ProviderStatus[], now: num
 		: `quota advisory: ${a.agent} (${a.provider}) tightest ${a.window} (account ${a.account}, scope ${a.scope}): ${a.remaining}/${a.total} ${a.unit} left, reserve ${a.reserve}, headroom ${a.headroom} ${a.unit} (${Math.round(a.fraction * 100)}% of total), resets ${fmtWhen(a.resetAt!, now)} in ${a.resetInSec! >= 3600 ? `${Math.floor(a.resetInSec! / 3600)}h` : `${Math.floor(a.resetInSec! / 60)}m`} (source ${a.source})`);
 }
 
+/**
+ * The share and reset time of every saved quota window, one line per provider the configured agents
+ * use. "scarce" marks a window at or below `quota.scarce_fraction` after its reserve. Providers with
+ * no window (pay-per-token, or no readable source) share one "unknown" line. Lockouts are not shown
+ * here: `providersLine` owns them.
+ *
+ * Args:
+ *     cfg (Config): Loaded configuration
+ *     now (number): Current unix epoch seconds
+ *
+ * Returns:
+ *     string[]: `quota left: ...` lines; empty when no agent has a provider
+ */
+export function quotaLines(cfg: Config, now: number = nowSec()): string[] {
+	const providers = new Set([...cfg.ledger.prefer, ...Object.keys(cfg.spawn.profiles)].map(a => agentProvider(cfg, a)));
+	const list = savedStatuses(cfg);
+	const lines: string[] = [];
+	const unknown: string[] = [];
+	for (const provider of providers) {
+		if (provider === null) continue;
+		const status = list.find(s => s.provider === provider);
+		if (!status?.windows?.length) {
+			unknown.push(provider);
+			continue;
+		}
+		const parts = capacityEvidence(status, now).map(e => {
+			const w = e.window;
+			const left = tightestWindow(cfg, [e]);
+			if (left === null) return `${w.window} unknown (${e.reason})`;
+			const scarce = left.fraction <= cfg.quota.scarce_fraction ? " scarce" : "";
+			return `${w.window} ${Math.round((left.remaining / w.total!) * 100)}%${scarce}, resets ${fmtWhen(w.resetAt!, now)} (${w.account}, ${w.scope}, ${w.source}, ${Math.floor((now - w.observedAt!) / 60)}m old)`;
+		});
+		lines.push(`quota left: ${provider} — ${parts.join("; ")}`);
+	}
+	if (unknown.length > 0) lines.push(`quota left: unknown for ${unknown.join(", ")}`);
+	return lines;
+}
+
 /** What a harness reports for one provider. `partial` is display-only and never an out-until. */
 export interface ProviderStatus {
 	provider: string;
@@ -690,6 +890,8 @@ export interface ProviderStatus {
 interface HarnessSnapshot {
 	at: number;
 	providers: ProviderStatus[];
+	/** Kept apart from `providers`: a quota read that comes and goes is not a provider change. */
+	quota: QuotaReport[];
 }
 
 function harnessSnapshotFile(cfg: Config): string {
@@ -796,6 +998,21 @@ function changeLine(prev: ProviderStatus[], next: ProviderStatus[], prevAt: numb
 	return `provider changes since ${fmtWhen(prevAt, now)}: ${parts.join(" · ")}`;
 }
 
+function isQuotaWindow(window: unknown): window is QuotaWindow {
+	if (!isObj(window) || typeof window.window !== "string") return false;
+	for (const key of ["account", "scope", "unit", "source", "harness"]) {
+		if (window[key] !== undefined && typeof window[key] !== "string") return false;
+	}
+	for (const key of ["remaining", "total", "resetAt", "observedAt"]) {
+		if (window[key] !== undefined && typeof window[key] !== "number") return false;
+	}
+	return true;
+}
+
+function isQuotaReport(v: unknown): v is QuotaReport {
+	return isObj(v) && typeof v.provider === "string" && Array.isArray(v.windows) && v.windows.every(isQuotaWindow);
+}
+
 function isProviderStatus(v: unknown): v is ProviderStatus {
 	if (v === null || typeof v !== "object") return false;
 	const row = v as Record<string, unknown>;
@@ -809,19 +1026,7 @@ function isProviderStatus(v: unknown): v is ProviderStatus {
 		const until = (part as Record<string, unknown>).until;
 		if (typeof scope !== "string" || typeof until !== "number" || !Number.isFinite(until)) return false;
 	}
-	if (row.windows !== undefined) {
-		if (!Array.isArray(row.windows)) return false;
-		for (const window of row.windows) {
-			if (window === null || typeof window !== "object" || typeof window.window !== "string") return false;
-			for (const key of ["account", "scope", "unit", "source"]) {
-				if (window[key] !== undefined && typeof window[key] !== "string") return false;
-			}
-			for (const key of ["remaining", "total", "resetAt", "observedAt"]) {
-				if (window[key] !== undefined && typeof window[key] !== "number") return false;
-			}
-		}
-	}
-	return true;
+	return row.windows === undefined || (Array.isArray(row.windows) && row.windows.every(isQuotaWindow));
 }
 
 function readHarnessSnapshot(cfg: Config): HarnessSnapshot | null {
@@ -845,10 +1050,16 @@ function readHarnessSnapshot(cfg: Config): HarnessSnapshot | null {
 				...(item.windows === undefined ? {} : { windows: item.windows }),
 			});
 		}
-		return { at: parsed.at, providers };
+		return { at: parsed.at, providers, quota: Array.isArray(parsed.quota) ? parsed.quota.filter(isQuotaReport) : [] };
 	} catch {
 		return null;
 	}
+}
+
+/** The saved provider rows with every quota report merged in; empty when there is no readable snapshot. */
+function savedStatuses(cfg: Config): ProviderStatus[] {
+	const snap = readHarnessSnapshot(cfg);
+	return snap === null ? [] : withQuota(snap.providers, snap.quota);
 }
 
 function writeHarnessSnapshot(cfg: Config, snap: HarnessSnapshot): void {
@@ -861,13 +1072,13 @@ function writeHarnessSnapshot(cfg: Config, snap: HarnessSnapshot): void {
 /**
  * The harness lines for a start: the current picture, then what moved since the last snapshot.
  * null means the harness store could not be read — the snapshot and provider-out stay untouched.
- * Never throws.
+ * `quota` holds the adapters' extra windows; it is saved with the snapshot. Never throws.
  */
-export function harnessProviderLines(cfg: Config, list: ProviderStatus[] | null, now = nowSec()): string[] {
+export function harnessProviderLines(cfg: Config, list: ProviderStatus[] | null, now = nowSec(), quota: QuotaReport[] = []): string[] {
 	try {
 		if (list === null) return ["harness providers: unreadable — run neurastream doctor"];
 		const prev = readHarnessSnapshot(cfg);
-		writeHarnessSnapshot(cfg, { at: now, providers: list });
+		writeHarnessSnapshot(cfg, { at: now, providers: list, quota });
 		const lines: string[] = [];
 		const picture = statusLine(list, now);
 		if (picture !== null) lines.push(picture);
@@ -875,7 +1086,7 @@ export function harnessProviderLines(cfg: Config, list: ProviderStatus[] | null,
 			const changes = changeLine(prev.providers, list, prev.at, now);
 			if (changes !== null) lines.push(changes);
 		}
-		for (const line of quotaAdvisoryLines(cfg, list, now)) lines.push(line);
+		for (const line of quotaAdvisoryLines(cfg, withQuota(list, quota), now)) lines.push(line);
 		return lines;
 	} catch {
 		return [];

@@ -344,6 +344,10 @@ export interface Config {
 		nominal_currency: string;
 		advisory_enabled: boolean;
 		reserves: { [key: string]: number };
+		/** Order spawns by phase difficulty and quota left. */
+		routing_enabled: boolean;
+		/** Share left (0..1) at or below which provider output says "scarce". */
+		scarce_fraction: number;
 		accounts: Record<string, { currency: string; fixed_fee: number; periods: { from: number; to: number }[] }>;
 	};
 	/** Chat notify (src/core/notify.ts): Main's final reply goes to these webhooks at session_stop.
@@ -595,7 +599,7 @@ function applyEnv(cfg: Record<string, unknown>, env: NodeJS.ProcessEnv): void {
 	}
 }
 
-const SPAWN_PROFILE_KEYS = new Set(["harness", "fallback_harness", "runner", "model", "provider", "role", "direction", "start_timeout_ms", "timeout_ms", "args", "env"]);
+const SPAWN_PROFILE_KEYS = new Set(["harness", "fallback_harness", "runner", "model", "provider", "role", "direction", "start_timeout_ms", "timeout_ms", "args", "env", "min_difficulty", "max_difficulty", "quota_account"]);
 const SPAWN_SLUG_RE = /^[a-z0-9][a-z0-9_-]*$/;
 
 /** Validates the `spawn` configuration block and all configured helper profiles. */
@@ -643,6 +647,14 @@ function checkSpawnConfig(spawn: Config["spawn"]): void {
 		if (!isObj(raw)) throw new ConfigError(`${at} must be an object`);
 		for (const key of Object.keys(raw)) {
 			if (!SPAWN_PROFILE_KEYS.has(key)) throw new ConfigError(`unknown key ${at}.${key}`);
+		}
+		for (const key of ["min_difficulty", "max_difficulty"] as const) {
+			const v = raw[key];
+			if (v !== undefined && !(typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 8)) throw new ConfigError(`${at}.${key} must be an integer 1..8`);
+		}
+		if ((raw.min_difficulty ?? 1) > (raw.max_difficulty ?? 8)) throw new ConfigError(`${at}.min_difficulty must be <= max_difficulty`);
+		if (raw.quota_account !== undefined && (typeof raw.quota_account !== "string" || !raw.quota_account.trim())) {
+			throw new ConfigError(`${at}.quota_account must be a non-empty string`);
 		}
 		if (raw.harness !== undefined && (typeof raw.harness !== "string" || !SPAWN_SLUG_RE.test(raw.harness))) {
 			throw new ConfigError(`${at}.harness must be a non-empty harness slug`);
@@ -822,6 +834,8 @@ function check(cfg: Config): void {
 	}
 	if (!(cfg.labels.episode_days >= 1)) throw new ConfigError("labels.episode_days must be >= 1");
 	if (typeof cfg.quota.advisory_enabled !== "boolean") throw new ConfigError("quota.advisory_enabled must be true or false");
+	if (typeof cfg.quota.routing_enabled !== "boolean") throw new ConfigError("quota.routing_enabled must be true or false");
+	if (!(typeof cfg.quota.scarce_fraction === "number" && cfg.quota.scarce_fraction >= 0 && cfg.quota.scarce_fraction <= 1)) throw new ConfigError("quota.scarce_fraction must be a number 0..1");
 	if (!isObj(cfg.quota.reserves)) throw new ConfigError("quota.reserves must map account|window keys to reserve amounts");
 	for (const [key, v] of Object.entries(cfg.quota.reserves)) {
 		const parts = key.split("|");

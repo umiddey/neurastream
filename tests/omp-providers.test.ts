@@ -210,6 +210,73 @@ test("a missing store is null and a renamed column makes doctor name the problem
 	);
 });
 
+function usageDb(home: string): Database {
+	const db = openDb(home);
+	db.run(`CREATE TABLE usage_history (
+		id INTEGER PRIMARY KEY, recorded_at INTEGER NOT NULL, provider TEXT NOT NULL, account_key TEXT NOT NULL, email TEXT, account_id TEXT,
+		limit_id TEXT NOT NULL, label TEXT NOT NULL, window_label TEXT, used_fraction REAL, status TEXT, resets_at INTEGER
+	)`);
+	return db;
+}
+
+function usage(db: Database, provider: string, account: string, limit: string, used: number | null, atMs = NOW_MS - 1000, resetMs = NOW_MS + HOUR): void {
+	db.run(
+		"INSERT INTO usage_history (recorded_at, provider, account_key, email, limit_id, label, window_label, used_fraction, status, resets_at) VALUES (?, ?, ?, ?, ?, 'l', '5h', ?, 'ok', ?)",
+		[atMs, provider, account, `${CANARY}@mail`, limit, used, resetMs],
+	);
+}
+
+test("recent usage rows become windows: newest per limit, known scopes only, no account name", () => {
+	const home = freshHome();
+	const db = usageDb(home);
+	cred(db, 1, "anthropic", 1, null);
+	cred(db, 2, "zai", 1, null);
+	usage(db, "anthropic", CANARY, "anthropic:5h", 0.1, NOW_MS - 5000);
+	usage(db, "anthropic", CANARY, "anthropic:5h", 0.25);
+	usage(db, "anthropic", CANARY, "anthropic:7d:fable", 1.2);
+	usage(db, "anthropic", CANARY, "anthropic:new-thing", 0.5);
+	usage(db, "zai", CANARY, "zai:features:zread:1mo", 0.5);
+	usage(db, "zai", CANARY, "zai:tokens:5h", 0.5, NOW_MS - 300_000);
+	usage(db, "zai", CANARY, "zai:tokens:7d", null);
+	db.close();
+	const list = readOmpProviders(home, NOW_MS);
+	const windows = byName(list, "anthropic").windows ?? [];
+	expect(windows.map(w => [w.scope, w.remaining, w.total, w.unit, w.harness])).toEqual([["*", 75, 100, "%", "omp"], ["model:claude-fable*", 0, 100, "%", "omp"]]);
+	expect(windows[0]).toMatchObject({ window: "5h", observedAt: sec(NOW_MS - 1000), resetAt: sec(NOW_MS + HOUR) });
+	expect(windows[0]?.account).toMatch(/^acct-[0-9a-f]{8}$/);
+	// Unknown scope, too old and valueless rows leave no window.
+	expect(byName(list, "zai").windows).toBeUndefined();
+	expect(JSON.stringify(list)).not.toContain(CANARY);
+});
+
+test("two accounts stay two windows, and neither proves which one the harness uses", () => {
+	const home = freshHome();
+	const db = usageDb(home);
+	cred(db, 1, "xai-oauth", 1, null);
+	cred(db, 2, "xai-oauth", 1, null);
+	cred(db, 3, "zai", 1, null);
+	cred(db, 4, "zai", 1, null);
+	usage(db, "xai-oauth", "one", "xai-oauth:credits:1w", 0.25);
+	usage(db, "xai-oauth", "two", "xai-oauth:credits:1w", 0.75);
+	// One account seen, but a second login could be the one in use.
+	usage(db, "zai", "one", "zai:tokens:5h", 0.5);
+	db.close();
+	const list = readOmpProviders(home, NOW_MS);
+	const windows = byName(list, "xai-oauth").windows ?? [];
+	expect(windows.map(w => w.remaining).toSorted()).toEqual([25, 75]);
+	expect(new Set(windows.map(w => w.account)).size).toBe(2);
+	expect([...windows, ...(byName(list, "zai").windows ?? [])].map(w => w.harness)).toEqual([undefined, undefined, undefined]);
+});
+
+test("a changed usage table hides the quota, never the provider list", () => {
+	const home = freshHome();
+	const db = openDb(home);
+	cred(db, 1, "zai", 1, null);
+	db.run("CREATE TABLE usage_history (id INTEGER PRIMARY KEY)");
+	db.close();
+	expect(readOmpProviders(home, NOW_MS)).toEqual([{ provider: "zai", unusable: null, blockedUntil: null, partial: [] }]);
+});
+
 test("doctor counts a readable store", () => {
 	const home = freshHome();
 	const db = openDb(home);

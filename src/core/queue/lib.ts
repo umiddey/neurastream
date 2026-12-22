@@ -263,6 +263,52 @@ export function sections(text: string): Map<string, string> {
 	return out;
 }
 
+/** The difficulty of a piece of work, or null with the reason it is not known. */
+export interface WorkDifficulty {
+	difficulty: number | null;
+	why: string;
+}
+
+/**
+ * Reads `difficulty: N` from one phase line of a plan.
+ *
+ * Args:
+ *     text (string): Plan text
+ *     phase (string): Phase id, e.g. `P2`
+ *
+ * Returns:
+ *     number | null | undefined: The number, null when the line has none, undefined when there is no such phase
+ */
+export function phaseLineDifficulty(text: string, phase: string): number | null | undefined {
+	const re = new RegExp(`^- \\[[ xX]\\] ${phase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
+	const line = text.split("\n").find(l => re.test(l));
+	if (line === undefined) return undefined;
+	const m = line.match(/difficulty:\s*(\d+)/);
+	return m ? Number(m[1]) : null;
+}
+
+/**
+ * The hardest difficulty of the given phases. One phase without a usable number makes the whole
+ * answer unknown, so a hard phase is never routed as an easy one.
+ *
+ * Args:
+ *     phases ({ text: string; phase: string }[]): Plan text and phase id per phase
+ *
+ * Returns:
+ *     WorkDifficulty: 1..8, or null with the reason
+ */
+export function hardestPhase(phases: { text: string; phase: string }[]): WorkDifficulty {
+	let difficulty = 0;
+	for (const { text, phase } of phases) {
+		const d = phaseLineDifficulty(text, phase);
+		if (d === undefined) return { difficulty: null, why: `phase ${phase} not found` };
+		if (d === null) return { difficulty: null, why: `phase ${phase} has no difficulty` };
+		if (d < 1 || d > 8) return { difficulty: null, why: `phase ${phase} difficulty ${d} is not 1..8` };
+		difficulty = Math.max(difficulty, d);
+	}
+	return difficulty === 0 ? { difficulty: null, why: "no open phase named" } : { difficulty, why: "" };
+}
+
 function items(body: string): string[] {
 	return body
 		.split("\n")
