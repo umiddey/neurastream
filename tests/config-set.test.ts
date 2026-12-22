@@ -96,6 +96,21 @@ test("a value that makes the config fail to load is refused and the file is unto
 	expect(readFileSync(CONFIG_FILE, "utf8")).toBe(before);
 });
 
+test("quota routing keys are set and checked", async () => {
+	writeConfig("harness: omp\nspawn:\n  profiles: {}\n");
+	const set = async (key: string, value: string): Promise<number> => (await capture(() => runConfigKeys(["set", key, value], HOME))).code;
+	expect(await set("quota.routing_enabled", "true")).toBe(0);
+	expect(await set("quota.routing_enabled", "maybe")).toBe(1);
+	expect(await set("quota.scarce_fraction", "0.1")).toBe(0);
+	expect(await set("quota.scarce_fraction", "1.5")).toBe(1);
+	expect(await set("spawn.profiles.glm.min_difficulty", "5")).toBe(0);
+	expect(await set("spawn.profiles.glm.max_difficulty", "9")).toBe(1);
+	expect(await set("spawn.profiles.glm.max_difficulty", "3")).toBe(1); // below min_difficulty
+	expect(await set("spawn.profiles.glm.max_difficulty", "8")).toBe(0);
+	expect(await set("spawn.profiles.glm.quota_account", "work")).toBe(0);
+	expect((await capture(() => runConfigKeys(["get", "spawn.profiles.glm.quota_account"], HOME))).out).toBe("work");
+});
+
 test("list prints every valid key with its current value", async () => {
 	const got = await capture(() => runConfigKeys(["list"], HOME));
 	expect(got.code).toBe(0);

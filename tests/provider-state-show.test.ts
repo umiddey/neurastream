@@ -14,7 +14,7 @@ import { nowSec, strftime } from "../src/core/clock.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
 import { mainStartText } from "../src/core/main-start.ts";
 import { noteRequest } from "../src/core/rollover.ts";
-import { harnessProviderLines, providersLine, recordOut } from "../src/core/provider-state.ts";
+import { harnessProviderLines, providersLine, quotaLines, recordOut, SPENT_UNTIL } from "../src/core/provider-state.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "pstate-show-"));
 // Inherited QUEUE_* (the caller's live session, or an in-process adapter in an earlier test
@@ -146,6 +146,36 @@ test("agent-ledger --cap shows a key-spent provider as out (spent) and --provide
 	const plan = ledger(["--cap", "--provider", "openrouter", "--slots", "1"], loaded);
 	expect(plan.code).not.toBe(0);
 	expect(plan.out).toContain("planned provider: openrouter, current=0, slots=1, allowed=False");
+});
+
+test("quota lines show share, reset, source and age per window and account; no source means unknown; lockouts stay apart", () => {
+	const cfg = sandbox();
+	cfg.spawn.profiles = { a1: { provider: "zai" }, a2: { provider: "openrouter" }, a3: { provider: "zai" } };
+	cfg.ledger.prefer = [];
+	const now = nowSec();
+	expect(quotaLines(cfg, now)).toEqual(["quota left: unknown for zai, openrouter"]);
+
+	const window = { window: "short", account: "one", scope: "*", remaining: 20, total: 100, unit: "%", resetAt: now + 3600, source: "adapter", observedAt: now - 120 };
+	const row = { provider: "zai", unusable: null, blockedUntil: null, partial: [], windows: [window, { ...window, window: "weekly", remaining: 100 }] };
+	harnessProviderLines(cfg, [row], now, [{ provider: "zai", windows: [{ ...window, account: "two", remaining: 0 }] }]);
+	const lines = quotaLines(cfg, now);
+	expect(lines.map(l => l.replace(/resets [\d: -]+ \(/g, "resets T ("))).toEqual([
+		"quota left: zai — short 20% scarce, resets T (one, *, adapter, 2m old); weekly 100%, resets T (one, *, adapter, 2m old); short 0% scarce, resets T (two, *, adapter, 2m old)",
+		"quota left: unknown for openrouter",
+	]);
+	expect(ledger(["--cap"], cfg).out).toContain("quota left: zai — short 20% scarce");
+	// a reserve counts for the label, not for the shown share
+	cfg.quota.scarce_fraction = 0.1;
+	expect(quotaLines(cfg, now)[0]).toContain("short 20%, resets");
+	cfg.quota.reserves = { "one|short": 15 };
+	expect(quotaLines(cfg, now)[0]).toContain("short 20% scarce, resets");
+	expect(quotaLines(cfg, now + 180)[0]).toBe("quota left: zai — short unknown (stale); weekly unknown (stale); short unknown (stale)");
+
+	// quota left never frees a spent or manual block, and no quota never makes one
+	expect(providersLine(cfg, now)).toBeNull();
+	recordOut(cfg, "zai", SPENT_UNTIL, "manual", now, true);
+	harnessProviderLines(cfg, [row], now);
+	expect(providersLine(cfg, now)).toBe("providers: zai out (spent)");
 });
 
 test("providers line appends quota tightest from the harness snapshot only when advisory is enabled", () => {

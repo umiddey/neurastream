@@ -29,6 +29,11 @@ export interface SpawnProfileConfig {
 	timeout_ms?: number;
 	args?: string[];
 	env?: Record<string, string>;
+	/** Easiest and hardest phase difficulty (1..8) this agent takes when quota routing is on. */
+	min_difficulty?: number;
+	max_difficulty?: number;
+	/** Account label (`QuotaWindow.account`) this profile bills to, when the harness cannot prove it. */
+	quota_account?: string;
 }
 
 /** Fully resolved spawn profile for one helper agent. */

@@ -8,10 +8,11 @@ import { lintText } from "../brief-lint.ts";
 import { heldByOther, type ClaimStore } from "../claims.ts";
 import { nowSec, strftime } from "../clock.ts";
 import type { Config } from "../config.ts";
+import { freeFallbackProblem, freshFreeCache, readFreeCache, utcDate } from "../free-models.ts";
 import { ownerSaid, readOwnerMessages, type OwnerMessage } from "../incidents.ts";
 import { defaultRunner, type CommandRunner } from "../mr-sweep.ts";
 import { approvalProblem } from "../plan-approval.ts";
-import { agentProvider, agentRole, outUntil, reachableAgentsForRole, readOut } from "../provider-state.ts";
+import { agentProvider, agentRole, agentsForWork, outUntil, readOut, takesDifficulty } from "../provider-state.ts";
 import * as q from "../queue/lib.ts";
 import type { Plan } from "../queue/lib.ts";
 import { realGraphify, type ReuseGraph } from "../reuse-map.ts";
@@ -52,6 +53,35 @@ const PLAN_WRITE = /\b(write|writing|draft|drafting|author)\b[^\n]*\bplan\b/i;
 function briefPlans(text: string, cfg: Config): Plan[] {
 	const body = text.replace(/^\s*(?:[-*]\s+)?priority skip:.*$/gim, "");
 	return q.activePlans(cfg.paths, cfg.review.agents).filter(p => body.includes(p.file));
+}
+
+/**
+ * The hardest open phase a brief covers, for quota routing. A `Phases:` line decides when there is
+ * one; otherwise every open phase the text names counts. Ranges such as `P1-P3` count in full.
+ *
+ * Args:
+ *     brief (string): Task brief text
+ *     cfg (Config): Loaded configuration
+ *
+ * Returns:
+ *     WorkDifficulty: 1..8; null with the reason when unknown, null with no reason when routing is off
+ */
+export function briefDifficulty(brief: string, cfg: Config): q.WorkDifficulty {
+	if (!cfg.quota.routing_enabled) return { difficulty: null, why: "" };
+	const line = brief.match(/^\s*(?:[-*]\s+)?\**phases?\**:.*\bP\d.*$/gim)?.join("\n");
+	const scope = line ?? brief;
+	const ranges = [...scope.matchAll(/\bP(\d+)[a-z]?\s*(?:-|–|—|\.\.|to)\s*P(\d+)/g)].map(m => [Number(m[1]), Number(m[2])] as const);
+	const named = (id: string): boolean => {
+		const n = Number.parseInt(id.slice(1), 10);
+		return new RegExp(`\\b${id}\\b`).test(scope) || ranges.some(([from, to]) => n >= from && n <= to);
+	};
+	return q.hardestPhase(briefPlans(brief, cfg).flatMap(p => unticked(p).filter(named).map(phase => ({ text: p.text, phase }))));
+}
+
+/** True when the agent already runs its full share: running labels that embed its name reach the provider cap. */
+export function atRunningCap(agent: string, runningJobs: readonly string[] | undefined, cfg: Config): boolean {
+	const running = (runningJobs ?? []).filter(l => l.toLowerCase().includes(agent.toLowerCase())).length;
+	return running >= cfg.ledger.max_running_per_provider;
 }
 
 // Plans an implementer brief may run on; returns [reason, null] or [null, plan files].
@@ -134,6 +164,15 @@ function priorityIdle(p: Plan, dependencies: q.QueueDependencies, paths?: Pick<q
 	return p.status === "open" && !p.waiting && !(paths ? q.awaitingMerge(p, paths) : false) && !p.errors.length && unticked(p).length > 0;
 }
 
+/** The plans, in index order, a subagent could start on now: idle, unstaffed and without an open MR in a fresh cache. */
+export function readyPlans(plans: Plan[], dependencies: q.QueueDependencies, staffed: string[], now: number, cfg?: Config): Plan[] {
+	const cache = cfg ? readMrCache(cfg.paths) : { at: 0, repos: {} };
+	const fresh = cfg ? now - cache.at < cfg.review.mr_cache_minutes * 60 : false;
+	return plans.filter(p =>
+		priorityIdle(p, dependencies, cfg?.paths) && !staffed.includes(p.file)
+		&& !(fresh && p.branch && (cache.repos[p.repo] ?? []).some(mr => mr.branch === p.branch)));
+}
+
 /**
  * Pure priority gate: for the brief's named plans, any named plan with an open `Waits on:`
  * prerequisite in the active index is refused immediately (even in a batch, when the parent is
@@ -176,12 +215,7 @@ export function priorityProblem(plans: Plan[], named: string[], staffed: string[
 		if (plan && why) skipLines[plan] = why;
 	}
 	const skips: PrioritySkip[] = [];
-	const cache = cfg ? readMrCache(cfg.paths) : { at: 0, repos: {} };
-	const fresh = cfg ? now - cache.at < cfg.review.mr_cache_minutes * 60 : false;
-	for (let i = 0; i < higher.length; i++) {
-		const p = higher[i]!;
-		if (!priorityIdle(p, dependencies, cfg?.paths) || staffed.includes(p.file)) continue;
-		if (fresh && p.branch && (cache.repos[p.repo] ?? []).some(mr => mr.branch === p.branch)) continue;
+	for (const p of readyPlans(higher, dependencies, staffed, now, cfg)) {
 		const why = skipLines[p.file];
 		// Tier full (20261025_1940 P2): Main's own >= 4-word reason is proof enough; every other
 		// tier refuses it exactly as before — only the owner's recorded words let a skip through.
@@ -195,7 +229,7 @@ export function priorityProblem(plans: Plan[], named: string[], staffed: string[
 			skips.push({ plan: p.file, why });
 			continue;
 		}
-		return { problem: `higher plan ${p.file} (rank ${i + 1}) is idle; a skip needs the owner's words (Priority skip: ${p.file} — owner: "<quote>") or a "Waits on: ${p.file}" line in that plan` };
+		return { problem: `higher plan ${p.file} (rank ${dependencies.rank.get(p.file)}) is idle; a skip needs the owner's words (Priority skip: ${p.file} — owner: "<quote>") or a "Waits on: ${p.file}" line in that plan` };
 	}
 	return skips.length ? { skips } : null;
 }
@@ -215,22 +249,53 @@ function priorityGate(named: string[], runningJobs: string[] | undefined, brief:
  * Free comes from the pin's provider and provider-out.jsonl (absence of a record is free);
  * "under its cap" counts the caller's running jobs whose label embeds the higher agent's name —
  * a caller without job info counts 0, erring toward the owner's order, which Pick note unlocks.
+ * With `quota.routing_enabled` and a known phase difficulty, `agentsForWork` gives the order.
  */
 export function preferProblem(agent: string, brief: string, runningJobs: readonly string[] | undefined, cfg: Config): string | null {
 	const prefer = cfg.ledger.prefer;
 	if (!prefer.length) return null;
+	if (/\bPick note:/i.test(brief)) return null;
+	const work = briefDifficulty(brief, cfg);
+	if (work.difficulty !== null) return routedPickProblem(agent, work.difficulty, runningJobs, cfg);
 	const mine = prefer.indexOf(agent);
 	if (mine <= 0) return null; // the first pick, or an agent the order does not name
-	if (/\bPick note:/i.test(brief)) return null;
 	for (let j = 0; j < mine; j++) {
 		const higher = prefer[j]!;
 		const provider = agentProvider(cfg, higher);
 		if (provider === null || outUntil(cfg, provider) !== null) continue; // unknown or out
-		const running = (runningJobs ?? []).filter(l => l.toLowerCase().includes(higher.toLowerCase())).length;
-		if (running >= cfg.ledger.max_running_per_provider) continue; // the higher pick is at its provider cap
-		return `${higher} is ahead of ${agent} in ledger.prefer and free (under its provider cap) — spawn ${higher}, or add "Pick note: <why>" to the brief.`;
+		if (atRunningCap(higher, runningJobs, cfg)) continue; // the higher pick is at its provider cap
+		const skipped = work.why ? ` (quota routing not used: ${work.why})` : "";
+		return `${higher} is ahead of ${agent} in ledger.prefer and free (under its provider cap) — spawn ${higher}, or add "Pick note: <why>" to the brief.${skipped}`;
 	}
 	return null;
+}
+
+/**
+ * preferProblem for work of known difficulty: the agent must take that difficulty, and no other
+ * `ledger.prefer` agent may stand before it in `agentsForWork`.
+ *
+ * Args:
+ *     agent (string): Agent being spawned
+ *     difficulty (number): Hardest phase of the brief, 1..8
+ *     runningJobs (readonly string[] | undefined): Running labels, for the cap
+ *     cfg (Config): Loaded configuration
+ *
+ * Returns:
+ *     string | null: Refusal reason, or null when the pick is fine
+ */
+function routedPickProblem(agent: string, difficulty: number, runningJobs: readonly string[] | undefined, cfg: Config): string | null {
+	const role = agentRole(cfg, agent);
+	const order = agentsForWork(cfg, role, difficulty, nowSec(), a => a === agent || !atRunningCap(a, runningJobs, cfg));
+	const override = 'add "Pick note: <why>" to the brief.';
+	if (!takesDifficulty(cfg, agent, difficulty)) {
+		return order.length > 0
+			? `${agent} does not take difficulty ${difficulty} work — spawn ${order[0]}, or ${override}`
+			: `${agent} does not take difficulty ${difficulty} work and no free ${role} does — wait, or ${override}`;
+	}
+	const prefer = cfg.ledger.prefer;
+	const first = order.find(a => a === agent || (prefer.includes(a) && agentProvider(cfg, a) !== null));
+	if (!prefer.includes(agent) || !order.includes(agent) || first === undefined || first === agent) return null;
+	return `${first} is ahead of ${agent} for difficulty ${difficulty} work (ledger.prefer, ordered by quota left) and free — spawn ${first}, or ${override}`;
 }
 
 /**
@@ -243,24 +308,40 @@ export function preferProblem(agent: string, brief: string, runningJobs: readonl
  *     brief (string): Task brief text
  *     cfg (Config): Loaded configuration
  *     now (number): Current unix epoch seconds
+ *     runningJobs (readonly string[]): Running labels; quota routing leaves capped agents out
  *
  * Returns:
  *     string | null: Refusal reason, or null when allowed or overridden
  */
-export function providerOutProblem(agent: string, brief: string, cfg: Config, now: number = nowSec()): string | null {
+export function providerOutProblem(agent: string, brief: string, cfg: Config, now: number = nowSec(), runningJobs?: readonly string[]): string | null {
 	if (/\bPick note:/i.test(brief)) return null;
 	const provider = agentProvider(cfg, agent);
 	if (provider === null) return null;
 	const until = outUntil(cfg, provider, now);
 	if (until === null) return null;
 	const role = agentRole(cfg, agent);
-	const alts = reachableAgentsForRole(cfg, role, now).filter(a => a !== agent);
+	const { difficulty } = briefDifficulty(brief, cfg);
+	const alts = agentsForWork(cfg, role, difficulty, now, a => !atRunningCap(a, runningJobs, cfg)).filter(a => a !== agent);
 	const when = strftime(until, "%Y-%m-%d %H:%M");
 	const altText =
 		alts.length > 0
 			? ` — spawn ${alts.join(" or ")} (${role}) instead, or add "Pick note: <why>" to override.`
-			: ` — add "Pick note: <why>" to override.`;
-	return `provider ${provider} is out until ${when} (local)${altText}`;
+			: `${difficulty === null ? "" : ` — no free ${role} takes difficulty ${difficulty} work`} — add "Pick note: <why>" to override.`;
+	let fallbackText = "";
+	if (alts.length === 0 && cfg.free_fallback.enabled) {
+		const problem = freeFallbackProblem(cfg, now);
+		if (problem === null) {
+			const cache = readFreeCache(cfg);
+			if (freshFreeCache(cache, cfg.free_fallback.provider, now)) {
+				const today = utcDate(now);
+				const models = cache.models.filter(m => m.expiresOn === null || m.expiresOn >= today).slice(0, 3);
+				if (models.length) fallbackText = ` Free models (unranked): ${models.map(m => `${m.id} (expires ${m.expiresOn ?? "none listed"})`).join(", ")} — run neurastream free-models --role ${role} for ranked evidence and manual setup.`;
+			}
+		} else if (outUntil(cfg, cfg.free_fallback.provider, now) !== null) {
+			fallbackText = ` ${problem}.`;
+		}
+	}
+	return `provider ${provider} is out until ${when} (local)${altText}${fallbackText}`;
 }
 
 /** P4 (plan 20261031_1207): `agent-ledger --cap`'s FULL line at spawn time — the agent's provider already runs its full share of live subagents. Counted from the caller's running job labels, the live data preferProblem counts (a caller without job info counts 0). */
@@ -629,7 +710,7 @@ export function spawnProblem(
 		const agent = String(t?.agent ?? "task");
 		const taskLabel = String(t?.name ?? agent);
 		const taskBrief = `${context}\n${String(t?.task ?? "")}`;
-		const out = providerOutProblem(agent, taskBrief, cfg);
+		const out = providerOutProblem(agent, taskBrief, cfg, nowSec(), runningJobs);
 		if (out) problems.push(`${taskLabel}: ${out}`);
 		const pick = preferProblem(agent, taskBrief, runningJobs, cfg);
 		if (pick) problems.push(`${taskLabel}: ${pick}`);
@@ -801,7 +882,7 @@ function checkSpawnRules(e: SpawnEvent, cfg: Config, runner: CommandRunner = def
 	if (inc) problems.push(inc);
 	const claim = providerClaimProblem(e.brief, cfg);
 	if (claim) problems.push(`${e.agent}: ${claim}`);
-	const out = providerOutProblem(e.agent, e.brief, cfg);
+	const out = providerOutProblem(e.agent, e.brief, cfg, nowSec(), e.runningJobs);
 	if (out) problems.push(`${e.agent}: ${out}`);
 	const pick = preferProblem(e.agent, e.brief, e.runningJobs, cfg);
 	if (pick) problems.push(`${e.agent}: ${pick}`);

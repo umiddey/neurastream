@@ -13,11 +13,12 @@ import { log as logGuard } from "./guards.ts";
 import { dailyChecks, readBlocks, readMetricEvents, worseThanMean } from "./metrics.ts";
 import { buildReport } from "./report.ts";
 import { loadavgLine } from "./host.ts";
-import { harnessProviderLines, providersLine, syncHarnessOut, type ProviderStatus } from "./provider-state.ts";
+import { harnessProviderLines, providersLine, quotaLines, syncHarnessOut, type ProviderStatus, type QuotaReport } from "./provider-state.ts";
 import { WIP_EVIDENCE_ENV } from "./main-health.ts";
 import { mrSweep } from "./mr-sweep.ts";
 import { watchHealth } from "./watch.ts";
 import { wipAlerts } from "./wip-alerts.ts";
+import { freeExpiryLine, freeFallbackConfigured, refreshFreeModelsCache } from "./free-models.ts";
 
 function bin(name: string, cfg: Config): string {
 	return join(cfg.paths.home, ".local/bin", name);
@@ -89,6 +90,8 @@ export interface MainStartDeps {
 	source?: RunSource | null;
 	/** The harness's provider report; undefined skips the harness lines and the feed. */
 	providers?: ProviderStatus[] | null;
+	/** Starts the adapters' quota reads; must not reject. Used only together with `providers`. */
+	quota?: () => Promise<QuotaReport[]>;
 	/** Episode builder (P1) for the daily labels update over labels.repos; absent skips that update. */
 	episodesFor?: (cutoff: number) => Episode[];
 	/** Finished task results parsed from Main's session file (the adapter's format knowledge). */
@@ -110,6 +113,8 @@ function runMainStartDetectors(cfg: Config, deps: MainStartDeps): void {
 export async function mainStartText(args: string[], cfg: Config, opts: { inheritStdin: boolean }, deps: MainStartDeps = {}): Promise<string> {
 	const out: string[] = [];
 	const say = (line: string) => out.push(`${line}\n`);
+	// Started first and awaited late: a slow CLI runs beside the other checks.
+	const quota = deps.quota?.();
 	runMainStartDetectors(cfg, deps);
 	// Config notices (legacy keys renamed or removed by loadConfig): one line each, above the sections.
 	for (const n of cfg.notices) say(`notice: ${n}`);
@@ -203,13 +208,18 @@ export async function mainStartText(args: string[], cfg: Config, opts: { inherit
 	// Who is rate-limited comes from live data (plan 20261025_1700 P2): printed from the running
 	// code, not the installed agent-ledger bin, so a stale install cannot hide the state. The
 	// harness feed (plan 20261103_0955 P3) lands first, so a block this start found is already
-	// in that line. No `providers` key means a caller that has not opted in: nothing is recorded.
+	// in that line, and the snapshot is saved first, so the quota lines show this start's numbers.
+	// No `providers` key means a caller that has not opted in: nothing is recorded.
 	if (deps.providers !== undefined) syncHarnessOut(cfg, deps.providers);
+	const harnessLines = deps.providers === undefined ? [] : harnessProviderLines(cfg, deps.providers, nowSec(), await quota);
 	const providers = providersLine(cfg);
 	if (providers) say(providers);
-	if (deps.providers !== undefined) {
-		for (const line of harnessProviderLines(cfg, deps.providers)) say(line);
+	if (cfg.free_fallback.enabled && freeFallbackConfigured(cfg)) {
+		const cache = await refreshFreeModelsCache(cfg); // logs a failed fetch, never throws
+		const line = cache?.provider === cfg.free_fallback.provider ? freeExpiryLine(cache, cfg.free_fallback.warn_days) : null;
+		if (line) say(line);
 	}
+	for (const line of [...quotaLines(cfg), ...harnessLines]) say(line);
 	say("");
 	say("=== main thread");
 	const health = await run(bin("main-health", cfg), [], {

@@ -38,6 +38,12 @@ paths:
 
 harness: omp                                # which adapter (docs/adapter.md) serves runs, traces, launch, install and doctor
 
+free_fallback:
+  enabled: false                           # opt in to free-model suggestions and daily catalog refresh
+  provider: openrouter                     # must appear in ledger.providers or a spawn profile's provider
+  warn_days: 7                             # integer >= 0; UTC days before catalog expiry to warn
+  url: "https://openrouter.ai/api/v1/models" # public HTTPS catalog; no API key is read or sent
+
 score:
   default_repo: ""                 # set your own scoring repo; empty = accept/check require --repo
   default_branch: ""               # no default: pass --branch
@@ -181,6 +187,7 @@ queue:
   auto_close_min: 2
   waiting_check_ttl_sec: 600     # a hold's `still true if` result is reused this long (key: plan mtime, command, HEAD)
   waiting_check_timeout_sec: 60  # one check may run this long; a timeout is "unknown" (card stays, no incident)
+  shares: {}   # main checkout path -> relative weight; queue-check then advises the next repository (advice only, empty = off)
 
 guards:
   sub_warn_calls: 90
@@ -268,6 +275,8 @@ quota:
   accounts: {}
   advisory_enabled: false
   reserves: {}
+  routing_enabled: false
+  scarce_fraction: 0.2
 
 Quota lockouts and the quota advisory are different things. A lockout is provider-out state (`outUntil`): the provider is recorded out until a time and spawns there are refused. The advisory is display-only capacity evidence from harness windows (`QuotaWindow`): for each reachable profile it shows the tightest applicable window after the configured reserve (`reserves` key "account|window", in that window's unit), time to reset, and the evidence source, without inventing a dollar value. Headroom is shown as unknown when observations are stale, absent, incomplete or inconsistent. Neutral defaults: `advisory_enabled: false` and `reserves: {}` (reserve 0), so output and routing are unchanged until configured; the advisory never changes routing even when enabled. The same view is exported as `quotaAdvisories` from `src/core/provider-state.ts` for the project-capacity allocator (5D).
 
@@ -357,6 +366,22 @@ traces:
 
 `ledger.idle_not_live_min` is the idle time, in minutes, after which `agent-ledger --cap` stops counting a RUNNING or WAITING agent as using a provider slot. Such agents are listed on a `NOT LIVE` line; their session has been dead or stalled that long. Default 60.
 
+`queue.shares` (default `{}` = off) gives each repository a relative weight, keyed by its main checkout path. `queue-check` then prints how the helper calls of the last `ledger.default_hours` were divided and which plan is next by share. Two repositories, half each:
+
+```yaml
+queue:
+  shares:
+    ~/projects/app: 1
+    ~/projects/lib: 1
+```
+
+```text
+Shares (24h calls): app 80% of 50%, lib 20% of 50%; other repositories 12, no plan 3
+Next by share: /home/me/projects/lib/docs/plans/a.md (#4, lib)
+```
+
+A run counts whole in the window it starts in; a run that started earlier counts 0. Claude, Codex and AGY runs do not record their plan, so they count under `no plan`. A repository without a ready plan is skipped (`borrowed: …`) until it has one. With no usable history the line says `usage unknown, index order applies`. This is advice only: spawn gates still decide, and a `needs:` line names the higher plan the priority gate would ask about.
+
 `guards.protected` starts empty. Init and adapter install append the paths they own (package bins, notes, blockers, and, for the omp adapter, the pin dir and extension dir). Core does not hardcode those paths.
 
 `guards.sub_max_calls_cap` bounds the per-spawn call budget: a `Call budget: <N>` line in a `task` brief (the task's own text, or the shared `context` of the same call; the task's own line wins) gives that run a hard stop at N calls — warning at N − (`guards.sub_max_calls` − `guards.sub_warn_calls`), floored at 1 — instead of the global warn 90 / stop 100. At the stop only plan Progress reads and edits pass, as at the global limit. The spawn is refused when N is outside 10..`guards.sub_max_calls_cap` or the task has no `name`: the budget is keyed by the task name in `<queue_state>/spawn-budgets.json` (next to `spawns.json`), and the ledger flags a still-running sub `OVER-BUDGET` past its own N. A task without the line keeps the global values.
@@ -364,6 +389,10 @@ traces:
 `spawn.cache_window_min` (default `5`, integer minutes; `0` = refuse every measurable resume) and `spawn.cache_window_by_provider` (default `{}`, keyed by provider slug, the provider half of a run's model pin) set how long a helper may sit idle before Main's resume paths refuse it. Past the window, an `agent://<id>` write, a shell send into the helper's recorded pane (an entry of `spawn.pane_send_commands`, default the four herdr pane-text verbs), and a session resume launch (an entry of `spawn.resume_commands`, default the five `omp` `-r/--resume/--restore/-c/--continue` launches, refused at any idle) are each refused once with the fresh-spawn path: `neurastream spawn --agent <profile> --brief-file <handoff.md>` with a short done/found/next handoff. A fresh send re-stamps the recorded pane, so chained contacts stay allowed. Fresh spawns are never gated, Main's own pane is never gated, and a target with no measurable anchor (no run, no recorded pane) stays allowed.
 
 Bounded recovery (`spawn.recovery_enabled`, default `false`): with it off, an eligible wake is advice only — Main reads the failed helper and decides by hand. With it on, Main retries by re-running the original spawn (same agent/name/brief) with `--recover-root RUNSTART` added (the root run's `start` from the wake text). The spawn path rechecks eligibility (terminal failure row, live claim held by the owning Main, intact brief hash, clean worktree at the root revision), reserves at most one replacement under the run-log lock before dispatch — the attempt is charged even if the launch then fails, and the configured harness fallback runs once inside that reservation — and records the trigger, attempt and linked replacement run without brief text. To disable, set `spawn.recovery_enabled: false`; spent reservations stay spent. Ambiguous ownership, exhausted attempts and CI-shaped failures open one fingerprinted incident each (`bounded-recovery-ambiguous`, `bounded-recovery-exhausted`, `bounded-recovery-ci`, fingerprint `bounded-recovery:KIND:AGENT@ROOTSTART`): repeats only bump its count; handle it like any incident (plan/dismiss on the incidents page). A recovery counts as successful only when the replacement run row ends `exit 0` and `final`.
+
+Quota shares: main-start, `agent-ledger --cap` and the session-start hook print `quota left:` lines for the providers of your configured agents, e.g. `quota left: zai — 5h 20% scarce, resets 14:00 (acct-1a2b3c4d, *, omp usage, 1m old)`. The numbers are read once at main-start: OMP's saved usage history, the newest Codex session event, and `agy usage --json`. They are valid for 5 minutes and are never estimated; a pay-per-token provider, a missing source or an old number is `unknown`. `quota.scarce_fraction` (default `0.2`) sets the share at or below which a window is marked `scarce`; it is a label and does not change the order.
+
+Quota routing (`quota.routing_enabled`, default `false`) orders spawns by phase difficulty and quota left. The same order serves the spawn refusals, `agent-score gate --plan <plan.md> --phase P2` and the one automatic failover. Three optional `spawn.profiles.<name>` keys steer it: `min_difficulty` and `max_difficulty` (integers 1..8, default 1 and 8) limit the work an agent takes, and `quota_account` names the account the agent bills to when the harness cannot prove it. Difficulty 1-3: agents with a known quota share go most-left first, and agents with unknown quota keep their place. Difficulty 4-8: the `ledger.prefer` order. Several phases count as the hardest one; a phase without `difficulty:` keeps the old order and the message says why. `Pick note: <why>` in the brief overrides the pick. Example: with `max_difficulty: 3` on `glm`, a P2 with `difficulty: 5` is refused for `glm` and the refusal names the next agent.
 
 `spawn.profiles` (default `{}`) maps each helper name (from `review.agents` or `ledger.prefer`) to its own `harness`, `fallback_harness`, `runner`, `model`, `provider`, `role` (`implementer`, `planner`, or `reviewer`), and optional `direction`, `start_timeout_ms`, `timeout_ms`, `args`, `env`. Any spawnable name without a profile silently falls back to `spawn.default_runner` and the active default harness (`neurastream doctor` warns for unprofiled names). Example:
 
@@ -410,6 +439,16 @@ Doctor and `queue-check` fail when no `review.agents` entry is in `## Allowed` o
 `traces.efficiency` feeds `src/core/trace-efficiency.ts`, the waste counters behind `neurastream traces efficiency` and the board's waste columns. A call is wasted under the first rule that matches, at most once: `repeat-read` — a read-tool call with the same arguments JSON as an earlier one and no write-tool call between them, the `repeat_read_min`-th and later count; `repeat-fail` — a shell command repeated after an earlier result flagged it as an error, with no write-tool call between, every repeat counts; `failed-edit` — a write-tool call whose result is an error; `guard-repeat` — a toolResult text starting with a `guard_prefixes` entry whose first line repeats an earlier block's first line, every repeat counts; `poll` — shell commands matching `poll_pattern` in an unbroken run of consecutive calls, every one after the first counts. The read and fail chains reset on any write-tool call (a rerun after a change is not a blind repeat); the read tool names, shell tool names and write tool names come from the `guards` section.
 
 `traces.briefs` feeds `src/core/trace-briefs.ts`, the brief-quality report behind `neurastream traces briefs [--since N m|h|d] [--json] [--report]` (default window 30d). Each spawn a Main run made is one row: a `task` call whose result says `Spawned` (a refused spawn sent nothing). The row carries the brief's features: `chars`, `fileLines` (a `path:line` location), `verify`, `phase` and `plan` (the three patterns above), `budget` (a `Call budget:` line) and `acceptance` (non-empty lines under Acceptance headings). Each row joins to its agent's waste from `traces.efficiency` and to whether a score event of type accept, validate or diagnose named the agent. The report compares briefs with and without each feature and buckets them by `char_buckets`; a mean shows only with at least `min_n` rows on that side. `--json` carries these features and lengths, never the brief text.
+
+## Free-model fallback
+
+Enable with `neurastream config set free_fallback.enabled true`, then run `neurastream free-models [--refresh] [--role implementer|planner|reviewer]` (default role: implementer). The provider must be configured in `ledger.providers` or a spawn profile. Disabled, unconfigured, or recorded-out providers do not fetch; an out provider blocks free calls too.
+
+Only exact string `"0"` prompt and completion prices, tool support, and an explicit null or valid, non-expired expiration date qualify. The CLI uses a cache younger than 48 hours unless `--refresh` is given. Fetch failure uses a fresh cache or exits 1 if none is available. Cache state is `free-models.json` under `paths.queue_state`.
+
+Ranking uses the score board window: accepted work is **proven**, local runs/tokens without accepted work are **tried**, and no history is **unproven**. Only the top proven candidate is suggested, ordered by points/hour, survival, first-pass rate, then tokens—not points/dollar. Planner suggestions use planner scores; implementer and reviewer suggestions use worker scores. Provider-prefixed history matches only the configured provider.
+
+Setup is manual: the CLI prints quoted allow-list and spawn-profile commands, refuses a conflicting slug, and leaves pin creation to the operator or harness install. It never changes the allow-list, config, or pins. The synchronous spawn guard, only when no same-role agent is reachable, lists at most three **unranked** cached alternatives when the fallback provider is free with a fresh (48-hour) cache, or says an out fallback blocks free models; it never fetches. Main-start refreshes at most once per UTC day after a successful fetch and prints one expiry warning beside provider status for models expiring within `warn_days` or expired since fetch, including the catalog's fetched date. Failed daily refreshes are logged and preserve the old cache for expiry warnings.
 
 ## omp overlay (adapter install, not core)
 

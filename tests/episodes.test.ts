@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Run, RunSource } from "../src/core/adapter.ts";
-import { buildEpisodes } from "../src/core/episodes.ts";
+import { buildEpisodes, prepareReplayRecovery, replayRecovery } from "../src/core/episodes.ts";
+import type { RecoveryReservation } from "../src/core/recovery.ts";
 import { attributeCosts } from "../src/core/results.ts";
 import { labelEpisodes } from "../src/core/labels.ts";
 import { runLabels } from "../src/cli/labels.ts";
@@ -18,6 +19,42 @@ function run(id: string, status: Run["status"] = "done"): Run {
 function source(...rows: Run[]): RunSource {
 	return { listRuns: since => rows.filter(row => (row.startedAt ?? 0) >= since), mainSession: () => null };
 }
+
+test("overnight recovery uses exact cohorts, dated acceptance and as-of boundaries, never exit/final", () => {
+	const plan = "/product/docs/plans/20261213_0405_work.md";
+	const root = { ...run("root", "died"), launchStart: 10, plan, phase: "P1" };
+	const replacement = { ...run("reuse"), launchStart: 100, plan, phase: "P1", lastWriteAt: 250, endedAt: 250 };
+	const reused = { ...replacement, launchStart: 20 };
+	const reservation: RecoveryReservation = { key: "root@10", agent: "root", rootRun: 10, plan, phase: "P1", claimMain: "main", revision: "abc",
+		remainingCalls: 10, remainingMs: 1000, attempts: 1, state: "dispatched", replacementName: "reuse", replacementRun: 100, createdAt: 50, updatedAt: 100 };
+	const rows = [{ agent: "root", start: 10, plan, phase: "P1" },
+		{ agent: "reuse", start: 100, plan, phase: "P1", recoveryRoot: 10, end: 250, exit: 0, final: true }];
+	const accept = { type: "accept", agent: "reuse", launchStart: 100, plan, phase: "P1", ts: 300, commits: ["abc"] };
+	const initialFailure = { type: "failure", agent: "root", launchStart: 10, plan, phase: "P1", ts: 50 };
+	const prep = prepareReplayRecovery([root, replacement, reused], [initialFailure, accept, { ...accept }], [reservation], rows);
+	expect(replayRecovery(prep, { from: 0, to: 200 })).toMatchObject({ cohort: 1, pending: 1, accepted: 0, rate: null });
+	expect(replayRecovery(prep, { from: 0, to: 300 })).toMatchObject({ cohort: 1, unknown: 1, accepted: 0 });
+	expect(replayRecovery(prep, { from: 0, to: 400 })).toMatchObject({ cohort: 1, accepted: 1, failed: 0, rate: 1 });
+	expect(replayRecovery(prep, { from: 200, to: 400 }).cohort).toBe(0);
+	for (const events of [[], [{ ...accept, commits: [] }], [{ ...accept, launchStart: 20 }], [{ ...accept, plan: "/other/docs/plans/20261213_0405_work.md" }]]) {
+		expect(replayRecovery(prepareReplayRecovery([root, replacement, reused], events, [reservation], rows), { from: 0, to: 400 }).accepted).toBe(0);
+	}
+	expect(replayRecovery(prepareReplayRecovery([root, replacement], [{ ...accept, type: "validate", commits: [] }], [reservation], rows), { from: 0, to: 400 }).accepted).toBe(1);
+	expect(replayRecovery(prepareReplayRecovery([root, replacement], [], [reservation], [{ ...rows[1], exit: 1 }]), { from: 0, to: 400 })).toMatchObject({ failed: 1, rate: 0 });
+	const exhausted = { ...reservation, state: "exhausted" as const, updatedAt: 350 };
+	expect(replayRecovery(prepareReplayRecovery([root, replacement], [], [exhausted], rows), { from: 0, to: 400 }).unknown).toBe(1);
+	expect(replayRecovery(prepareReplayRecovery([root, replacement], [{ type: "exhausted", agent: "root", launchStart: 10, plan, phase: "P1", ts: 350 }], [exhausted], rows), { from: 0, to: 400 }).failed).toBe(1);
+});
+
+test("recovery timestamps alone cannot join two roots, nor multiply a duplicate launch", () => {
+	const plan = "/product/docs/plans/a.md";
+	const rows = [{ agent: "a", start: 10, plan }, { agent: "b", start: 10, plan },
+		{ agent: "replacement", start: 20, recoveryRoot: 10, plan }];
+	const prep = prepareReplayRecovery([], [], [], rows);
+	expect(replayRecovery(prep, { from: 0, to: 100 })).toMatchObject({ cohort: 1, unknown: 1, rate: null });
+	const exact = prepareReplayRecovery([], [], [], [rows[0]!, rows[2]!, rows[2]!]);
+	expect(replayRecovery(exact, { from: 0, to: 100 }).cohort).toBe(1);
+});
 
 test("episode builder requests only subs but keeps all-history ambiguity evidence", () => {
 	const calls: unknown[][] = [];

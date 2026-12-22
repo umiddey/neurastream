@@ -9,7 +9,7 @@ import { formatG, pyFixed, pyPercent0 } from "./pyfmt.ts";
 import { PyFloat, pyDumps } from "./pyjson.ts";
 import { gitRaw } from "./proc.ts";
 import { flippedEpisodes } from "./labels.ts";
-import { parsePlan, planRepo } from "./queue/lib.ts";
+import { hardestPhase, parsePlan, phaseLineDifficulty, planRepo, type WorkDifficulty } from "./queue/lib.ts";
 import { plannerRolePlan, readPlannerSpawns, spawnNames } from "./guards/planner.ts";
 import { REVIEW_LINE } from "./guards/review.ts";
 import { archivedPlans } from "./queue-finished.ts";
@@ -33,7 +33,7 @@ function needOpt(args: string[], name: string): string {
 	return args[i + 1]!;
 }
 
-import { agentRole, outUntil, pinModel, providerOfModel } from "./provider-state.ts";
+import { agentProvider, agentRole, agentsForWork, outUntil, pinModel, providerOfModel } from "./provider-state.ts";
 
 function eventsPath(cfg: Config): string {
 	return join(cfg.paths.score_state, "events.jsonl");
@@ -108,14 +108,18 @@ function phaseDifficulty(plan: string, phase: string): number | null {
 		exitText(`plan not found: ${plan}`);
 		throw new Error("stop");
 	}
-	const re = new RegExp(`^- \\[[ xX]\\] ${phase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
-	for (const line of readFileSync(plan, "utf8").split("\n")) {
-		if (!re.test(line)) continue;
-		const m = line.match(/difficulty:\s*(\d+)/);
-		return m ? Number(m[1]) : null;
-	}
+	const difficulty = phaseLineDifficulty(readFileSync(plan, "utf8"), phase);
+	if (difficulty !== undefined) return difficulty;
 	exitText(`phase ${phase} not found in ${plan}`);
 	throw new Error("stop");
+}
+
+/** Difficulty for `gate --plan <file> --phase P2[,P3]`; unknown with the reason when either is missing. */
+function gateDifficulty(plan: string | undefined, phase: string | undefined): WorkDifficulty {
+	if (plan === undefined || phase === undefined) return { difficulty: null, why: "give --plan and --phase" };
+	if (!existsSync(plan)) return { difficulty: null, why: `plan not found: ${plan}` };
+	const text = readFileSync(plan, "utf8");
+	return hardestPhase(phase.split(",").map(p => ({ text, phase: p.trim() })));
 }
 
 /** True when the plan's phase line exists and is ticked `- [x]`/`- [X]` (ticking = reviewed by Main). */
@@ -176,7 +180,7 @@ function weightFor(args: string[], plan: string, phase: string, cfg: Config, fal
 	throw new Error("stop");
 }
 
-interface Row {
+export interface Row {
 	model: string;
 	runs: number;
 	done: number;
@@ -633,6 +637,11 @@ function table(days: number, cfg: Config, source: RunSource): {
 		return out;
 	};
 	return { rows: finalize(rows), plannerRows: finalize(plannerRows), byAgent, plannerAgents };
+}
+
+/** Board-window evidence, keeping planner points separate from worker points. */
+export function scoreRows(cfg: Config, source: RunSource, role: "worker" | "planner"): Row[] {
+	return table(cfg.score.board_days, cfg, source)[role === "planner" ? "plannerRows" : "rows"];
 }
 
 /** Ranked worker models (best first) from the same table the gate reads; models with no accepted work drop out. For the worker-intervention handoff (P3): the score check behind the pick. */
@@ -1207,10 +1216,9 @@ export function agentScore(args: string[], cfg: Config, source: RunSource, trace
 			return 0;
 		}
 		if (cmd === "gate") {
-			const roleIdx = rest.indexOf("--role");
-			const role = roleIdx >= 0 ? rest[roleIdx + 1] : undefined;
-			const pos = roleIdx >= 0 ? [...rest.slice(0, roleIdx), ...rest.slice(roleIdx + 2)] : rest;
-			const who = pos[0] ?? "";
+			const flag = /^--(role|plan|phase)$/;
+			const role = rest.includes("--role") ? rest[rest.indexOf("--role") + 1] : undefined;
+			const who = rest.find((a, i) => !flag.test(a) && !flag.test(rest[i - 1] ?? "")) ?? "";
 			const { rows, plannerRows, byAgent, plannerAgents } = table(cfg.score.gate_days, cfg, source);
 			const target = byAgent.get(who)?.model ?? cfg.spawn.profiles[who]?.model ?? pinModel(cfg, who) ?? who;
 			const matches = (m: string): boolean => m.includes(target) || target.includes(m);
@@ -1232,6 +1240,21 @@ export function agentScore(args: string[], cfg: Config, source: RunSource, trace
 				else printText(`gate: ${ranked[mine]} ranks #1${suffix}`);
 			};
 			if (cfg.ledger.prefer.length) {
+				if (cfg.quota.routing_enabled) {
+					const work = gateDifficulty(opt(rest, "--plan"), opt(rest, "--phase"));
+					if (work.difficulty !== null) {
+						const workRole = plannerMode ? "planner" : agentRole(cfg, who);
+						const first = agentsForWork(cfg, workRole, work.difficulty)
+							.find(a => cfg.ledger.prefer.includes(a) && agentProvider(cfg, a) !== null);
+						if (first === undefined) printText(`gate: no free ${workRole} in prefer takes difficulty ${work.difficulty} work`);
+						else {
+							const mine = first === who || target.toLowerCase().includes(first.toLowerCase());
+							printText(`gate: ${first} is first for difficulty ${work.difficulty} work → use it${mine ? "" : ` (not ${target})`}`);
+						}
+						return 0;
+					}
+					printText(`gate: quota routing not used (${work.why})`);
+				}
 				// The owner's pick order outranks the score (plan 20261025_1700 P3, owner 2026-10-27:
 				// paid haiku spawned over free glm five times). A higher prefer agent with a free
 				// provider — known from its pin, accepted work or not — is named instead of the

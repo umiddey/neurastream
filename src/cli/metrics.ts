@@ -2,10 +2,16 @@
 // metrics.jsonl (see src/core/metrics.ts). Each record* function takes the config and the
 // clock as arguments so tests run against a temp home.
 
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ConfigError, loadConfig, type Config } from "../core/config.ts";
-import { appendMetric, isCharge, readMetricEvents, spendEconomics, type Window, type SpendEconomics } from "../core/metrics.ts";
+import { appendMetric, isCharge, readMetricEvents, replayRequest, replaySpans, replayPartition, replayMeasurements, measuredAttention, prepareReplayAttention, replayAttention, replayAlerts, replayComparison, spendEconomics, type ReplayCoverage, type ReplayMetric, type ReplayDeltas, type Window, type SpendEconomics } from "../core/metrics.ts";
+import { efficiencyRules } from "../core/trace-efficiency.ts";
+import { readIncidents, readOwnerAnswers, readOwnerMessages } from "../core/incidents.ts";
+import { readRecoveryReservations } from "../core/recovery.ts";
+import { readRunRows } from "../core/oc-run.ts";
+import { readLabelHistory } from "../core/labels.ts";
+import { prepareReplayRecovery, replayRecovery } from "../core/episodes.ts";
 import { recordCiMr } from "../core/ci.ts";
 import { nowSec } from "../core/clock.ts";
 import type { RunSource, TraceEvent, TraceRun, TraceSource } from "../core/adapter.ts";
@@ -14,18 +20,18 @@ import { providerFindings } from "../core/trace-provider.ts";
 import { bloatRules } from "../core/trace-bloat.ts";
 import { getAdapter } from "../adapters/index.ts";
 import { readEvents } from "../core/agent-score.ts";
-import { collectActivity, compareActivity, featuresReport, gatherTags, incompleteReasons, loadPlans, prepareLedger, releasesReport, type FeaturesReport, type ReleasesReport } from "../core/results.ts";
+import { collectActivity, compareActivity, featuresReport, gatherTags, incompleteReasons, loadPlans, prepareLedger, prepareReplayResults, releasesReport, replayResults, type FeaturesReport, type ReleasesReport } from "../core/results.ts";
 import { activePlans, gitTop } from "../core/queue/lib.ts";
 import { recheckHolds, spawnHoldRunner, staleHoldLines, type HoldRunner } from "../core/waiting-check.ts";
 import { assignDumps, bloatReport } from "./traces.ts";
 import { withHeartbeat } from "../core/heartbeat.ts";
-import { readIncidents } from "../core/incidents.ts";
 
 export const METRICS_USAGE = [
 	"usage: neurastream metrics ci <repo-dir> <mr-id>",
 	'       neurastream metrics false-alarm <log-ts> --why "<text>"',
 	'       neurastream metrics rule "<text>" --approved|--rejected',
 	"       neurastream metrics report [--days N]",
+	"       neurastream metrics report --from <ISO-offset> --to <ISO-offset> [--compare <from>,<to>]... [--attention <file>] [--json]",
 	"       neurastream metrics charge --id <id> --account <account> --amount <number> --currency <ISO> --source <evidence> [--fixed --from <epoch> --to <epoch>]",
 	"       neurastream metrics features [--days N] [--json]",
 	"       neurastream metrics releases [--days N] [--json]",
@@ -150,8 +156,105 @@ export function recordCharge(cfg: Config, args: string[], now: number): number {
 	return 0;
 }
 
+/** Report coverage and its null reason use the same contract for text and JSON. */
+function replayCoverage(basis: string, complete: boolean, reason: string): ReplayCoverage {
+	return { basis, complete, reason: complete ? null : reason };
+}
+
+/** Explicit replay bypasses notes, heartbeat, and every legacy ancillary scan. */
+function replayCmd(cfg: Config, source: RunSource, args: string[]): number {
+	try {
+		const request = replayRequest(args);
+		const measurements = replayMeasurements(request.attention ? JSON.parse(readFileSync(request.attention, "utf8")) : [], request.windows);
+		const adapter = getAdapter(cfg), root = cfg.adapter?.sessions ?? "";
+		const traces = adapter.traceSource(root);
+		const events = readMetricEvents(cfg), incidents = readIncidents(cfg), scores = readEvents(cfg);
+		const runs = source.listRuns(0), plans = loadPlans(cfg);
+		const spans = replaySpans(adapter.traceRuns(root).flatMap(r => traces.events(r.runId)), events, incidents, efficiencyRules(cfg));
+		const results = prepareReplayResults(runs, plans, scores, incidents, gitTop(import.meta.dir)?.repo ?? null, readLabelHistory(cfg.paths.score_state));
+		const recovery = prepareReplayRecovery(results.runs, scores, Object.values(readRecoveryReservations(cfg)), readRunRows(cfg));
+		const attention = prepareReplayAttention(results.runs, readOwnerMessages(cfg.paths), readOwnerAnswers(cfg.paths));
+		const patterns = cfg.metrics.correction_patterns.map(p => new RegExp(p, "i"));
+		const metrics: Record<string, ReplayMetric>[] = [];
+		const report = request.windows.map(w => {
+			const outcomes = replayResults(results, w), seconds = replayPartition(w, spans);
+			const recovered = replayRecovery(recovery, w);
+			const measured = measuredAttention(measurements.get(JSON.stringify(w)), outcomes.closures);
+			const proxies = replayAttention(attention, w, patterns);
+			const history = outcomes.historyFrom !== null && outcomes.historyFrom <= w.from;
+			const coverage = {
+				duration: replayCoverage("successful paired tool spans / recorded stalls / quota waits / historical readiness", seconds.unknown === 0,
+					"uncovered duration; activity is a proxy and stalls are lower bounds"),
+				closure: replayCoverage("local default-reachable archive plus accepted commits", results.closures.length > 0 && outcomes.unknownClosures === 0,
+					"missing or unverified local closure history"),
+				cost: replayCoverage("3B launch-entry / Main hour buckets; USD", history && outcomes.costs.missingPrices === 0 && outcomes.costs.undated === 0 && outcomes.unknownBeginnings === 0,
+					"incomplete retained history, pricing, or undated costs"),
+				recovery: replayCoverage("exact root cohort / dated replacement judgment", history && recovered.unknown === 0 && recovered.pending === 0,
+					"pending, unknown, or incomplete recovery cohort"),
+				attention: replayCoverage("measured intervention plus morning review", measured.interventionsComplete && measured.reviewComplete,
+					"missing or incomplete measured attention"),
+				proxies: replayCoverage(proxies.basis, false, proxies.coverage),
+				alerts: replayCoverage("retained deferred / confirmed sent / incident groups", false, "retained notification history only; completeness unknown"),
+			};
+			metrics.push({
+				activitySeconds: { value: seconds.activity, coverage: coverage.duration },
+				stallSeconds: { value: seconds.stall, coverage: replayCoverage("recorded stall intervals", false, "recorded stall duration is a lower bound") },
+				waitSeconds: { value: seconds.wait, coverage: coverage.duration },
+				unknownSeconds: { value: seconds.unknown, coverage: coverage.duration },
+				closures: { value: outcomes.closures, coverage: coverage.closure },
+				spend: { value: outcomes.costs.spend, coverage: coverage.cost },
+				recoveryRate: { value: recovered.rate, coverage: coverage.recovery },
+				ownerHours: { value: measured.hours, coverage: coverage.attention },
+				closuresPerOwnerHour: { value: measured.closuresPerOwnerHour,
+					coverage: coverage.closure.complete ? coverage.attention : coverage.closure },
+				ownerMessages: { value: proxies.users, coverage: coverage.proxies },
+			});
+			return {
+				from: new Date(w.from * 1000).toISOString(), to: new Date(w.to * 1000).toISOString(),
+				seconds, activityBasis: "successful timed tool spans (proxy)",
+				readiness: "unavailable: no historical queue snapshots",
+				stallEvidence: { attempts: new Set(incidents.filter(i => i.kind === "worker-stall" &&
+					i.fingerprint.startsWith("watch:worker-stall:") && i.ts < w.to && i.lastSeen >= w.from).map(i => i.fingerprint)).size, lowerBound: true },
+				outcomes: { ...outcomes, costs: { ...outcomes.costs, byPlan: [...outcomes.costs.byPlan.entries()].toSorted(([a], [b]) => a.localeCompare(b)) } },
+				recovery: recovered, attention: measured, proxies, alerts: replayAlerts(events, incidents, w), coverage,
+				comparison: null as { direction: string; metrics: ReplayDeltas } | null,
+			};
+		});
+		for (let i = 1; i < report.length; i++) report[i]!.comparison = {
+			direction: "primary minus this window", metrics: replayComparison(metrics[0]!, metrics[i]!),
+		};
+		console.log(request.json ? JSON.stringify(report, null, 2) : report.map(r => [
+			`${r.from} to ${r.to} (UTC; half-open)`,
+			`Seconds: ${JSON.stringify(r.seconds)}`,
+			`${r.activityBasis}; ${r.readiness}`,
+			`Stalls (lower bound): ${JSON.stringify(r.stallEvidence)}`,
+			`Verified closes (not forge merges): ${r.outcomes.closures}; validations: ${r.outcomes.validations}; unknown closures: ${r.outcomes.unknownClosures}`,
+			`Closure unknown reasons: ${JSON.stringify(r.outcomes.closureUnknownReasons)}`,
+			`Regressions: ${r.outcomes.regressions}; ambiguous: ${r.outcomes.ambiguousRegressions}`,
+			`Costs (USD, launch-entry/hour allocation): ${JSON.stringify(r.outcomes.costs)}`,
+			`Attempt costs: ${JSON.stringify(r.outcomes.outcomeCosts)}; failed-attempt cost: ${r.outcomes.failedAttemptCost}`,
+			`History from: ${r.outcomes.historyFrom === null ? "unknown" : new Date(r.outcomes.historyFrom * 1000).toISOString()}; unknown beginnings: ${r.outcomes.unknownBeginnings}`,
+			`Recovery cohort: ${JSON.stringify(r.recovery)}`,
+			`Measured owner attention: ${JSON.stringify(r.attention)}`,
+			`Attention proxies (lower bound): ${JSON.stringify(r.proxies)}`,
+			`Notifications (not interventions): ${JSON.stringify(r.alerts)}`,
+			`Evidence coverage: ${JSON.stringify(r.coverage)}`,
+			...(r.comparison ? [`Comparison (${r.comparison.direction}): ${JSON.stringify(r.comparison.metrics)}`] : []),
+		].join("\n")).join("\n\n"));
+		return 0;
+	} catch (err) {
+		console.error(err instanceof Error ? err.message : String(err));
+		return 2;
+	}
+}
+
+function explicitReplay(args: string[]): boolean {
+	return args.some(a => /^--(?:from|to|compare|attention|json)(?:=|$)/.test(a));
+}
+
 /** Writes notes/metrics.md and prints the same report: this window against the previous one. */
 export function reportCmd(cfg: Config, source: RunSource, args: string[], now: number): number {
+	if (explicitReplay(args)) return replayCmd(cfg, source, args);
 	const raw = flagValue(args, "--days");
 	const days = raw === undefined ? cfg.metrics.report_days : Number(raw);
 	if (!Number.isInteger(days) || days < 1) {
@@ -318,7 +421,10 @@ export async function runMetrics(args: string[]): Promise<number> {
 	const now = nowSec();
 	if (sub === "ci") return recordCi(cfg, rest[0] ?? "", rest[1] ?? "", now);
 	if (sub === "charge") return recordCharge(cfg, rest, now);
-	if (sub === "report") return withHeartbeat(cfg, "metrics-report", () => reportCmd(cfg, getAdapter(cfg).runSource(cfg), rest, now));
+	if (sub === "report") {
+		if (explicitReplay(rest)) return reportCmd(cfg, getAdapter(cfg).runSource(cfg), rest, now);
+		return withHeartbeat(cfg, "metrics-report", () => reportCmd(cfg, getAdapter(cfg).runSource(cfg), rest, now));
+	}
 	if (sub === "features") return featuresCmd(cfg, getAdapter(cfg).runSource(cfg), rest, now);
 	if (sub === "releases") return releasesCmd(cfg, getAdapter(cfg).runSource(cfg), rest, now);
 	if (sub === "false-alarm") return recordFalseAlarm(cfg, rest[0] ?? "", flagValue(rest, "--why") ?? "", now);

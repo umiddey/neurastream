@@ -12,7 +12,7 @@ import { TEMPLATE_PATH, configFile, loadConfig } from "../core/config.ts";
 
 const VALID_KEYS = leafKeys(Bun.YAML.parse(readFileSync(TEMPLATE_PATH, "utf8")));
 const SPAWN_PROFILE_KEY_RE =
-	/^spawn\.profiles\.([a-z0-9][a-z0-9_-]*)\.(harness|fallback_harness|runner|model|provider|role|direction|start_timeout_ms|timeout_ms|args)$/;
+	/^spawn\.profiles\.([a-z0-9][a-z0-9_-]*)\.(harness|fallback_harness|runner|model|provider|role|direction|start_timeout_ms|timeout_ms|args|min_difficulty|max_difficulty|quota_account)$/;
 
 /**
  * Checks whether `key` is either a static leaf key in `templates/config.yml` or a valid

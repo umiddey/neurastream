@@ -1,10 +1,13 @@
 // Antigravity (`agy`) harness adapter: subagent launch spec, transcript.jsonl RunSource/TraceSource,
 // sandbox-safe hooks.json installer, and doctor checks.
 
+import { execFile } from "node:child_process";
 import { basename, dirname, join, resolve } from "node:path";
 import type { OwnerTurn, Run, RunSource, TraceEvent, TraceRun, TraceSource, TraceUsage } from "../../core/adapter.ts";
+import { nowSec } from "../../core/clock.ts";
 import type { Config } from "../../core/config.ts";
 import { checkInject, checkStop, checkTool } from "../../core/guards.ts";
+import { percentWindow, type QuotaReport, type QuotaWindow } from "../../core/provider-state.ts";
 import type { SpawnProfile } from "../../core/runner.ts";
 import { asObj } from "../../core/pyjson.ts";
 import {
@@ -43,6 +46,7 @@ import {
 	parseJsonlRecords,
 	postToolHookStatus,
 	readJsonConfigObject,
+	resolveHarnessProvider,
 	runAdapterDoctorCli,
 	runAdapterInstallCli,
 	runHookDoctorChecks,
@@ -669,6 +673,68 @@ export function ensureAgyTrustedWorkspace(cwd: string, cfg: Config): void {
 	});
 }
 
+/** Models each `agy usage` group covers. An unlisted group is dropped: its scope would be a guess. */
+const AGY_GROUP_SCOPES: Record<string, string> = {
+	"Gemini Models": "model:gemini*",
+	"Claude and GPT models": "model:claude*,model:gpt*",
+};
+
+/**
+ * Maps `agy usage --json` output to quota windows; the raw text is not kept.
+ *
+ * Args:
+ *     raw (string): Command output
+ *     observedAt (number): Read time in epoch seconds
+ *
+ * Returns:
+ *     QuotaWindow[]: One window per active limit of a known group; empty on bad output
+ */
+export function agyQuotaWindows(raw: string, observedAt: number): QuotaWindow[] {
+	let groups: unknown;
+	try {
+		groups = asObj(asObj(asObj(JSON.parse(raw))?.command)?.data)?.groups;
+	} catch {
+		return [];
+	}
+	const out: QuotaWindow[] = [];
+	for (const item of Array.isArray(groups) ? groups : []) {
+		const group = asObj(item);
+		const scope = AGY_GROUP_SCOPES[str(group?.name) ?? ""];
+		if (!scope || !Array.isArray(group?.buckets)) continue;
+		for (const entry of group.buckets) {
+			const bucket = asObj(entry);
+			const window = str(bucket?.window);
+			// A disabled limit reports a full share that does not apply.
+			if (!bucket || !window || bucket.disabled === true || !isNum(bucket.remaining_fraction)) continue;
+			out.push(...percentWindow(
+				{ window, account: "agy-login", scope, source: "agy usage", observedAt, harness: "agy" },
+				1 - bucket.remaining_fraction,
+				parseIsoSec(bucket.reset_time),
+			));
+		}
+	}
+	return out;
+}
+
+/**
+ * Asks the `agy` CLI for its login's quota, only when the spawn profiles tie agy to one provider.
+ *
+ * Args:
+ *     cfg (Config): Loaded configuration
+ *     timeoutMs (number): Longest wait before the process is killed
+ *
+ * Returns:
+ *     Promise<QuotaReport | null>: Windows for that provider; null when the CLI is missing, slow or unreadable
+ */
+export async function agyQuota(cfg: Config, timeoutMs = 20_000): Promise<QuotaReport | null> {
+	const provider = resolveHarnessProvider(cfg, { harness: "agy" });
+	if (!provider) return null;
+	const { promise, resolve: done } = Promise.withResolvers<string>();
+	execFile("agy", ["usage", "--json"], { timeout: timeoutMs, killSignal: "SIGKILL", env: process.env }, (err, stdout) => done(err ? "" : stdout));
+	const windows = agyQuotaWindows(await promise, Math.floor(nowSec()));
+	return windows.length ? { provider, windows } : null;
+}
+
 /** Registered Antigravity (`agy`) HarnessAdapter. */
 export const agyAdapter: HarnessAdapter = {
 	...defaultAdapterStubs("agy"),
@@ -690,6 +756,7 @@ export const agyAdapter: HarnessAdapter = {
 	},
 	install: runAgyInstall,
 	doctor: runAgyDoctor,
+	quota: cfg => agyQuota(cfg),
 	reviewHookStatus: (cfg) => postToolHookStatus({ name: "agy", hooksFile: agyHooksFile(cfg.paths.home), postToolCmd: AGY_POST_TOOL_CMD, hasHook: hasAgyHook }),
 	subagentLaunchSpec: (profile: SpawnProfile) =>
 		subagentLaunchSpecFrom("agy", profile, true, skipPermissionsArgs(profile.args)),

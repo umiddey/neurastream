@@ -23,6 +23,12 @@ export class ConfigError extends Error {
 export interface Config {
 	/** Which adapter (src/adapters/index.ts) serves runs, traces, launch, install and doctor. The template ships the only one; a second harness adds its name here (docs/adapter.md). */
 	harness: string;
+	free_fallback: {
+		enabled: boolean;
+		provider: string;
+		warn_days: number;
+		url: string;
+	};
 	/** Cross-harness helper spawn runner settings and per-agent overrides. */
 	spawn: {
 		default_runner: string;
@@ -140,6 +146,8 @@ export interface Config {
 		waiting_check_ttl_sec: number;
 		/** One hold check may run this long; a timeout is "unknown", never "stale". */
 		waiting_check_timeout_sec: number;
+		/** Main checkout path -> relative weight for queue-check's "Next by share" advice; {} = off. */
+		shares: Record<string, number>;
 	};
 	guards: {
 		sub_warn_calls: number;
@@ -336,6 +344,10 @@ export interface Config {
 		nominal_currency: string;
 		advisory_enabled: boolean;
 		reserves: { [key: string]: number };
+		/** Order spawns by phase difficulty and quota left. */
+		routing_enabled: boolean;
+		/** Share left (0..1) at or below which provider output says "scarce". */
+		scarce_fraction: number;
 		accounts: Record<string, { currency: string; fixed_fee: number; periods: { from: number; to: number }[] }>;
 	};
 	/** Chat notify (src/core/notify.ts): Main's final reply goes to these webhooks at session_stop.
@@ -587,7 +599,7 @@ function applyEnv(cfg: Record<string, unknown>, env: NodeJS.ProcessEnv): void {
 	}
 }
 
-const SPAWN_PROFILE_KEYS = new Set(["harness", "fallback_harness", "runner", "model", "provider", "role", "direction", "start_timeout_ms", "timeout_ms", "args", "env"]);
+const SPAWN_PROFILE_KEYS = new Set(["harness", "fallback_harness", "runner", "model", "provider", "role", "direction", "start_timeout_ms", "timeout_ms", "args", "env", "min_difficulty", "max_difficulty", "quota_account"]);
 const SPAWN_SLUG_RE = /^[a-z0-9][a-z0-9_-]*$/;
 
 /** Validates the `spawn` configuration block and all configured helper profiles. */
@@ -636,6 +648,14 @@ function checkSpawnConfig(spawn: Config["spawn"]): void {
 		for (const key of Object.keys(raw)) {
 			if (!SPAWN_PROFILE_KEYS.has(key)) throw new ConfigError(`unknown key ${at}.${key}`);
 		}
+		for (const key of ["min_difficulty", "max_difficulty"] as const) {
+			const v = raw[key];
+			if (v !== undefined && !(typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 8)) throw new ConfigError(`${at}.${key} must be an integer 1..8`);
+		}
+		if ((raw.min_difficulty ?? 1) > (raw.max_difficulty ?? 8)) throw new ConfigError(`${at}.min_difficulty must be <= max_difficulty`);
+		if (raw.quota_account !== undefined && (typeof raw.quota_account !== "string" || !raw.quota_account.trim())) {
+			throw new ConfigError(`${at}.quota_account must be a non-empty string`);
+		}
 		if (raw.harness !== undefined && (typeof raw.harness !== "string" || !SPAWN_SLUG_RE.test(raw.harness))) {
 			throw new ConfigError(`${at}.harness must be a non-empty harness slug`);
 		}
@@ -678,6 +698,16 @@ function checkSpawnConfig(spawn: Config["spawn"]): void {
 function check(cfg: Config): void {
 	if (typeof cfg.harness !== "string" || cfg.harness === "") throw new ConfigError("harness must be a non-empty string");
 	checkSpawnConfig(cfg.spawn);
+	const fallback = cfg.free_fallback;
+	if (typeof fallback.enabled !== "boolean") throw new ConfigError("free_fallback.enabled must be a boolean");
+	if (!SPAWN_SLUG_RE.test(fallback.provider)) throw new ConfigError("free_fallback.provider must be a provider slug");
+	if (!Number.isInteger(fallback.warn_days) || fallback.warn_days < 0) throw new ConfigError("free_fallback.warn_days must be an integer >= 0");
+	try {
+		const url = new URL(fallback.url);
+		if (url.protocol !== "https:" || url.username || url.password) throw new Error("invalid");
+	} catch {
+		throw new ConfigError("free_fallback.url must be an https URL without credentials");
+	}
 	try {
 		const pattern = cfg.quota.reset_pattern;
 		RegExp(pattern);
@@ -804,6 +834,8 @@ function check(cfg: Config): void {
 	}
 	if (!(cfg.labels.episode_days >= 1)) throw new ConfigError("labels.episode_days must be >= 1");
 	if (typeof cfg.quota.advisory_enabled !== "boolean") throw new ConfigError("quota.advisory_enabled must be true or false");
+	if (typeof cfg.quota.routing_enabled !== "boolean") throw new ConfigError("quota.routing_enabled must be true or false");
+	if (!(typeof cfg.quota.scarce_fraction === "number" && cfg.quota.scarce_fraction >= 0 && cfg.quota.scarce_fraction <= 1)) throw new ConfigError("quota.scarce_fraction must be a number 0..1");
 	if (!isObj(cfg.quota.reserves)) throw new ConfigError("quota.reserves must map account|window keys to reserve amounts");
 	for (const [key, v] of Object.entries(cfg.quota.reserves)) {
 		const parts = key.split("|");
@@ -819,6 +851,9 @@ function check(cfg: Config): void {
 			throw new ConfigError(`labels.${key} must be a list of non-empty regex strings`);
 	}
 	if (!(cfg.queue.claim_ttl_min >= 1)) throw new ConfigError("queue.claim_ttl_min must be >= 1");
+	for (const [repo, weight] of Object.entries(cfg.queue.shares)) {
+		if (!Number.isFinite(weight) || weight <= 0) throw new ConfigError(`queue.shares.${repo} must be a number above 0`);
+	}
 	if (!(cfg.workspace.port >= 1 && cfg.workspace.port <= 65535)) throw new ConfigError("workspace.port must be between 1 and 65535");
 	const teamErr = teamConfigError(cfg.teams);
 	if (teamErr) throw new ConfigError(teamErr);

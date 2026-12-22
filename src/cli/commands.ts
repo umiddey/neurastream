@@ -25,7 +25,7 @@ import { wipSnapshot } from "../core/wip-snapshot.ts";
 import { withHeartbeat } from "../core/heartbeat.ts";
 import { runtime } from "./runtime.ts";
 import { claimCli } from "./claim.ts";
-import { allAdapters, getAdapter, type HarnessAdapter } from "../adapters/index.ts";
+import { allAdapters, getAdapter, quotaReports, type HarnessAdapter } from "../adapters/index.ts";
 import { MultiRunSource, type RunSource } from "../core/adapter.ts";
 import { ConfigError, loadConfig, type Config } from "../core/config.ts";
 
@@ -208,7 +208,7 @@ export async function runPorted(cmd: string, args: string[]): Promise<number> {
 		case "main-health":
 			return mainHealth(args, rt.cfg, rt.source);
 		case "queue-check":
-			return queueCheck(args, rt.cfg);
+			return queueCheck(args, rt.cfg, combinedRunSource(rt.cfg));
 		case "queue-trim":
 			return queueTrim(args, rt.cfg);
 		case "queue-close":
@@ -221,7 +221,7 @@ export async function runPorted(cmd: string, args: string[]): Promise<number> {
 			return claimCli(args, rt.cfg);
 		case "main-start": {
 			const a = getAdapter(rt.cfg);
-			return mainStart(args, rt.cfg, { source: a.runSource(rt.cfg), results: a.completedResults(rt.cfg), providers: a.providers(rt.cfg), episodesFor: cutoff => a.episodes(rt.cfg, cutoff), doctor: runCliDoctor });
+			return mainStart(args, rt.cfg, { source: a.runSource(rt.cfg), results: a.completedResults(rt.cfg), providers: a.providers(rt.cfg), quota: () => quotaReports(rt.cfg), episodesFor: cutoff => a.episodes(rt.cfg, cutoff), doctor: runCliDoctor });
 		}
 		case "machine-guard":
 			return machineGuard(args, rt.cfg, { heavyMain: CLI_MAIN, heavyStatus: process.execPath });

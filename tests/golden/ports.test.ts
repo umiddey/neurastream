@@ -358,6 +358,8 @@ test("agent-score matches the original", () => {
 			.replace(/\((\d+)\/(\d+)\)/g, "($1)")
 			// the scrub dropped the default-branch wording from the accept line
 			.replace("(required; there is no default branch)", "(branch)")
+			// quota routing gave `gate` three flags and a second help line
+			.replace(/ \[--role planner\] \[--plan <plan\.md> --phase P2\[,P3\]\]\n +before a spawn: (WARN .*\(never blocks\));\n.*with quota\.routing_enabled.*/, "                         before a spawn: $1")
 			// traces_02 P4 added the `unreported-finding` penalty kind (score.penalties); the oracle lists three
 			.replace("|unreported-finding", "")
 			.replaceAll(" pts/h | Calls/acc | Waste |", " pts/h |")

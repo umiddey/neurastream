@@ -7,7 +7,9 @@ import { afterAll, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { strftime } from "../src/core/clock.ts";
+import { nowSec, strftime } from "../src/core/clock.ts";
+import { utcDate, writeFreeCache } from "../src/core/free-models.ts";
+import { recordOut } from "../src/core/provider-state.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
 import { openIncidents } from "../src/core/incidents.ts";
 import { mainHealth, WIP_EVIDENCE_ENV } from "../src/core/main-health.ts";
@@ -117,12 +119,44 @@ test("a blocked harness provider is fed into the providers line and the harness 
 	expect(text).toContain("blocked: alpha until");
 });
 
+test("quota read at this start is shown at this start, before the harness lines", async () => {
+	const { cfg } = sandbox("quota", false);
+	cfg.spawn.profiles = { a: { provider: "alpha" }, b: { provider: "bravo" } };
+	const now = Math.floor(Date.now() / 1000);
+	const text = await mainStartText([], cfg, { inheritStdin: false }, {
+		...STUB_DOCTOR,
+		providers: [{ provider: "alpha", unusable: null, blockedUntil: null, partial: [] }],
+		quota: async () => [{ provider: "alpha", windows: [{ window: "5h", account: "one", scope: "*", remaining: 40, total: 100, unit: "%", resetAt: now + 3600, source: "test", observedAt: now }] }],
+	});
+	expect(text).toContain("quota left: alpha — 5h 40%, resets ");
+	expect(text).toContain("quota left: unknown for bravo\nharness providers: ready 1: alpha");
+});
+
 test("a null provider list prints unreadable and leaves the recorded state alone", async () => {
 	const { cfg } = sandbox("unread", false);
 	const text = await mainStartText([], cfg, { inheritStdin: false }, { ...STUB_DOCTOR, providers: null });
 	expect(text).toContain('harness providers: unreadable — run neurastream doctor');
 	expect(text).not.toContain("provider changes");
 	expect(text).not.toMatch(/^providers: /m);
+});
+
+test("main-start places cached expiry beside providers and omits distant, disabled or unconfigured catalogs", async () => {
+	const { cfg } = sandbox("free-expiry", false);
+	const now = nowSec();
+	cfg.free_fallback = { ...cfg.free_fallback, enabled: true, provider: "openrouter" };
+	recordOut(cfg, "paid", now + 3600, "out", now);
+	writeFreeCache(cfg, { provider: "openrouter", fetched_at: now, models: [{ id: "vendor/today", contextLength: 1000, expiresOn: utcDate(now) }] });
+	const text = await mainStartText([], cfg, { inheritStdin: false }, STUB_DOCTOR);
+	expect(text).toContain(`free-model expiry (openrouter, fetched ${utcDate(now)}): vendor/today expires ${utcDate(now)}`);
+	expect(text.indexOf("free-model expiry")).toBeGreaterThan(text.indexOf("providers:"));
+	expect(text.split("\n").filter(line => line.startsWith("free-model expiry"))).toHaveLength(1);
+	writeFreeCache(cfg, { provider: "openrouter", fetched_at: now, models: [{ id: "vendor/later", contextLength: 1000, expiresOn: utcDate(now + 8 * 86400) }] });
+	expect(await mainStartText([], cfg, { inheritStdin: false }, STUB_DOCTOR)).not.toContain("free-model expiry");
+	cfg.free_fallback.enabled = false;
+	expect(await mainStartText([], cfg, { inheritStdin: false }, STUB_DOCTOR)).not.toContain("free-model expiry");
+	cfg.free_fallback.enabled = true;
+	cfg.ledger.providers = [];
+	expect(await mainStartText([], cfg, { inheritStdin: false }, STUB_DOCTOR)).not.toContain("free-model expiry");
 });
 
 test("no providers key prints neither harness line", async () => {

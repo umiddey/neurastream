@@ -88,6 +88,13 @@ describe("loadConfig", () => {
 		expect(() => loadConfig({ file: withFile("wip:\n  limit: lots\n"), home, env: {} })).toThrow(/must be a number/);
 	});
 
+	test("queue.shares is off by default and takes only weights above 0", () => {
+		const load = (weight: string) => loadConfig({ file: withFile(`queue:\n  shares:\n    ~/app: ${weight}\n`), home, env: {} }).queue.shares;
+		expect(loadConfig({ file: withFile("queue: {}\n"), home, env: {} }).queue.shares).toEqual({});
+		expect(load("0.5")).toEqual({ "~/app": 0.5 });
+		for (const bad of ["0", "-1", ".inf", "lots"]) expect(() => load(bad)).toThrow("queue.shares.~/app must be a number above 0");
+	});
+
 	// The pre-rename `ui:` block (plan team-queue P0): it loads as `workspace:` with a rename
 	// notice — moved only when `workspace:` is absent, the `glm:` → `quota:` precedent.
 	test("a legacy ui: block loads as workspace: with a rename notice", () => {
