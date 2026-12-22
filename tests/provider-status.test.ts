@@ -16,6 +16,7 @@ import {
 	syncHarnessOut,
 	quotaAdvisories,
 	quotaAdvisoryLines,
+	percentWindow,
 	reachableAgentsLine,
 	type ProviderStatus,
 	type QuotaWindow,
@@ -253,6 +254,38 @@ test("capacity is unknown for legacy, stale, absent or inconsistent observations
 	// Legacy snapshots remain readable for change detection.
 	harnessProviderLines(cfg, [status("legacy")], NOW);
 	expect(harnessProviderLines(cfg, [status("legacy", { blockedUntil: SAME_DAY })], NOW + 1)[1]).toContain("legacy blocked");
+});
+
+test("percentWindow turns a used share into a remaining percent and drops bad numbers", () => {
+	const base = { window: "5h", account: "a", scope: "*", source: "s", observedAt: NOW };
+	expect(percentWindow(base, 0.255, NOW + 9.7)).toEqual([{ ...base, remaining: 74.5, total: 100, unit: "%", resetAt: NOW + 9 }]);
+	expect(percentWindow(base, 1.3, NOW)[0]?.remaining).toBe(0);
+	for (const [used, reset] of [[Number.NaN, NOW], [-0.1, NOW], [undefined, NOW], ["0.5", NOW], [0.5, null], [0.5, Number.NaN]]) {
+		expect(percentWindow(base, used, reset)).toEqual([]);
+	}
+});
+
+test("adapter quota is saved and advised, but never reads as a provider change or clears a block", () => {
+	const cfg = advisoryCfg();
+	recordOut(cfg, "bravo", OTHER_DAY, "harness", NOW);
+	const quota = [{ provider: "alpha", windows: [win({ remaining: 40 })] }, { provider: "charlie", windows: [win({})] }];
+	const first = harnessProviderLines(cfg, [{ ...status("alpha"), windows: [win({ window: "weekly", remaining: 60 })] }], NOW, quota);
+	expect(first[0]).toBe("harness providers: ready 1: alpha");
+	expect(first.some(l => l.includes("a1 (alpha) tightest short") && l.includes("40/100"))).toBe(true);
+	const saved = JSON.parse(readFileSync(snapPath(cfg), "utf8"));
+	expect(saved.quota).toEqual(quota);
+	expect(saved.providers).toHaveLength(1);
+	expect(harnessProviderLines(cfg, [status("alpha")], NOW + 1).some(l => l.startsWith("provider changes"))).toBe(false);
+	expect(outUntil(cfg, "bravo", NOW + 1)).toBe(OTHER_DAY);
+});
+
+test("a window scope may list several model prefixes", () => {
+	const cfg = advisoryCfg();
+	cfg.spawn.profiles = { a1: { provider: "alpha", model: "alpha/claude-x-1" }, a2: { provider: "alpha", model: "gemini-9" } };
+	const row = { ...status("alpha"), windows: [win({ scope: "model:gpt*,model:claude*" })] };
+	const byAgent = new Map(quotaAdvisories(cfg, [row], NOW).map(a => [a.agent, a] as const));
+	expect(byAgent.get("a1")?.fraction).toBe(0.2);
+	expect(byAgent.get("a2")?.unknown).toBe("no applicable window");
 });
 
 test("a null list prints unreadable and leaves the snapshot untouched", () => {

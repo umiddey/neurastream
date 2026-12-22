@@ -218,6 +218,7 @@ The user picks it with `harness: <name>` in the config (default `omp`; an unknow
 | stop | call `checkStop` or the CLI | |
 | owner turns for the recall backfill | `ownerTurns(cfg, since)` returns every `{ at, role, text }` of the Main sessions it can read: `at` in epoch seconds, `role` `owner` for a user message (raw, including text the core will drop as machine text) and `main` for the answer that followed it (the last assistant message with non-empty text before the next user message); any order, the core sorts and filters | return `[]` |
 | provider status | `providers(cfg)` returns its list | return `[]` |
+| remaining quota | `quota(cfg)` reads the harness login's windows in bounded time (or `providers` rows carry `windows`) | leave it out: the share is unknown |
 | topic index model call | `complete(req)` on the adapter facade (`ompComplete` in `src/adapters/omp/launch.ts` for omp): one call, no tools, no session, the harness's own login; `req` is `{ model, system, prompt, maxTokens }`, the result `{ text, usage: { prompt_tokens, completion_tokens } }` | return a rejected promise: `recall topics` prints `topics: fail` and the log stays unindexed |
 | runner subagent launch spec | `subagentLaunchSpec?(profile)` returns `{ kind, args, env? }` for `neurastream spawn` | falls back to `{ kind: profile.harness, args: profile.args, env: profile.env }` |
 | native hook translator | `handleHook?(event, stdinText, cfg, env)` translates harness hook stdin/stdout (`neurastream adapter hook <name> <event>`) | CLI exits 2 naming the unsupported harness |

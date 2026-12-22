@@ -4,10 +4,11 @@
 // provider is gone.
 
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Config } from "../../core/config.ts";
-import type { ProviderStatus } from "../../core/provider-state.ts";
+import { percentWindow, QUOTA_MAX_AGE, type ProviderStatus, type QuotaWindow } from "../../core/provider-state.ts";
 
 const DISABLED_REASON = "disabledProviders in config.yml";
 
@@ -138,6 +139,66 @@ function statusFor(provider: string, creds: Cred[], blocks: Block[]): ProviderSt
 	return { provider, unusable: null, blockedUntil, partial };
 }
 
+/** Which models a usage limit covers, by `provider:limit_id`. A limit not listed here is dropped: its scope would be a guess. */
+const LIMIT_SCOPES: [RegExp, (tier: string) => string][] = [
+	[/^(?:anthropic:(?:5h|7d)|openai-codex:(?:primary|secondary)|zai:tokens:.+|xai-oauth:credits:.+)$/, () => "*"],
+	[/^anthropic:7d:([a-z]+)$/, tier => `model:claude-${tier}*`],
+	[/^google-antigravity:google:default:gemini-(?:5h|weekly)$/, () => "model:gemini*"],
+	[/^google-antigravity:anthropic:default:3p-.+$/, () => "model:claude*"],
+	[/^google-antigravity:openai:default:3p-.+$/, () => "model:gpt*"],
+];
+
+/**
+ * Reads the recent quota rows omp cached per provider. The account key is hashed; email and
+ * account id are never selected. Only the recent rows are read, through the time index.
+ *
+ * Args:
+ *     db (Database): Open read-only agent.db
+ *     creds (Cred[]): Credentials, to prove a provider has one usable account
+ *     nowMs (number): Current time in milliseconds
+ *
+ * Returns:
+ *     Map<string, QuotaWindow[]>: Newest window per provider, account and limit; empty when the table is missing or damaged
+ */
+function readWindows(db: Database, creds: Cred[], nowMs: number): Map<string, QuotaWindow[]> {
+	const out = new Map<string, QuotaWindow[]>();
+	let rows: Record<string, unknown>[];
+	try {
+		rows = db.query("SELECT provider, account_key, limit_id, window_label, used_fraction, resets_at, recorded_at FROM usage_history WHERE recorded_at > ? ORDER BY recorded_at")
+			.all(nowMs - QUOTA_MAX_AGE * 1000) as Record<string, unknown>[];
+	} catch {
+		return out;
+	}
+	const newest = new Map<string, QuotaWindow[]>();
+	const accounts = new Map<string, Set<string>>();
+	for (const row of rows) {
+		if (typeof row.provider !== "string" || typeof row.account_key !== "string" || typeof row.limit_id !== "string"
+			|| typeof row.window_label !== "string" || typeof row.recorded_at !== "number") continue;
+		const { provider, account_key: key, limit_id: limit } = row;
+		// omp writes some limit ids with the provider in front and some without.
+		const id = limit.startsWith(`${provider}:`) ? limit : `${provider}:${limit}`;
+		const account = `acct-${createHash("sha256").update(key).digest("hex").slice(0, 8)}`;
+		accounts.set(provider, (accounts.get(provider) ?? new Set()).add(account));
+		for (const [re, scope] of LIMIT_SCOPES) {
+			const hit = re.exec(id);
+			if (!hit) continue;
+			newest.set(`${id}|${account}`, percentWindow(
+				{ window: row.window_label, account, scope: scope(hit[1] ?? ""), source: "omp usage", observedAt: Math.floor(row.recorded_at / 1000) },
+				row.used_fraction,
+				typeof row.resets_at === "number" ? row.resets_at / 1000 : null,
+			));
+		}
+	}
+	for (const [key, windows] of newest) {
+		const provider = key.slice(0, key.indexOf(":"));
+		const oneAccount = accounts.get(provider)?.size === 1 && creds.filter(c => c.provider === provider && c.disabled_cause === null).length === 1;
+		const all = out.get(provider) ?? [];
+		for (const w of windows) all.push(oneAccount ? { ...w, harness: "omp" } : w);
+		out.set(provider, all);
+	}
+	return out;
+}
+
 function readYaml(path: string): unknown {
 	let text: string;
 	try {
@@ -189,7 +250,11 @@ export function readOmpProviders(home: string, nowMs: number): ProviderStatus[] 
 			byProvider.set(cred.provider, group);
 		}
 		const list: ProviderStatus[] = [];
-		for (const [provider, group] of byProvider) list.push(statusFor(provider, group, blocks));
+		const quota = readWindows(db, creds, nowMs);
+		for (const [provider, group] of byProvider) {
+			const windows = quota.get(provider);
+			list.push({ ...statusFor(provider, group, blocks), ...(windows?.length ? { windows } : {}) });
+		}
 		for (const name of modelProviderNames(home)) {
 			if (!list.some(status => status.provider === name)) {
 				list.push({ provider: name, unusable: null, blockedUntil: null, partial: [] });

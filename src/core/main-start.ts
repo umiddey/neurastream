@@ -13,7 +13,7 @@ import { log as logGuard } from "./guards.ts";
 import { dailyChecks, readBlocks, readMetricEvents, worseThanMean } from "./metrics.ts";
 import { buildReport } from "./report.ts";
 import { loadavgLine } from "./host.ts";
-import { harnessProviderLines, providersLine, syncHarnessOut, type ProviderStatus } from "./provider-state.ts";
+import { harnessProviderLines, providersLine, syncHarnessOut, type ProviderStatus, type QuotaReport } from "./provider-state.ts";
 import { WIP_EVIDENCE_ENV } from "./main-health.ts";
 import { mrSweep } from "./mr-sweep.ts";
 import { watchHealth } from "./watch.ts";
@@ -89,6 +89,8 @@ export interface MainStartDeps {
 	source?: RunSource | null;
 	/** The harness's provider report; undefined skips the harness lines and the feed. */
 	providers?: ProviderStatus[] | null;
+	/** Starts the adapters' quota reads; must not reject. Used only together with `providers`. */
+	quota?: () => Promise<QuotaReport[]>;
 	/** Episode builder (P1) for the daily labels update over labels.repos; absent skips that update. */
 	episodesFor?: (cutoff: number) => Episode[];
 	/** Finished task results parsed from Main's session file (the adapter's format knowledge). */
@@ -110,6 +112,8 @@ function runMainStartDetectors(cfg: Config, deps: MainStartDeps): void {
 export async function mainStartText(args: string[], cfg: Config, opts: { inheritStdin: boolean }, deps: MainStartDeps = {}): Promise<string> {
 	const out: string[] = [];
 	const say = (line: string) => out.push(`${line}\n`);
+	// Started first and awaited late: a slow CLI runs beside the other checks.
+	const quota = deps.quota?.();
 	runMainStartDetectors(cfg, deps);
 	// Config notices (legacy keys renamed or removed by loadConfig): one line each, above the sections.
 	for (const n of cfg.notices) say(`notice: ${n}`);
@@ -208,7 +212,7 @@ export async function mainStartText(args: string[], cfg: Config, opts: { inherit
 	const providers = providersLine(cfg);
 	if (providers) say(providers);
 	if (deps.providers !== undefined) {
-		for (const line of harnessProviderLines(cfg, deps.providers)) say(line);
+		for (const line of harnessProviderLines(cfg, deps.providers, nowSec(), await quota)) say(line);
 	}
 	say("");
 	say("=== main thread");

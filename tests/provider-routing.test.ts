@@ -5,10 +5,11 @@
 
 import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { allAdapters, getAdapter } from "../src/adapters/index.ts";
-import { handleAgyHook } from "../src/adapters/agy/adapter.ts";
+import { agyQuota, agyQuotaWindows, handleAgyHook } from "../src/adapters/agy/adapter.ts";
+import { codexQuota } from "../src/adapters/codex/adapter.ts";
 import { buildContinuitySnapshot, buildSessionStartContext } from "../src/adapters/hook-bridge.ts";
 import { runConfigKeys } from "../src/cli/config-set.ts";
 import { runSpawn } from "../src/cli/spawn.ts";
@@ -35,6 +36,102 @@ afterAll(() => {
 	if (savedNow === undefined) delete process.env.NEURASTREAM_NOW;
 	else process.env.NEURASTREAM_NOW = savedNow;
 	rmSync(TMP, { recursive: true, force: true });
+});
+
+const iso = (epoch: number): string => new Date(epoch * 1000).toISOString();
+
+/** `agy usage --json`, cut down to the read fields; the values are made up. */
+const AGY_USAGE = JSON.stringify({
+	status: "SUCCESS",
+	command: {
+		name: "usage",
+		data: {
+			groups: [
+				{ name: "Gemini Models", buckets: [
+					{ id: "gemini-weekly", window: "weekly", remaining_fraction: 0.9, reset_time: iso(NOW + 500_000) },
+					{ id: "gemini-5h", window: "5h", remaining_fraction: 0.5, reset_time: iso(NOW + 9000) },
+				] },
+				{ name: "Claude and GPT models", buckets: [
+					{ id: "3p-weekly", window: "weekly", remaining_fraction: 0, reset_time: iso(NOW + 90_000) },
+					{ id: "3p-5h", window: "5h", disabled: true, remaining_fraction: 1 },
+				] },
+				{ name: "Some new group", buckets: [{ id: "x", window: "5h", remaining_fraction: 1, reset_time: iso(NOW + 9000) }] },
+			],
+		},
+	},
+});
+
+test("agy usage maps known groups to model scopes; disabled limits, new groups and bad output give nothing", () => {
+	expect(agyQuotaWindows(AGY_USAGE, NOW).map(w => [w.window, w.scope, w.remaining, w.resetAt])).toEqual([
+		["weekly", "model:gemini*", 90, NOW + 500_000],
+		["5h", "model:gemini*", 50, NOW + 9000],
+		["weekly", "model:claude*,model:gpt*", 0, NOW + 90_000],
+	]);
+	for (const raw of ["", "not json", "[]", "{}", '{"command":{"data":{"groups":[null,{"name":"Gemini Models"}]}}}']) {
+		expect(agyQuotaWindows(raw, NOW)).toEqual([]);
+	}
+});
+
+test("agyQuota runs the CLI only for a configured provider and gives up on a missing, failing or slow one", async () => {
+	const sb = createRoutingSandbox("agy-quota");
+	const bin = join(sb.home, "bin");
+	mkdirSync(bin, { recursive: true });
+	const fake = (body: string): void => {
+		writeFileSync(join(bin, "agy"), `#!/bin/sh\n${body}\n`);
+		chmodSync(join(bin, "agy"), 0o755);
+	};
+	const path = process.env.PATH;
+	try {
+		process.env.PATH = `${bin}:/usr/bin:/bin`;
+		writeFileSync(join(sb.home, "usage.json"), AGY_USAGE);
+		fake(`cat "${join(sb.home, "usage.json")}"`);
+		sb.cfg.spawn.profiles = {};
+		expect(await agyQuota(sb.cfg)).toBeNull();
+		sb.cfg.spawn.profiles = { gemini: { harness: "agy", provider: "google-antigravity" } };
+		const report = await agyQuota(sb.cfg);
+		expect(report?.provider).toBe("google-antigravity");
+		expect(report?.windows).toHaveLength(3);
+		fake(`cat "${join(sb.home, "usage.json")}"; exit 1`);
+		expect(await agyQuota(sb.cfg)).toBeNull();
+		fake("exec sleep 20");
+		expect(await agyQuota(sb.cfg, 200)).toBeNull();
+		process.env.PATH = "/nonexistent";
+		expect(await agyQuota(sb.cfg)).toBeNull();
+	} finally {
+		process.env.PATH = path;
+	}
+});
+
+test("codexQuota takes the newest account-wide event of the recent session files", async () => {
+	const sb = createRoutingSandbox("codex-quota");
+	sb.cfg.spawn.profiles = { sol: { harness: "codex", provider: "openai-codex" } };
+	const dir = join(sb.home, ".codex/sessions/2026/01/01");
+	mkdirSync(dir, { recursive: true });
+	const event = (at: number, used: number, limit_id = "codex"): string => JSON.stringify({
+		timestamp: iso(at), type: "event_msg",
+		payload: { type: "token_count", rate_limits: {
+			limit_id,
+			primary: { used_percent: used, window_minutes: 300, resets_at: NOW + 5000 },
+			secondary: { used_percent: 10, window_minutes: 10080, resets_at: NOW + 90_000 },
+		} },
+	});
+	const file = (name: string, lines: string[], mtime: number): void => {
+		writeFileSync(join(dir, name), `${lines.join("\n")}\n`);
+		utimesSync(join(dir, name), mtime, mtime);
+	};
+	expect(await codexQuota(sb.cfg)).toBeNull();
+	file("old.jsonl", [event(NOW - 1, 99)], NOW - 301);
+	expect(await codexQuota(sb.cfg)).toBeNull();
+	file("a.jsonl", [event(NOW - 50, 20), "broken", event(NOW - 5, 80, "codex_other")], NOW - 5);
+	file("b.jsonl", [event(NOW - 90, 5)], NOW - 90);
+	const report = await codexQuota(sb.cfg);
+	expect(report?.provider).toBe("openai-codex");
+	expect(report?.windows.map(w => [w.window, w.scope, w.remaining, w.observedAt, w.harness])).toEqual([
+		["5h", "*", 80, NOW - 50, "codex"],
+		["7d", "*", 90, NOW - 50, "codex"],
+	]);
+	sb.cfg.spawn.profiles.other = { harness: "codex", provider: "somewhere-else" };
+	expect(await codexQuota(sb.cfg)).toBeNull();
 });
 
 async function capture(fn: () => number | Promise<number>): Promise<{ code: number; out: string; err: string }> {

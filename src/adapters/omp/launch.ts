@@ -20,6 +20,7 @@ import { buildHandoff, holdsBlock, MAX_NOTE_AGE_MS, OWNER_AWAY, relaunchPath, un
 import { PROXY_BIN, proxyOnPath } from "../../core/secret-redact.ts";
 import { PACKAGE_ROOT, packageJsonPath, packageVersion } from "./package-root.ts";
 import { defaultCompletedResults, defaultRunSource } from "./sessions.ts";
+import { quotaReports } from "../index.ts";
 import { ompProviders } from "./providers.ts";
 import { ompEpisodes } from "./traces.ts";
 
@@ -519,7 +520,7 @@ async function nextMessage(req: RelaunchRequest, cfg: Config, mainStart: typeof 
 	let generated: string;
 	try {
 		generated = [
-			await mainStart([], cfg, { inheritStdin: false }, { source: defaultRunSource(cfg), results: defaultCompletedResults(cfg), providers: ompProviders(cfg), episodesFor: cutoff => ompEpisodes(cfg, cutoff), doctor: runCliDoctor }),
+			await mainStart([], cfg, { inheritStdin: false }, { source: defaultRunSource(cfg), results: defaultCompletedResults(cfg), providers: ompProviders(cfg), quota: () => quotaReports(cfg), episodesFor: cutoff => ompEpisodes(cfg, cutoff), doctor: runCliDoctor }),
 			holdsBlock(q.ownerHolds(cfg.paths)),
 		].join("\n");
 	} catch (err) {

@@ -13,6 +13,7 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path";
 import type { Config } from "./config.ts";
 import { nowSec, strftime } from "./clock.ts";
+import { isObj } from "./pyjson.ts";
 import { allowedAgents } from "./queue/lib.ts";
 import { parseWhen, wallToEpoch, type WallTime } from "./reset-time.ts";
 import { SPAWN_ROLES, type SpawnRole } from "./runner.ts";
@@ -125,7 +126,7 @@ export function providersLine(cfg: Config, now: number = nowSec()): string | nul
 	);
 	const base = `providers: ${parts.join(" · ")}`;
 	const snap = readHarnessSnapshot(cfg);
-	const tightest = snap === null ? undefined : quotaAdvisories(cfg, snap.providers, now).find(a => a.fraction !== null);
+	const tightest = snap === null ? undefined : quotaAdvisories(cfg, withQuota(snap.providers, snap.quota), now).find(a => a.fraction !== null);
 	return tightest === undefined ? base : `${base} · quota tightest: ${tightest.provider} ${tightest.window} headroom ${tightest.headroom} ${tightest.unit} resets ${fmtWhen(tightest.resetAt!, now)}`;
 }
 
@@ -580,10 +581,60 @@ export interface QuotaWindow {
 	resetAt?: number;
 	source?: string;
 	observedAt?: number;
+	/** Set only on proof that this harness can use no other account of the provider. */
+	harness?: string;
+}
+
+/** Windows one adapter read for one provider. It carries no usable/blocked claim, so it can never change a lockout. */
+export interface QuotaReport {
+	provider: string;
+	windows: QuotaWindow[];
+}
+
+/** Seconds an observation stays valid. */
+export const QUOTA_MAX_AGE = 300;
+
+/**
+ * Builds one percent window from a used fraction. A list, because a JSON snapshot cannot hold a
+ * NaN: bad numbers give no window at all.
+ *
+ * Args:
+ *     base (Omit<QuotaWindow, "remaining" | "total" | "unit" | "resetAt">): Label, account, scope, source, observation time
+ *     used (unknown): Used share, 0..1 (above 1 counts as fully used)
+ *     resetAt (unknown): Reset time in epoch seconds
+ *
+ * Returns:
+ *     QuotaWindow[]: The window, or an empty list when a value is not a usable number
+ */
+export function percentWindow(base: Omit<QuotaWindow, "remaining" | "total" | "unit" | "resetAt">, used: unknown, resetAt: unknown): QuotaWindow[] {
+	if (typeof used !== "number" || !Number.isFinite(used) || used < 0 || typeof resetAt !== "number" || !Number.isFinite(resetAt)) return [];
+	return [{ ...base, remaining: Math.round(Math.max(0, 1 - used) * 1000) / 10, total: 100, unit: "%", resetAt: Math.floor(resetAt) }];
+}
+
+/**
+ * Adds adapter quota reports to the harness list. Accounts stay separate windows, never summed.
+ *
+ * Args:
+ *     list (ProviderStatus[]): The harness's own provider list
+ *     quota (QuotaReport[]): Extra windows per provider
+ *
+ * Returns:
+ *     ProviderStatus[]: A new list; a provider only a report names gets a plain row
+ */
+function withQuota(list: ProviderStatus[], quota: QuotaReport[]): ProviderStatus[] {
+	const out = [...list];
+	for (const { provider, windows } of quota) {
+		const at = out.findIndex(s => s.provider === provider);
+		const row = out[at] ?? { provider, unusable: null, blockedUntil: null, partial: [] };
+		const merged = { ...row, windows: [...(row.windows ?? []), ...windows] };
+		if (at >= 0) out[at] = merged;
+		else out.push(merged);
+	}
+	return out;
 }
 
 /** A missing or expired observation is unknown, not an empty or replenished quota. */
-export function capacityEvidence(status: ProviderStatus, now = nowSec(), maxAge = 300): { window: QuotaWindow; remaining: number | null; reason: string | null }[] {
+export function capacityEvidence(status: ProviderStatus, now = nowSec(), maxAge = QUOTA_MAX_AGE): { window: QuotaWindow; remaining: number | null; reason: string | null }[] {
 	return (status.windows ?? []).map(window => {
 		let reason: string | null = null;
 		if (!window.account || !window.scope || !window.unit || !window.source ||
@@ -615,6 +666,24 @@ export interface QuotaAdvisory {
 	unknown: string | null;
 }
 
+/**
+ * Selects the windows that cover an agent's model: scope `*`, or a comma list of `model:<name>`
+ * entries where a trailing `*` matches a prefix.
+ *
+ * Args:
+ *     cfg (Config): Loaded configuration
+ *     agent (string): Agent or profile name
+ *     windows (QuotaWindow[]): Windows of the agent's provider
+ *
+ * Returns:
+ *     QuotaWindow[]: Applicable windows, input order
+ */
+function applicableWindows(cfg: Config, agent: string, windows: QuotaWindow[]): QuotaWindow[] {
+	const model = cfg.spawn.profiles[agent]?.model ?? pinModel(cfg, agent);
+	const bare = model === null ? null : `model:${model.slice(model.indexOf("/") + 1)}`;
+	return windows.filter(w => w.scope === "*" || (bare !== null && (w.scope ?? "").split(",").some(s => s.endsWith("*") ? bare.startsWith(s.slice(0, -1)) : s === bare)));
+}
+
 export function quotaAdvisories(cfg: Config, list: ProviderStatus[], now: number = nowSec()): QuotaAdvisory[] {
 	if (!cfg.quota.advisory_enabled) return [];
 	const statusByProvider = new Map(list.map(s => [s.provider, s] as const));
@@ -627,9 +696,7 @@ export function quotaAdvisories(cfg: Config, list: ProviderStatus[], now: number
 		const provider = agentProvider(cfg, agent);
 		if (provider === null) continue;
 		const status = statusByProvider.get(provider);
-		const model = pinModel(cfg, agent);
-		const bare = model === null ? null : model.includes("/") ? model.slice(model.indexOf("/") + 1) : model;
-		const applicable = (status?.windows ?? []).filter(w => w.scope === "*" || (bare !== null && w.scope === `model:${bare}`));
+		const applicable = applicableWindows(cfg, agent, status?.windows ?? []);
 		const evidence = status === undefined ? [] : capacityEvidence({ ...status, windows: applicable }, now);
 		const valid = evidence.filter(e => e.remaining !== null);
 		if (valid.length === 0) {
@@ -690,6 +757,8 @@ export interface ProviderStatus {
 interface HarnessSnapshot {
 	at: number;
 	providers: ProviderStatus[];
+	/** Kept apart from `providers`: a quota read that comes and goes is not a provider change. */
+	quota: QuotaReport[];
 }
 
 function harnessSnapshotFile(cfg: Config): string {
@@ -796,6 +865,21 @@ function changeLine(prev: ProviderStatus[], next: ProviderStatus[], prevAt: numb
 	return `provider changes since ${fmtWhen(prevAt, now)}: ${parts.join(" · ")}`;
 }
 
+function isQuotaWindow(window: unknown): window is QuotaWindow {
+	if (!isObj(window) || typeof window.window !== "string") return false;
+	for (const key of ["account", "scope", "unit", "source", "harness"]) {
+		if (window[key] !== undefined && typeof window[key] !== "string") return false;
+	}
+	for (const key of ["remaining", "total", "resetAt", "observedAt"]) {
+		if (window[key] !== undefined && typeof window[key] !== "number") return false;
+	}
+	return true;
+}
+
+function isQuotaReport(v: unknown): v is QuotaReport {
+	return isObj(v) && typeof v.provider === "string" && Array.isArray(v.windows) && v.windows.every(isQuotaWindow);
+}
+
 function isProviderStatus(v: unknown): v is ProviderStatus {
 	if (v === null || typeof v !== "object") return false;
 	const row = v as Record<string, unknown>;
@@ -809,19 +893,7 @@ function isProviderStatus(v: unknown): v is ProviderStatus {
 		const until = (part as Record<string, unknown>).until;
 		if (typeof scope !== "string" || typeof until !== "number" || !Number.isFinite(until)) return false;
 	}
-	if (row.windows !== undefined) {
-		if (!Array.isArray(row.windows)) return false;
-		for (const window of row.windows) {
-			if (window === null || typeof window !== "object" || typeof window.window !== "string") return false;
-			for (const key of ["account", "scope", "unit", "source"]) {
-				if (window[key] !== undefined && typeof window[key] !== "string") return false;
-			}
-			for (const key of ["remaining", "total", "resetAt", "observedAt"]) {
-				if (window[key] !== undefined && typeof window[key] !== "number") return false;
-			}
-		}
-	}
-	return true;
+	return row.windows === undefined || (Array.isArray(row.windows) && row.windows.every(isQuotaWindow));
 }
 
 function readHarnessSnapshot(cfg: Config): HarnessSnapshot | null {
@@ -845,7 +917,7 @@ function readHarnessSnapshot(cfg: Config): HarnessSnapshot | null {
 				...(item.windows === undefined ? {} : { windows: item.windows }),
 			});
 		}
-		return { at: parsed.at, providers };
+		return { at: parsed.at, providers, quota: Array.isArray(parsed.quota) ? parsed.quota.filter(isQuotaReport) : [] };
 	} catch {
 		return null;
 	}
@@ -861,13 +933,13 @@ function writeHarnessSnapshot(cfg: Config, snap: HarnessSnapshot): void {
 /**
  * The harness lines for a start: the current picture, then what moved since the last snapshot.
  * null means the harness store could not be read — the snapshot and provider-out stay untouched.
- * Never throws.
+ * `quota` holds the adapters' extra windows; it is saved with the snapshot. Never throws.
  */
-export function harnessProviderLines(cfg: Config, list: ProviderStatus[] | null, now = nowSec()): string[] {
+export function harnessProviderLines(cfg: Config, list: ProviderStatus[] | null, now = nowSec(), quota: QuotaReport[] = []): string[] {
 	try {
 		if (list === null) return ["harness providers: unreadable — run neurastream doctor"];
 		const prev = readHarnessSnapshot(cfg);
-		writeHarnessSnapshot(cfg, { at: now, providers: list });
+		writeHarnessSnapshot(cfg, { at: now, providers: list, quota });
 		const lines: string[] = [];
 		const picture = statusLine(list, now);
 		if (picture !== null) lines.push(picture);
@@ -875,7 +947,7 @@ export function harnessProviderLines(cfg: Config, list: ProviderStatus[] | null,
 			const changes = changeLine(prev.providers, list, prev.at, now);
 			if (changes !== null) lines.push(changes);
 		}
-		for (const line of quotaAdvisoryLines(cfg, list, now)) lines.push(line);
+		for (const line of quotaAdvisoryLines(cfg, withQuota(list, quota), now)) lines.push(line);
 		return lines;
 	} catch {
 		return [];

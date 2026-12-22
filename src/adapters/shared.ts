@@ -702,17 +702,17 @@ function parseHerdrPaneStatus(stdout: string, paneId: string): string {
 }
 
 /**
- * Resolves a single unambiguous provider slug for `startPaneLimitWake` from `opts.provider` or
- * `cfg.spawn.profiles` entries matching `opts.harness`.
+ * Resolves a single unambiguous provider slug from `opts.provider` or `cfg.spawn.profiles`
+ * entries matching `opts.harness`.
  *
  * Args:
  *     cfg (Config): Loaded neurastream configuration
- *     opts (PaneLimitWakeOptions): Pane wake options carrying optional `provider` and `harness`
+ *     opts (Pick<PaneLimitWakeOptions, "provider" | "harness">): Optional `provider` and `harness`
  *
  * Returns:
  *     string | undefined: Unambiguous provider slug, or undefined when none/ambiguous
  */
-function resolveProviderForWake(cfg: Config, opts: PaneLimitWakeOptions): string | undefined {
+export function resolveHarnessProvider(cfg: Config, opts: Pick<PaneLimitWakeOptions, "provider" | "harness">): string | undefined {
 	const explicit = str(opts.provider)?.trim();
 	if (explicit) return explicit;
 	const harness = str(opts.harness)?.trim();
@@ -900,7 +900,7 @@ export function startPaneLimitWake(opts: PaneLimitWakeOptions): PaneLimitWake {
 		providerWakeAt = candidateWakeAt;
 		handledRateLimitSig = match.sig;
 
-		const provider = resolveProviderForWake(cfg, opts);
+		const provider = resolveHarnessProvider(cfg, opts);
 		if (provider) {
 			recordOut(cfg, provider, Math.floor(providerWakeAt / 1000), "main-pane-rate-limit", Math.floor(now / 1000));
 		}
