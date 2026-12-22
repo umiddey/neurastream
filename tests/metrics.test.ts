@@ -245,6 +245,7 @@ test("real CLI text and JSON are deterministic and read-only; legacy report keep
 	writeFileSync(join(home, ".config/neurastream/config.yml"), JSON.stringify({ paths: { queue_state: cfg.paths.queue_state, score_state: cfg.paths.score_state, queue_index: cfg.paths.queue_index, work_roots: cfg.paths.work_roots } }));
 	const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("QUEUE_")));
 	env.HOME = home;
+	env.BUN_RUNTIME_TRANSPILER_CACHE_PATH = "0"; // Bun itself must not write into the compared home
 	const cli = (args: string[]) => spawnSync(process.execPath, ["src/cli/main.ts", "metrics", "report", ...args], {
 		cwd: join(import.meta.dir, ".."), env, encoding: "utf8",
 	});
