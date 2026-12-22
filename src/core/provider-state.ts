@@ -838,6 +838,44 @@ export function quotaAdvisoryLines(cfg: Config, list: ProviderStatus[], now: num
 		: `quota advisory: ${a.agent} (${a.provider}) tightest ${a.window} (account ${a.account}, scope ${a.scope}): ${a.remaining}/${a.total} ${a.unit} left, reserve ${a.reserve}, headroom ${a.headroom} ${a.unit} (${Math.round(a.fraction * 100)}% of total), resets ${fmtWhen(a.resetAt!, now)} in ${a.resetInSec! >= 3600 ? `${Math.floor(a.resetInSec! / 3600)}h` : `${Math.floor(a.resetInSec! / 60)}m`} (source ${a.source})`);
 }
 
+/**
+ * The share and reset time of every saved quota window, one line per provider the configured agents
+ * use. "scarce" marks a window at or below `quota.scarce_fraction` after its reserve. Providers with
+ * no window (pay-per-token, or no readable source) share one "unknown" line. Lockouts are not shown
+ * here: `providersLine` owns them.
+ *
+ * Args:
+ *     cfg (Config): Loaded configuration
+ *     now (number): Current unix epoch seconds
+ *
+ * Returns:
+ *     string[]: `quota left: ...` lines; empty when no agent has a provider
+ */
+export function quotaLines(cfg: Config, now: number = nowSec()): string[] {
+	const providers = new Set([...cfg.ledger.prefer, ...Object.keys(cfg.spawn.profiles)].map(a => agentProvider(cfg, a)));
+	const list = savedStatuses(cfg);
+	const lines: string[] = [];
+	const unknown: string[] = [];
+	for (const provider of providers) {
+		if (provider === null) continue;
+		const status = list.find(s => s.provider === provider);
+		if (!status?.windows?.length) {
+			unknown.push(provider);
+			continue;
+		}
+		const parts = capacityEvidence(status, now).map(e => {
+			const w = e.window;
+			const left = tightestWindow(cfg, [e]);
+			if (left === null) return `${w.window} unknown (${e.reason})`;
+			const scarce = left.fraction <= cfg.quota.scarce_fraction ? " scarce" : "";
+			return `${w.window} ${Math.round((left.remaining / w.total!) * 100)}%${scarce}, resets ${fmtWhen(w.resetAt!, now)} (${w.account}, ${w.scope}, ${w.source}, ${Math.floor((now - w.observedAt!) / 60)}m old)`;
+		});
+		lines.push(`quota left: ${provider} — ${parts.join("; ")}`);
+	}
+	if (unknown.length > 0) lines.push(`quota left: unknown for ${unknown.join(", ")}`);
+	return lines;
+}
+
 /** What a harness reports for one provider. `partial` is display-only and never an out-until. */
 export interface ProviderStatus {
 	provider: string;

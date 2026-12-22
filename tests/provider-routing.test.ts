@@ -486,6 +486,7 @@ test("buildContinuitySnapshot and agy SessionStart inject providers and reachabl
 	const snap = buildContinuitySnapshot(sb.cfg, { HOME: sb.home }, { nowSec: NOW });
 	expect(snap).toContain("## Cross-Harness Continuity Snapshot");
 	expect(snap).toContain(expectedProviders);
+	expect(snap).toContain("quota left: unknown for anthropic, google-antigravity, zai");
 	expect(snap).toContain(expectedReachable);
 
 	// buildSessionStartContext and agy SessionStart hook inject both lines for Main
@@ -648,6 +649,9 @@ test("routine work goes to the most quota left, unknown agents keep their place,
 	expect(order(4, haiku, gemini, glm)).toEqual(legacy);
 	expect(order(null, haiku, gemini, glm)).toEqual(legacy);
 	expect(order(1)).toEqual(legacy);
+	// all scarce: still most left first; a scarce strong agent stays usable for hard work
+	expect(order(1, haiku, left("google-antigravity", "agy", 0), left("zai", "omp", 15))).toEqual(["glm", "haiku", "gemini"]);
+	expect(order(8, left("anthropic", "claude", 0), gemini, glm)).toEqual(legacy);
 	// gemini is unknown: it stays second
 	expect(order(1, haiku, glm)).toEqual(["glm", "gemini", "haiku"]);
 	expect(order(1, left("anthropic", "claude", 50), gemini, left("zai", "omp", 50))).toEqual(legacy);
