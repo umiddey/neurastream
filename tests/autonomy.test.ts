@@ -191,6 +191,23 @@ test("a stale go is refused and removed", () => {
 	expect(existsSync(goFile(cfg.paths))).toBe(false);
 });
 
+test("four processes racing for 200 approvals win exactly 200", async () => {
+	const race = join(root, "race");
+	for (let i = 0; i < 200; i++) {
+		mkdirSync(join(race, String(i)), { recursive: true });
+		writeFileSync(join(race, String(i), "autonomy-go"), "");
+	}
+	// All four start on the same clock tick, so they meet at the same approvals.
+	const script = `import { takeGo } from ${JSON.stringify(join(import.meta.dir, "../src/core/autonomy.ts"))};
+while (Date.now() < ${Date.now() + 1500}) {}
+let won = 0;
+for (let i = 0; i < 200; i++) if (takeGo({ paths: { queue_state: ${JSON.stringify(race)} + "/" + i }, autonomy: { go_minutes: 10 } })) won++;
+console.log(won);`;
+	const procs = Array.from({ length: 4 }, () => Bun.spawn([process.execPath, "-e", script], { env: { ...process.env, HOME: root }, stdout: "pipe" }));
+	const won = await Promise.all(procs.map(async p => Number(await new Response(p.stdout).text())));
+	expect(won.reduce((a, b) => a + b, 0)).toBe(200);
+});
+
 test("takeGo with no file at all is false", () => {
 	expect(takeGo(cfg)).toBe(false);
 });
@@ -345,6 +362,31 @@ test("tier strict sees the push through sh -c, sudo, env and chains", () => {
 	for (const command of [`sh -c '${PUSH}'`, "sudo git push origin main", `bun run typecheck && ${PUSH}`, "env GIT=1 git push"]) {
 		expect(checkTool(mainEvent("bash", { command }), cfg).allow).toBe(false);
 	}
+});
+
+test("tier strict sees every spelling of a push, merge, publish and release", () => {
+	setTier("strict");
+	for (const command of [
+		"git -C . push",
+		"gh -R o/r pr merge 3",
+		"timeout 60 git push",
+		"xargs git push < b",
+		"for b in a b; do git push origin $b; done",
+		"if git push; then echo ok; fi",
+		"npm publish",
+		"gh release create v1",
+		"bash <<EOF\ngit push\nEOF",
+		'ssh h "cd x && git push"',
+	])
+		expect([command, checkTool(mainEvent("bash", { command }), cfg).allow]).toEqual([command, false]);
+	for (const code of ["await Bun.$`git -C . push`", "!git push"])
+		expect([code, checkTool(mainEvent("eval", { code }), cfg).allow]).toEqual([code, false]);
+});
+
+test("tier strict lets commands that only name a push or publish through", () => {
+	setTier("strict");
+	for (const command of ['git commit -m "never git push here"', "git stash push", "npm run publish-docs", "git log --grep push"])
+		expect([command, checkTool(mainEvent("bash", { command }), cfg).allow]).toEqual([command, true]);
 });
 
 test("a standing go lets exactly one landing through", () => {

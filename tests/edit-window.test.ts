@@ -133,6 +133,58 @@ test("(e) a change past the window limit is refused with main.edit-window and re
   expect(readWindow(cfg.paths).used.length).toBe(5);
 });
 
+test("(g) with the window full, a push mixed with other work is refused before the remote changes", () => {
+  const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  // The harness's order: the shell starts only when the guard allows the call.
+  const run = (command: string) => {
+    const d = checkTool(mainEvent("bash", { command }), cfg);
+    if (d.allow) execFileSync("bash", ["-c", command], { cwd: repo, stdio: "ignore" });
+    return d;
+  };
+  const bare = join(root, "remote.git");
+  execFileSync("git", ["init", "-q", "--bare", bare]);
+  git("config", "user.name", "t");
+  git("config", "user.email", "t@example.com");
+  git("remote", "add", "origin", bare);
+  git("branch", "other");
+  git("push", "-qu", "origin", "HEAD", "other");
+  // Both branches are one commit ahead and a file is dirty, so every call below would move the remote.
+  git("commit", "-q", "--allow-empty", "-m", "ahead");
+  git("branch", "-f", "other", "HEAD");
+  writeFileSync(join(repo, "src/code.ts"), "export const a = 2;\n");
+  const mixed = "git commit -qam y && git push";
+  expect(checkTool(mainEvent("bash", { command: mixed }), cfg).allow).toBe(true); // room in the window: today's allowance
+
+  writeWindow({ used: ["1", "2", "3", "4", "5"], windowStart: Date.now(), mainCalls: 0 }, cfg.paths);
+  const before = git("ls-remote", "origin");
+  for (const command of [
+    "echo 'export const a = 3;' > src/code.ts && git commit -qam x && git push",
+    mixed,
+    "git checkout other && git push",
+    "git push &> a.ts",
+    "git push 1> a.ts",
+    "git push >| a.ts",
+    "git push > $(echo a.ts)",
+  ]) {
+    const d = run(command);
+    expect([command, d.allow]).toEqual([command, false]);
+    expect(d.reason).toContain("[rule main.push-merge]");
+    expect(git("ls-remote", "origin")).toBe(before);
+  }
+  expect(run("git push").allow).toBe(true);
+  expect(git("ls-remote", "origin", `refs/heads/${git("branch", "--show-current")}`)).toStartWith(git("rev-parse", "HEAD"));
+  expect(run("git push 2>/dev/null").allow).toBe(true);
+});
+
+test("(h) an edit window the owner tuned to tell does not hold a mixed push", () => {
+  const tell = { ...cfg, tuning: { ...cfg.tuning, guards: true } };
+  writeFileSync(join(state, "rule-levels.json"), JSON.stringify({ rules: { "main.edit-window": { level: "tell", date: "2026-12-22" } } }));
+  writeWindow({ used: ["1", "2", "3", "4", "5"], windowStart: Date.now(), mainCalls: 0 }, cfg.paths);
+  const event = mainEvent("bash", { command: "git commit -qam y && git push" });
+  expect(checkTool(event, cfg).allow).toBe(false);
+  expect(checkTool(event, tell).allow).toBe(true);
+});
+
 test("(f) a file a call adds to a dir an earlier call left untracked counts toward the window", () => {
   const n = join(repo, "n");
   const j1 = runMainCall("f1", "bash", { command: `echo a > ${n}/a.ts` }, () => {

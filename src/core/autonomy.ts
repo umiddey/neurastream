@@ -9,6 +9,7 @@ import { appendFileSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSyn
 import path from "node:path";
 import { configFile, loadConfig, type Config } from "./config.ts";
 import { checkEdited, setConfigKeys, yamlValue } from "./config-edit.ts";
+import { withFileLock } from "./file-lock.ts";
 import type { QueuePaths } from "./queue/lib.ts";
 
 export type Tier = "strict" | "opinionated" | "full";
@@ -94,14 +95,16 @@ export function chatGo(text: string, cfg: Config, source: string, word: "chat" |
  */
 export function takeGo(cfg: Config, now = Date.now()): boolean {
 	const file = goFile(cfg.paths);
-	let mtimeMs: number;
 	try {
-		mtimeMs = statSync(file).mtimeMs;
+		// The lock gives one approval one winner: on macOS two racing unlinks of one file can both succeed.
+		return withFileLock(`${file}.lock`, () => {
+			const { mtimeMs } = statSync(file);
+			rmSync(file);
+			return now - mtimeMs < cfg.autonomy.go_minutes * 60_000;
+		});
 	} catch {
 		return false;
 	}
-	rmSync(file, { force: true });
-	return now - mtimeMs < cfg.autonomy.go_minutes * 60_000;
 }
 
 // Planner mode (plan 20261102_1515): who writes the plans. "main" is today's behaviour; in
