@@ -3,14 +3,13 @@
 // levelFor reads, so a pinned, absent, or corrupt rule prints block. The one write is the corrupt
 // file's guard line, through the same helper the daily tuner step uses (once per run).
 import { ConfigError, loadConfig, type Config } from "../core/config.ts";
-import { explainRefusal } from "../core/guards/state.ts";
-import { PINNED, TUNABLE, levelFor, readLevels, type RuleLevels } from "../core/rule-levels.ts";
+import { explainRefusal, isGuardRuleId } from "../core/guards/state.ts";
+import { readBlocks, type Window } from "../core/metrics.ts";
+import { recordedReplay, replayLines } from "../core/rule-replay.ts";
+import { PINNED, TUNABLE, isLevel, levelFor, readLevels, type Level, type RuleLevels } from "../core/rule-levels.ts";
 import { noteCorruptLevels } from "../core/watch.ts";
 
-const USAGE = "usage: neurastream rules [explain ID]";
-
-/** Guard ids only: the prefixes a live refusal can carry from the tool, spawn, main and sub checks. Detector kinds (tool-crash, beat-failed) are not guard refusals, so explain rejects them even where a detector would read tell. */
-const GUARD_PREFIXES = ["tool.", "spawn.", "main.", "sub."] as const;
+const USAGE = "usage: neurastream rules [explain ID | replay ID LEVEL --from SEC --to SEC [--json]]";
 
 const CAUSES = {
 	pinned: "pinned",
@@ -19,15 +18,11 @@ const CAUSES = {
 	missing: "no configured level",
 	invalid: "invalid configured level",
 	disabled: "guard tuning disabled",
+	unconditional: "tuning does not apply (unconditional refusal)",
 } as const;
 
-/**
- * One explain line: configured level, effective outcome, cause. The tool.unjudged id never
- * reaches the mapping: postTool adds that refusal after judgment when git fails, bypassing
- * tuned, so it refuses unconditionally whatever the levels file says.
- */
+/** One explain line, using the same effective policy as live tuning and replay. */
 function explainLine(cfg: Config, id: string): string {
-	if (id === "tool.unjudged") return `${id} configured=- effective=block cause=tuning does not apply (unconditional refusal)`;
 	const ex = explainRefusal(id, cfg);
 	return `${id} configured=${ex.configured ?? "-"} effective=${ex.effective} cause=${CAUSES[ex.cause]}`;
 }
@@ -52,9 +47,52 @@ export function rulesLines(cfg: Config): string[] {
 	return lines;
 }
 
+interface ReplayArgs {
+	id: string;
+	level: Level;
+	window: Window;
+	json: boolean;
+}
+
+/** Validate all replay arguments before config or history reads. */
+function replayArgs(args: string[]): ReplayArgs | null {
+	const [id, level, ...flags] = args;
+	if (!id || !isGuardRuleId(id) || !isLevel(level)) return null;
+	const values = new Map<string, string>();
+	let json = false;
+	for (let i = 0; i < flags.length; i++) {
+		const flag = flags[i]!;
+		if (flag === "--json" && !json) { json = true; continue; }
+		const value = flags[++i];
+		if (!["--from", "--to"].includes(flag) || values.has(flag) || !value?.trim()) return null;
+		values.set(flag, value);
+	}
+	const from = Number(values.get("--from"));
+	const to = Number(values.get("--to"));
+	if (!Number.isFinite(from) || !Number.isFinite(to) || from >= to) return null;
+	return { id, level, window: { from, to }, json };
+}
+
+/** Recorded-firing replay: read-only, never calls noteCorruptLevels or live guards. */
+function runReplay(args: string[], opts: { home?: string }): number {
+	const parsed = replayArgs(args);
+	if (!parsed) { console.error(USAGE); return 2; }
+	let cfg: Config;
+	try {
+		cfg = loadConfig(opts.home === undefined ? undefined : { home: opts.home });
+	} catch (err) {
+		console.error(err instanceof ConfigError ? err.message : String(err));
+		return 1;
+	}
+	const report = recordedReplay(readBlocks(cfg), readLevels(cfg), cfg.tuning.guards, parsed.id, parsed.level, parsed.window);
+	console.log(parsed.json ? JSON.stringify(report) : replayLines(report).join("\n"));
+	return 0;
+}
+
 export function runRules(args: string[], opts: { home?: string } = {}): number {
+	if (args[0] === "replay") return runReplay(args.slice(1), opts);
 	const explain = args[0] === "explain" ? args[1] : undefined;
-	const guardId = explain !== undefined && GUARD_PREFIXES.some(p => explain.startsWith(p) && explain.length > p.length);
+	const guardId = explain !== undefined && isGuardRuleId(explain);
 	if (args.length > 0 && (explain === undefined || args.length !== 2 || !guardId)) {
 		console.error(USAGE);
 		return 2;
