@@ -12,6 +12,10 @@
 
 - Two calls racing for one approval can no longer both win it; a call refused for another reason no longer spends it; a rule tuned to `tell` no longer skips the landing check.
 
+### Added
+
+- `neurastream rules replay`: preview a guard level over recorded firings, or trace rule lists (`--actions FILE`) over the tool calls of named runs, with coverage and unknowns. Read-only.
+
 ## 0.3.81
 
 ### Added
