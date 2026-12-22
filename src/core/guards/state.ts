@@ -15,7 +15,7 @@ import { MAIN_ONLY_LINE } from "../plan-approval.ts";
 import * as q from "../queue/lib.ts";
 import type { Plan } from "../queue/lib.ts";
 import { ownerText, UNANSWERED_PREFIX } from "../rollover.ts";
-import { readLevels, resolveLevel, type Level, type LevelCause } from "../rule-levels.ts";
+import { readLevels, resolveLevel, type Level, type LevelCause, type RuleLevels } from "../rule-levels.ts";
 
 export const ALLOW: Decision = { allow: true, reason: "" };
 
@@ -513,7 +513,12 @@ export function ruleOf(reason: string): string | undefined {
 }
 
 /** Why a refusal stands or falls under guard tuning: a level cause, or tuning itself off. */
-export type RefusalCause = LevelCause | "disabled";
+export type RefusalCause = LevelCause | "disabled" | "unconditional";
+
+/** Guard-only boundary shared by explain and replay; detector kinds are not refusals. */
+export function isGuardRuleId(id: string): boolean {
+	return /^(?:tool|spawn|main|sub)\.[\w.-]+$/.test(id);
+}
 
 export interface RefusalExplanation {
 	id: string;
@@ -535,13 +540,19 @@ export function tuned(d: Decision, cfg: Config): Decision {
 	if (d.allow || !cfg.tuning.guards) return d;
 	const id = ruleOf(d.reason);
 	if (!id) return d;
-	return applyResolution(d, resolveLevel(readLevels(cfg), id).level);
+	return applyResolution(d, resolveRefusal(id, readLevels(cfg), cfg.tuning.guards).effective);
 }
 
 /** Offline twin of `tuned` for one rule id: what a refusal under this id would do, and why. With tuning off the refusal stands whatever the stored level (`disabled`); the configured level is still read for display. */
 export function explainRefusal(id: string, cfg: Config): RefusalExplanation {
-	const res = resolveLevel(readLevels(cfg), id);
-	if (!cfg.tuning.guards) return { id, configured: res.configured, effective: "block", cause: "disabled" };
+	return resolveRefusal(id, readLevels(cfg), cfg.tuning.guards);
+}
+
+/** Effective policy over an in-memory snapshot, without reads or side effects. */
+export function resolveRefusal(id: string, levels: RuleLevels, guardsEnabled: boolean): RefusalExplanation {
+	if (id === "tool.unjudged") return { id, configured: null, effective: "block", cause: "unconditional" };
+	const res = resolveLevel(levels, id);
+	if (!guardsEnabled) return { id, configured: res.configured, effective: "block", cause: "disabled" };
 	return { id, configured: res.configured, effective: res.level, cause: res.cause };
 }
 

@@ -235,6 +235,11 @@ function briefsCommand(cfg: Config, root: string, rest: string[]): number {
 	return 0;
 }
 
+/** Where the configured harness keeps its session traces. */
+export function sessionsRoot(cfg: Config): string {
+	return cfg.adapter?.sessions || join(cfg.paths.home, ".omp", "agent", "sessions");
+}
+
 /** `neurastream traces claims|actions|efficiency|bloat|briefs`: one run by id, or every run touched inside a --since window (briefs: a window only). */
 export async function runTraces(args: string[], opts: { home?: string } = {}): Promise<number> {
 	const sub = args[0];
@@ -249,7 +254,7 @@ export async function runTraces(args: string[], opts: { home?: string } = {}): P
 		console.error(err instanceof ConfigError ? err.message : String(err));
 		return 1;
 	}
-	const root = cfg.adapter?.sessions || join(cfg.paths.home, ".omp", "agent", "sessions");
+	const root = sessionsRoot(cfg);
 	if (sub === "briefs") return briefsCommand(cfg, root, args.slice(1));
 	const rest = args.slice(1);
 	let runId: string | undefined;
