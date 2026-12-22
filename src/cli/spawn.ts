@@ -11,9 +11,9 @@ import { canonicalPlan } from "../core/episodes.ts";
 import { ConfigError, loadConfig, type Config } from "../core/config.ts";
 import { appendRunRow, endRunRow, isTaskCategory, TASK_CATEGORIES } from "../core/oc-run.ts";
 import { briefHashOf, escalateRecovery, gatherRecoveryEvidence, gitRevisionClean, markRecoveryDispatched, recoveryKey, reserveRecovery } from "../core/recovery.ts";
-import { briefBudget, checkSpawn, recordBudgets, reviewSpawnEnd, subCallCap } from "../core/guards.ts";
+import { atRunningCap, briefBudget, briefDifficulty, checkSpawn, recordBudgets, reviewSpawnEnd, subCallCap } from "../core/guards.ts";
 import { defaultRunner } from "../core/mr-sweep.ts";
-import { agentProvider, agentRole, isKeySpentText, reachableAgentsForRole, recordOut, resetEpochFromText, SPENT_UNTIL } from "../core/provider-state.ts";
+import { agentProvider, agentRole, agentsForWork, isKeySpentText, recordOut, resetEpochFromText, SPENT_UNTIL } from "../core/provider-state.ts";
 import { readIndex } from "../core/queue/lib.ts";
 import { rateLimited } from "../core/rate-limit.ts";
 import { recoveryDecision, recordSweepPane, removeSweepPane, sweepDoneSpawns } from "../core/spawn-panes.ts";
@@ -610,19 +610,23 @@ function maybeRecordSpawnRateLimit(cfg: Config, agent: string, text: string, now
 }
 
 /**
- * Finds the next reachable agent with the same functional role as `failedAgent`.
+ * Finds the next reachable agent with the same functional role as `failedAgent`, in the order the
+ * spawn gate uses for the same brief.
  *
  * Args:
  *     cfg (Config): Loaded configuration
  *     failedAgent (string): Agent name that hit a rate limit
  *     now (number): Current unix epoch seconds
+ *     brief (string): Task brief text
+ *     runningJobs (string[] | undefined): Running labels; quota routing leaves capped agents out
  *
  * Returns:
  *     string | null: Next reachable same-role agent name, or null when none are available
  */
-function nextSameRoleAgent(cfg: Config, failedAgent: string, now: number): string | null {
-	const role = agentRole(cfg, failedAgent);
-	return reachableAgentsForRole(cfg, role, now).find((agent) => agent !== failedAgent) ?? null;
+function nextSameRoleAgent(cfg: Config, failedAgent: string, now: number, brief: string, runningJobs: string[] | undefined): string | null {
+	const { difficulty } = briefDifficulty(brief, cfg);
+	const order = agentsForWork(cfg, agentRole(cfg, failedAgent), difficulty, now, (agent) => !atRunningCap(agent, runningJobs, cfg));
+	return order.find((agent) => agent !== failedAgent) ?? null;
 }
 
 /**
@@ -935,7 +939,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}, arm
 			const eventNow = nowSec();
 			const rateLimitHit = maybeRecordSpawnRateLimit(cfg, resolvedProfile.agent, output, eventNow);
 			if (rateLimitHit && attempt === 0) {
-				const nextAgent = nextSameRoleAgent(cfg, resolvedProfile.agent, eventNow);
+				const nextAgent = nextSameRoleAgent(cfg, resolvedProfile.agent, eventNow, brief, runningJobs);
 				if (nextAgent) {
 					keepPane = false;
 					deps.err(`spawn: ${resolvedProfile.agent} hit rate limit; failing over to ${nextAgent}`);
@@ -995,7 +999,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}, arm
 			const eventNow = nowSec();
 			const rateLimitHit = profile ? maybeRecordSpawnRateLimit(cfg, profile.agent, msg, eventNow) : false;
 			if (rateLimitHit && profile && !arm && attempt === 0) {
-				const nextAgent = nextSameRoleAgent(cfg, profile.agent, eventNow);
+				const nextAgent = nextSameRoleAgent(cfg, profile.agent, eventNow, brief, runningJobs);
 				if (nextAgent) {
 					keepPane = false;
 					deps.err(`spawn: ${profile.agent} hit rate limit; failing over to ${nextAgent}`);

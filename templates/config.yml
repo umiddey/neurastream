@@ -37,7 +37,7 @@ spawn:
   direction: right   # where new helpers open: right or down (pane split beside Main) or tab (own new tab)
   start_timeout_ms: 30000   # startup readiness timeout in milliseconds
   timeout_ms: 600000   # default prompt and wait timeout in milliseconds
-  profiles: {}   # per-agent overrides ({harness, fallback_harness, runner, model, provider, role, direction, start_timeout_ms, timeout_ms, args, env})
+  profiles: {}   # per-agent overrides ({harness, fallback_harness, runner, model, provider, role, direction, start_timeout_ms, timeout_ms, args, env, min_difficulty, max_difficulty, quota_account})
   cache_window_min: 5   # minutes a helper may sit idle before Main's resume paths refuse it (its prompt cache is cold; spawn a fresh helper instead); 0 refuses every measurable resume
   recovery_enabled: false   # bounded recovery: true lets an eligible interrupted assignment reserve one replacement under its remaining budget; false = advice only
   cache_window_by_provider: {}   # per-provider overrides of cache_window_min, keyed by provider slug ({zai: 10})
@@ -301,6 +301,8 @@ quota:
   accounts: {}   # account -> {currency, fixed_fee, periods: [{from, to}]} (epoch seconds)
   advisory_enabled: false   # advisory quota lines in provider output; display only, never changes routing (neutral default: off)
   reserves: {}   # "account|window" -> reserve in that window unit; neutral default: none configured (reserve 0)
+  routing_enabled: false   # true orders spawns by phase difficulty and quota left (difficulty 1-3: most quota left first; 4-8: ledger.prefer order)
+  scarce_fraction: 0.2   # share left (0..1) at or below which provider output says "scarce"; label only
 
 notify:
   discord_webhook_file: ""   # file holding the Discord webhook URL; "" = off (README: Notify the owner)

@@ -7,7 +7,7 @@ import { renderBlock } from "../core/agents-md.ts";
 import { nowSec } from "../core/clock.ts";
 import type { Config } from "../core/config.ts";
 import { checkInject } from "../core/guards.ts";
-import { providersLine, reachableAgentsLine } from "../core/provider-state.ts";
+import { providersLine, quotaLines, reachableAgentsLine } from "../core/provider-state.ts";
 import { burdenRule, repoRules } from "../core/repo-rules.ts";
 import { allAdapters, type HarnessAdapter } from "./index.ts";
 import { parseAgentList } from "../runners/herdr/index.ts";
@@ -278,7 +278,7 @@ function clipText(text: string, maxChars: number): string {
 
 /**
  * Builds a tightly capped cross-harness continuity snapshot for a starting Main session:
- * live provider availability (`providersLine`) and role-grouped reachable agents (`reachableAgentsLine`)
+ * live provider availability (`providersLine`), saved quota shares (`quotaLines`) and role-grouped reachable agents (`reachableAgentsLine`)
  * when available, live `herdr` panes (when `HERDR_ENV=1`), up to 10 recent subagent runs (last 6h
  * across all adapters), and up to 4 recent owner/Main turns (last 6h, max 240 chars each).
  * Returns `""` when all sections are empty.
@@ -346,6 +346,7 @@ export function buildContinuitySnapshot(
 
 	const sections: string[] = ["## Cross-Harness Continuity Snapshot"];
 	if (providers) sections.push(providers);
+	sections.push(...quotaLines(cfg, now));
 	if (reachable) sections.push(reachable);
 	if (panes.length > 0) {
 		sections.push(`Live panes:\n${panes.map((p) => `- ${p.name} (${p.kind}, ${p.state}, pane ${p.paneId})`).join("\n")}`);

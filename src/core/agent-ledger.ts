@@ -5,7 +5,7 @@ import { nowSec, strftime } from "./clock.ts";
 import { exitText } from "./help.ts";
 import { formatG, pyFixed, pyFixedWidth } from "./pyfmt.ts";
 import { pyDictInt } from "./pyjson.ts";
-import { outUntil, providersLine } from "./provider-state.ts";
+import { outUntil, providersLine, quotaLines } from "./provider-state.ts";
 import { cmd } from "./proc.ts";
 
 function opt(args: string[], name: string): string | undefined {
@@ -71,6 +71,7 @@ export function agentLedger(args: string[], cfg: Config, source: RunSource): num
 	// other cap line so the spawn decision reads the recorded state, never memory.
 	const providers = providersLine(cfg);
 	if (providers) process.stdout.write(`${providers}\n`);
+	for (const line of quotaLines(cfg)) process.stdout.write(`${line}\n`);
 	// --incident <id>: the cap check runs while Main is spawning the fix for a recorded incident;
 	// then OVER-BUDGET lines must not fail the cap (a ledger bug cannot block its own fix).
 	// Provider slots and the priority check stay binding.

@@ -3,7 +3,9 @@
 
 import { basename, join } from "node:path";
 import type { OwnerTurn, Run, RunSource, TraceEvent, TraceRun, TraceSource, TraceUsage } from "../../core/adapter.ts";
+import { nowSec } from "../../core/clock.ts";
 import type { Config } from "../../core/config.ts";
+import { percentWindow, QUOTA_MAX_AGE, type QuotaReport } from "../../core/provider-state.ts";
 import type { SpawnProfile } from "../../core/runner.ts";
 import { asObj } from "../../core/pyjson.ts";
 import { LEGACY_PRE_TOOL_CMD, LEGACY_STOP_CMD } from "../hook-bridge.ts";
@@ -24,6 +26,7 @@ import {
 	parseIsoSec,
 	parseJsonlRecords,
 	postToolHookStatus,
+	resolveHarnessProvider,
 	runAdapterDoctorCli,
 	runAdapterInstallCli,
 	runHookDoctorChecks,
@@ -581,6 +584,47 @@ export function codexSubagentLaunchSpec(profile: SpawnProfile): { kind: string; 
 	return subagentLaunchSpecFrom("codex", profile, true, defaultArgs);
 }
 
+/**
+ * Takes the newest rate-limit event the Codex CLI logged in the last few minutes.
+ *
+ * Args:
+ *     cfg (Config): Loaded configuration
+ *
+ * Returns:
+ *     Promise<QuotaReport | null>: The login's windows, or null when no recent event or no single provider
+ */
+export async function codexQuota(cfg: Config): Promise<QuotaReport | null> {
+	const provider = resolveHarnessProvider(cfg, { harness: "codex" });
+	if (!provider) return null;
+	const now = nowSec();
+	let newest: { at: number; limits: Record<string, unknown> } | null = null;
+	for (const file of findCodexTranscripts(codexRoot(cfg))) {
+		if ((statMtimeSec(file) ?? 0) <= now - QUOTA_MAX_AGE) continue;
+		for (const rec of parseJsonlRecords(file)) {
+			const payload = asObj(rec.payload);
+			if (rec.type !== "event_msg" || payload?.type !== "token_count") continue;
+			const limits = asObj(payload.rate_limits);
+			const at = parseIsoSec(rec.timestamp);
+			// Other limit ids cover single models Codex does not name here.
+			if (limits?.limit_id !== "codex" || at === null || (newest !== null && at < newest.at)) continue;
+			newest = { at, limits };
+		}
+	}
+	if (newest === null) return null;
+	const { at, limits } = newest;
+	const windows = ["primary", "secondary"].flatMap(key => {
+		const limit = asObj(limits[key]);
+		const minutes = limit?.window_minutes;
+		if (!limit || !isNum(minutes) || !isNum(limit.used_percent)) return [];
+		return percentWindow(
+			{ window: minutes >= 1440 ? `${minutes / 1440}d` : `${minutes / 60}h`, account: "codex-login", scope: "*", source: "codex sessions", observedAt: Math.floor(at), harness: "codex" },
+			limit.used_percent / 100,
+			limit.resets_at,
+		);
+	});
+	return windows.length ? { provider, windows } : null;
+}
+
 /** Registered Codex CLI (`codex`) HarnessAdapter. */
 export const codexAdapter: HarnessAdapter = {
 	...defaultAdapterStubs("codex"),
@@ -602,6 +646,7 @@ export const codexAdapter: HarnessAdapter = {
 	launchMain: (args, cfg) => spawnHarnessMain("codex", args, cfg),
 	install: runCodexInstall,
 	doctor: runCodexDoctor,
+	quota: codexQuota,
 	reviewHookStatus: (cfg) => postToolHookStatus({ name: "codex", hooksFile: codexHooksFile(cfg.paths.home), postToolCmd: CODEX_POST_TOOL_CMD }),
 	subagentLaunchSpec: codexSubagentLaunchSpec,
 	handleHook: handleCodexHook,

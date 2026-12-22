@@ -20,5 +20,7 @@ Cost = the worker's own list cost + Main's steering cost (Main tokens spent on t
   agent-score pairs [--days 7]                              results of `neurastream spawn compare` per model pair: wins, ties, voids, cost, served model
   agent-score backfill-planners [--dry-run] [--since <YYYY-MM-DD|Nd>]
         score every archived closed plan that names a Planner with the same record a close writes; --dry-run prints the counts first, --since cuts by close date
-  agent-score gate <Agent-or-model>                         before a spawn: WARN when the chosen worker ranks below another worker (never blocks)
+  agent-score gate <Agent-or-model> [--role planner] [--plan <plan.md> --phase P2[,P3]]
+        before a spawn: WARN when the chosen worker ranks below another worker (never blocks);
+        with quota.routing_enabled, --plan and --phase name the first pick for that difficulty
   oc-run <Agent> -- <PLAN=... opencode run ...>             (separate wrapper) logs OpenCode runs, which agent-ledger cannot see

@@ -17,7 +17,7 @@ When Main's session file exceeds `rollover.max_session_mb` (default 5 MB) or the
   - Otherwise, a detached niced child runs `guards.rate_limit.probe_cmd` every `probe_interval_s` (300s) up to `max_probes` (288 = 24h).
   - When capacity returns, Main receives a resume turn and chat channels receive a back-online post; an owner message cancels the wait.
 - **Reset time annotation**: Timestamps matching `quota.reset_pattern` are annotated with local time (using `quota.reset_tz` when no zone is explicit).
-- **Live provider state & pick order**: Out-until timestamps from `quota-reset`, task results, rate limits, and harness provider checks are stored in `<queue_state>/provider-out.jsonl`. When `ledger.prefer` lists preferred agents, spawn gates refuse lower-ranked picks while a higher pick's provider is free unless the brief carries `Pick note: <why>`, and refuse briefs claiming a free provider is rate-limited.
+- **Live provider state & pick order**: Out-until timestamps from `quota-reset`, task results, rate limits, and harness provider checks are stored in `<queue_state>/provider-out.jsonl`. When `ledger.prefer` lists preferred agents, spawn gates refuse lower-ranked picks while a higher pick's provider is free unless the brief carries `Pick note: <why>`, and refuse briefs claiming a free provider is rate-limited. Beside the `providers:` line, `quota left:` lines show each provider's remaining share and reset time (see `quota` in [config.md](config.md)); `free` and `out` there mean lockouts only.
 
 ## Chat notifications (`neurastream notify`)
 
