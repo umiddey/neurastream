@@ -5,10 +5,11 @@
 // authenticated phone page; never by a tool call (the state dir is protected) and never from
 // model text. Every tier keeps the owner-only moves owner-only; no tier loosens them.
 
-import { appendFileSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { configFile, loadConfig, type Config } from "./config.ts";
 import { checkEdited, setConfigKeys, yamlValue } from "./config-edit.ts";
+import { withFileLock } from "./file-lock.ts";
 import type { QueuePaths } from "./queue/lib.ts";
 
 export type Tier = "strict" | "opinionated" | "full";
@@ -95,9 +96,12 @@ export function chatGo(text: string, cfg: Config, source: string, word: "chat" |
 export function takeGo(cfg: Config, now = Date.now()): boolean {
 	const file = goFile(cfg.paths);
 	try {
-		const { mtimeMs } = statSync(file);
-		unlinkSync(file); // throws for every caller but one, so one approval has one winner
-		return now - mtimeMs < cfg.autonomy.go_minutes * 60_000;
+		// The lock gives one approval one winner: on macOS two racing unlinks of one file can both succeed.
+		return withFileLock(`${file}.lock`, () => {
+			const { mtimeMs } = statSync(file);
+			rmSync(file);
+			return now - mtimeMs < cfg.autonomy.go_minutes * 60_000;
+		});
 	} catch {
 		return false;
 	}
