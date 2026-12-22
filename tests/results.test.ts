@@ -367,6 +367,22 @@ test("plans are discovered in docs/plans and archive; progress archives and unst
 	expect(stems).toEqual([ALPHA, FIX, GAMMA, NS, OLD].toSorted());
 });
 
+test("a split child or combine survivor links one way: its Goal names the earlier source", () => {
+	const SOURCE = "20261101_0900_source";
+	const LATER = "20261102_0900_decoder";
+	const files = [join(PLANS, `${SOURCE}.md`), join(PLANS, `${LATER}.md`)];
+	try {
+		writeFileSync(files[0]!, planText("Source", ["both consumers decode"], "open", [`- 2026-11-02 09:00 CET Main: split into ${files[1]}. Findings: none`]));
+		writeFileSync(files[1]!, planText("Decoder", [`the decoder split from ${SOURCE}`], "open", []));
+		const plans = loadPlans(CFG);
+		expect(plans.find(p => p.stem === SOURCE)!.parents).toEqual([]);
+		expect(plans.find(p => p.stem === LATER)!.parents).toEqual([SOURCE]);
+		expect(chains(plans, null).find(c => c.stem === SOURCE)!.stems).toEqual([SOURCE, LATER]);
+	} finally {
+		for (const file of files) rmSync(file, { force: true });
+	}
+});
+
 test("a two-plan chain closes only when its fix closes", () => {
 	// The closed FIX write is undone: later cases own their snapshots instead of inheriting this one.
 	const fixPath = join(PLANS, `${FIX}.md`);
