@@ -191,6 +191,23 @@ test("a stale go is refused and removed", () => {
 	expect(existsSync(goFile(cfg.paths))).toBe(false);
 });
 
+test("four processes racing for 200 approvals win exactly 200", async () => {
+	const race = join(root, "race");
+	for (let i = 0; i < 200; i++) {
+		mkdirSync(join(race, String(i)), { recursive: true });
+		writeFileSync(join(race, String(i), "autonomy-go"), "");
+	}
+	// All four start on the same clock tick, so they meet at the same approvals.
+	const script = `import { takeGo } from ${JSON.stringify(join(import.meta.dir, "../src/core/autonomy.ts"))};
+while (Date.now() < ${Date.now() + 1500}) {}
+let won = 0;
+for (let i = 0; i < 200; i++) if (takeGo({ paths: { queue_state: ${JSON.stringify(race)} + "/" + i }, autonomy: { go_minutes: 10 } })) won++;
+console.log(won);`;
+	const procs = Array.from({ length: 4 }, () => Bun.spawn([process.execPath, "-e", script], { env: { ...process.env, HOME: root }, stdout: "pipe" }));
+	const won = await Promise.all(procs.map(async p => Number(await new Response(p.stdout).text())));
+	expect(won.reduce((a, b) => a + b, 0)).toBe(200);
+});
+
 test("takeGo with no file at all is false", () => {
 	expect(takeGo(cfg)).toBe(false);
 });

@@ -98,6 +98,10 @@ describe("no-push (plan P2): commands, not words", () => {
 		expect(refused(noPush, bash("npm publish"), [])).toBe(false);
 	});
 
+	test("refuses a push after an input redirect from a substitution", () => {
+		expect(refused(noPush, bash("xargs < $(echo list) git push"), [])).toBe(true);
+	});
+
 	test("refuses MR and PR merges", () => {
 		expect(refused(noPush, bash("glab mr merge 3"), [])).toBe(true);
 		expect(refused(noPush, bash("gh pr merge 3"), [])).toBe(true);

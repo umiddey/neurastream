@@ -5,13 +5,13 @@
 // through: the recorded fail-before.
 
 import { afterAll, beforeEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ToolEvent } from "../src/core/adapter.ts";
 import type { Config } from "../src/core/config.ts";
 import { loadConfig } from "../src/core/config.ts";
-import { checkTool } from "../src/core/guards.ts";
+import { checkTool, writeWindow } from "../src/core/guards.ts";
 
 const roots: string[] = [];
 const queueEnvBefore = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith("QUEUE_")));
@@ -67,4 +67,58 @@ test("tier strict refuses Main's git push without the approve phrase", () => {
 	const d = checkTool(mainEvent("bash", { command: "git push origin feat/toy" }), cfg);
 	expect(d.allow).toBe(false);
 	expect(d.reason).toBe('main-guard: tier strict — type "go push" to approve one push/merge [rule main.push-merge]');
+});
+
+const goFile = () => join(cfg.paths.queue_state, "autonomy-go");
+const bash = (command: string, agent: "main" | "sub" = "main") => checkTool({ ...mainEvent("bash", { command }), agent, agentId: agent === "main" ? "main" : "Impl1" }, cfg);
+
+test("a mixed call is refused and keeps the approval; the push alone spends it once", () => {
+	writeFileSync(goFile(), "");
+	for (const [command, beside] of [
+		["git push origin a && git push origin b", "a second external effect"],
+		["git push && npm publish", "a second external effect"],
+		["echo x > a.ts && git push", "a local edit ("],
+		["git push &> a.ts", "a local edit (a.ts)"],
+		["git push 1> a.ts", "a local edit (a.ts)"],
+		["git push >| a.ts", "a local edit (a.ts)"],
+		["git push > $(echo a.ts)", "an unknown effect (a redirect to a substitution)"],
+		["git push > $(echo a.ts) 2> /dev/null", "an unknown effect (a redirect to a substitution)"],
+		["bun run build && git push", "an unknown effect (bun run build)"],
+		["for b in a b; do git push origin $b; done", "an unknown effect ("],
+		["xargs git push < b", "an unknown effect (xargs git push)"],
+	] as const) {
+		const d = bash(command);
+		expect([command, d.allow]).toEqual([command, false]);
+		expect(d.reason).toContain(`mixes an external command with ${beside}`);
+		expect(d.reason).toEndWith("[rule main.push-merge]");
+		expect(existsSync(goFile())).toBe(true);
+	}
+	expect(bash("cd . && git push 2>&1 | tail -5").allow).toBe(true);
+	expect(existsSync(goFile())).toBe(false);
+	expect(bash("git push").reason).toContain('type "go push"');
+});
+
+test("a helper is held the same way", () => {
+	expect(bash("git push", "sub").reason).toContain("[rule main.push-merge]");
+	writeFileSync(goFile(), "");
+	expect(bash("git commit -qm x && git push", "sub").allow).toBe(false);
+	expect(existsSync(goFile())).toBe(true);
+	expect(bash("git push", "sub").allow).toBe(true);
+	expect(bash("git push", "sub").allow).toBe(false);
+});
+
+test("a call another rule refuses keeps the approval", () => {
+	writeFileSync(goFile(), "");
+	expect(bash(`git push && sort ${join(repo, "docs/plans/20261024_0100_test.md")}`).reason).toContain("[rule tool.shell-plan]");
+	expect(existsSync(goFile())).toBe(true);
+});
+
+test("a rule tuned to tell does not let an unapproved push through", () => {
+	cfg = { ...cfg, tuning: { ...cfg.tuning, guards: true } };
+	writeFileSync(join(cfg.paths.queue_state, "rule-levels.json"), JSON.stringify({ rules: { "main.call-budget": { level: "tell", date: "2026-12-22" } } }));
+	writeWindow({ used: [], windowStart: 0, mainCalls: cfg.guards.main_max_calls, mainCallsStart: Math.floor(Date.now() / 1000) }, cfg.paths);
+	const told = bash("ls");
+	expect(told.allow).toBe(true);
+	expect(told.reason).toContain("[rule main.call-budget]");
+	expect(bash("git push").reason).toContain("[rule main.push-merge]");
 });

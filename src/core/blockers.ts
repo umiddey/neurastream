@@ -194,7 +194,8 @@ function scan(src: string, out: ShellSegment[], onRedirect?: (operator: string) 
 		const w = st.word;
 		if (!w) return;
 		st.word = null;
-		if (w.text === "" && !w.quoted) return; // an unquoted empty word only comes from a $() substitution
+		// An unquoted empty word only comes from a $() substitution; as a redirect target it still counts.
+		if (w.text === "" && !w.quoted && (!st.redir || st.redir === "heredoc")) return;
 		const word: ShellWord = { text: w.text, raw: src.slice(w.start, end), quoted: w.quoted };
 		const kind = st.redir;
 		if (!kind) {
@@ -439,7 +440,7 @@ interface ShellCommand {
 }
 
 /** Resolve the command a segment runs, skipping leading assignments, shell keywords, wrapper words, options, and durations. */
-function commandOf(seg: ShellSegment): ShellCommand | null {
+export function commandOf(seg: ShellSegment): ShellCommand | null {
 	let k = 0;
 	for (; k < seg.words.length; k++) {
 		const w = seg.words[k];

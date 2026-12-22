@@ -3,7 +3,7 @@
 import path from "node:path";
 import type { Decision, RunSource, ToolEvent } from "../adapter.ts";
 import { currentPlanner, currentTier, takeGo } from "../autonomy.ts";
-import { executed, remoteEffect } from "../blockers.ts";
+import { commandOf, executed, remoteEffect } from "../blockers.ts";
 import { nowSec } from "../clock.ts";
 import type { Config } from "../config.ts";
 import { removalFlags, stagedDiff, type RemovalFlag } from "../diff-check.ts";
@@ -18,6 +18,7 @@ import {
 	ALLOW,
 	bypassRegExp,
 	deny,
+	editWindowEndMs,
 	helperPlan,
 	type HelperPlan,
 	log,
@@ -25,6 +26,7 @@ import {
 	MAIN_PLAN_FILE,
 	mainCallsCapOn,
 	mainCallsExpired,
+	mainEditLimit,
 	readStaffingEntries,
 	readWindow,
 	recordMainReads,
@@ -327,14 +329,6 @@ function mainTool(e: ToolEvent, input: Record<string, unknown>, cfg: Config, run
 		return why ? deny(`main-guard: ${why}`, "main.task-launch") : advice.length ? { ...ALLOW, inject: advice.join("\n") } : ALLOW;
 	}
 	if (cfg.guards.shell_tools.includes(e.tool)) {
-		// Strict landing gate (20261025_1940 P2, P5): in tier strict every push/merge waits for the
-		// owner's approve phrase (autonomy.go_phrase, default "go push"); the landing that consumes
-		// it goes through. Opinionated and full keep today's allowance. Owner-only rules above are
-		// untouched.
-		if (landingCommand(input) && currentTier(cfg) === "strict" && !takeGo(cfg)) {
-			log(cfg.paths.guard_log, "BLOCK landing: tier strict, no approve phrase rule=main.push-merge");
-			return deny(`main-guard: tier strict — type "${cfg.autonomy.go_phrase}" to approve one push/merge`, "main.push-merge");
-		}
 		const command = String(input?.command ?? input?.code ?? "");
 		const why = bypassLaunch(command, cfg, "main", runs);
 		if (why) return deny(`main-guard: ${why}`, "main.bypass-launch");
@@ -478,12 +472,61 @@ function mainCallWarn(e: ToolEvent, cfg: Config): string {
 	});
 }
 
+/** True when one more file change by Main would be refused; countEdit says so only after the call ran. */
+function windowFull(cfg: Config): boolean {
+	const w = readWindow(cfg.paths);
+	const used = Date.now() < editWindowEndMs(w, cfg) ? w.used.length : 0;
+	return used >= mainEditLimit(cfg, currentTier(cfg)) && !tuned(deny("", "main.edit-window"), cfg).allow;
+}
+
+/** What a call does beside its one external command, or null when that command is alone. Anything not known to be a read counts. */
+function besideRemote(e: ToolEvent, input: Record<string, unknown>, cfg: Config): string | null {
+	if (typeof input.command !== "string") return `an unknown effect (${e.tool} code)`;
+	const segs = executed(input.command);
+	const remote = segs.filter(remoteEffect);
+	if (remote.length > 1) return "a second external effect";
+	const dynamic: string[] = [];
+	const writes = q.shellWriteTargets(e.tool, input, e.cwd, cfg.paths, dynamic);
+	// The splitter's targets too: shellWriteTargets misses `&>`, `1>`, `>|` and a target that is only a substitution ("").
+	const target = dynamic[0] ?? writes[0] ?? segs.flatMap(seg => seg.writes).find(w => !/^\/dev\/(null|stdout|stderr|tty)$/.test(w));
+	if (target === "" || (target && q.dynamicWord(target))) return `an unknown effect (a redirect to ${target || "a substitution"})`;
+	if (target) return `a local edit (${target})`;
+	for (const seg of segs) {
+		const words = seg.words.map(w => w.text);
+		// A wrapper or keyword before the external command (xargs, a loop) can run it more than once.
+		if (seg === remote[0] ? commandOf(seg)?.headIndex !== 0 : !plainSegment(words, false)) return `an unknown effect (${words.join(" ").slice(0, 60)})`;
+	}
+	return null;
+}
+
+/**
+ * The external-effect gate (plan 20261213_0203 P2), for Main and helpers. A file change can be put
+ * back after a call; a push, merge, publish or release cannot. So in tier strict, or once Main's edit
+ * window is full, it must be alone in its call, and in strict it also spends the owner's approval.
+ * Runs last, on the tuned decision: a call another rule refused spends no approval.
+ */
+function remoteGate(e: ToolEvent, d: Decision, cfg: Config): Decision {
+	const input = e.input ?? {};
+	if (!d.allow || !cfg.guards.shell_tools.includes(e.tool) || !landingCommand(input)) return d;
+	const tier = currentTier(cfg);
+	if (tier !== "strict" && !(e.agent === "main" && windowFull(cfg))) return d;
+	const beside = besideRemote(e, input, cfg);
+	if (!beside && (tier !== "strict" || takeGo(cfg))) return d;
+	log(cfg.paths.guard_log, `BLOCK landing: tier ${tier}, ${beside ? "mixed call" : "no approve phrase"} rule=main.push-merge`);
+	return deny(
+		beside
+			? `main-guard: tier ${tier} — this call mixes an external command with ${beside}. A push, merge, publish or release cannot be put back: run it in its own call. No approval was spent`
+			: `main-guard: tier strict — type "${cfg.autonomy.go_phrase}" to approve one push/merge`,
+		"main.push-merge",
+	);
+}
+
 /**
  * pre-tool: plan-guard checkCall for subs (protected files, budget, plan-edit rules, blockers)
- * plus, for Main, the spawn gates and the project-file edit window.
+ * plus, for Main, the spawn gates and the project-file edit window; the external-effect gate last.
  */
 export function checkTool(e: ToolEvent, cfg: Config, runs?: RunSource): Decision {
-	return tuned(checkToolRules(e, cfg, runs), cfg);
+	return remoteGate(e, tuned(checkToolRules(e, cfg, runs), cfg), cfg);
 }
 
 /**
