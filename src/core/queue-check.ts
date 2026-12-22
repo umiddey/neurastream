@@ -1,6 +1,7 @@
 import path from "node:path";
 import type { Run, RunSource } from "./adapter.ts";
 import { heldByOther, type ClaimStore } from "./claims.ts";
+import { nowSec } from "./clock.ts";
 import type { Config } from "./config.ts";
 import { canonicalPlan } from "./episodes.ts";
 import { activePlans, allowedAgents, expandHome, gitTop, holdWarnings, queueDependencies, queueProblems, queueSummary, realish, reviewAgentsProblem, type Plan } from "./queue/lib.ts";
@@ -84,7 +85,7 @@ export function shareLines(cfg: Config, plans: Plan[], claims: Pick<ClaimStore, 
 // One index (20261024_1400_one_index): the main index lists plan files directly, so there are no
 // repo INDEX.md files to git-check and no work_roots scan; the queue problems carry the
 // worktree-placement and one-plan-one-worktree rules instead.
-export function queueCheck(args: string[], cfg: Config): number {
+export function queueCheck(args: string[], cfg: Config, runs: RunSource): number {
 	if (args.includes("--priority-ids")) {
 		for (const p of activePlans(cfg.paths)) if (p.priorityId && !p.waiting && p.status === "open") console.log(p.priorityId);
 		return 0;
@@ -95,6 +96,7 @@ export function queueCheck(args: string[], cfg: Config): number {
 	const plans = activePlans(cfg.paths);
 	const holds = recheckHolds(cfg, plans);
 	console.log(queueSummary(cfg.paths, cfg.review.agents, claims, Infinity));
+	for (const line of shareLines(cfg, plans, claims, runs, nowSec())) console.log(line);
 	for (const line of teamSummaryLines(cfg, views, Infinity)) console.log(line);
 	for (const line of staleHoldLines(holds, plans)) console.log(line);
 	// main-start prints the sweep itself and passes this so the child bin does not print it twice.

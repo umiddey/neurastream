@@ -2,7 +2,7 @@
 // at the first hyphen, so "ban-blocks-guard-noted-recorded-be9d" was read as "ban" and never cleared.
 // Whitespace is required before the separator; a different name does not clear this ban.
 
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,7 +10,7 @@ import { join } from "node:path";
 import type { Run } from "../src/core/adapter.ts";
 import type { ClaimStore } from "../src/core/claims.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
-import { shareLines } from "../src/core/queue-check.ts";
+import { queueCheck, shareLines } from "../src/core/queue-check.ts";
 import { activePlans, cancelledMatches, DONE_CLAIM_SINCE, holdWarnings, queueDependencies, queueProblems, queueReadiness, queueSummary, readPlans, type Plan } from "../src/core/queue/lib.ts";
 
 const BAN = "ban-blocks-guard-noted-recorded-be9d";
@@ -379,6 +379,32 @@ test("shares: a brief counts for its own plan, not for the plan on its Priority 
 	const text = JSON.stringify([{ type: "text", text: `Priority skip: ${app} — owner: "do the lib first"\nPlan: ${lib}\nStop.` }]);
 	const run = fakeRun({ messages: [{ role: "user", cost: null, ts: null, text }] });
 	expect(shares([app, lib], () => [run])[0]).toStartWith("Shares (24h calls): app 0% of 50%, lib 100% of 50%;");
+});
+
+test("shares: queue-check prints the lines after the summary, keeps its exit code, and --priority-ids reads no runs", () => {
+	boot();
+	const app = sharePlan(APP, "1200_app");
+	writeFileSync(join(AGENT, "INDEX.md"), `${app}\n`);
+	const now = Date.now() / 1000;
+	let reads = 0;
+	const source = { listRuns: () => { reads++; return [fakeRun({ plan: app, startedAt: now, lastWriteAt: now })]; }, mainSession: () => null };
+	const check = (args: string[], weights: Record<string, number>): { code: number; lines: string[] } => {
+		const log = spyOn(console, "log").mockImplementation(() => {});
+		try {
+			const code = queueCheck(args, { ...cfg, queue: { ...cfg.queue, shares: weights } }, source);
+			return { code, lines: log.mock.calls.map(call => String(call[0])) };
+		} finally {
+			log.mockRestore();
+		}
+	};
+	const off = check(["--no-mr-sweep"], {});
+	expect(reads).toBe(0);
+	const on = check(["--no-mr-sweep"], { [APP]: 1 });
+	expect(on.code).toBe(off.code);
+	expect(on.lines).toEqual([off.lines[0]!, "Shares (24h calls): app 100% of 100%; other repositories 0, no plan 0", `Next by share: ${app} (#1, app)`, ...off.lines.slice(1)]);
+	expect(reads).toBe(1);
+	check(["--priority-ids"], { [APP]: 1 });
+	expect(reads).toBe(1);
 });
 
 test("shares: zero history or a throwing source falls back to index order", () => {

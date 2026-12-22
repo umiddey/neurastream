@@ -126,7 +126,7 @@ function runCheck(cfg: Config, args: string[] = []): { code: number; out: string
 	// cannot leak into the test files that run after this one.
 	const queueEnvBefore = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith("QUEUE_")));
 	try {
-		return { code: queueCheck(args, cfg), out: lines.join("\n") };
+		return { code: queueCheck(args, cfg, { listRuns: () => [], mainSession: () => null }), out: lines.join("\n") };
 	} finally {
 		console.log = orig;
 		for (const k of Object.keys(process.env)) if (k.startsWith("QUEUE_")) delete process.env[k];

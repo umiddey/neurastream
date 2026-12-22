@@ -20,6 +20,7 @@ import {
 	installClaude,
 } from "../src/adapters/claude/adapter.ts";
 import { getAdapter } from "../src/adapters/index.ts";
+import { createTranscriptRunSource } from "../src/adapters/shared.ts";
 import { loadConfig } from "../src/core/config.ts";
 import type { SpawnProfile } from "../src/core/runner.ts";
 
@@ -27,6 +28,25 @@ const TMP = mkdtempSync("/tmp/neurastream-home-claude-");
 
 afterAll(() => {
 	rmSync(TMP, { recursive: true, force: true });
+});
+
+test("a transcript last written before the window is never parsed", () => {
+	const since = 1_790_000_000;
+	const old = join(TMP, "old.jsonl");
+	const edge = join(TMP, "edge.jsonl");
+	writeFileSync(old, "");
+	writeFileSync(edge, "");
+	utimesSync(old, since - 1, since - 1);
+	utimesSync(edge, since, since);
+	const built: string[] = [];
+	const source = createTranscriptRunSource(() => [old, edge], file => {
+		built.push(file);
+		return null;
+	});
+	source.listRuns(since);
+	expect(built).toEqual([edge]);
+	source.listRuns(0);
+	expect(built).toEqual([edge, old, edge]);
 });
 
 test("claudeAdapter is registered and builds subagentLaunchSpec with optional model and env", () => {
