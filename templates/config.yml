@@ -24,6 +24,12 @@ paths:
 # Which adapter (docs/adapter.md) serves runs, traces, launch, install and doctor.
 harness: omp   # the adapter that serves runs, traces, launch, install and doctor
 
+free_fallback:
+  enabled: false   # Opt in to read-only free-model suggestions and daily catalog refresh.
+  provider: openrouter   # Configured provider slug whose public free-model catalog is read.
+  warn_days: 7   # Warn when a cached free model expires within this many UTC days.
+  url: "https://openrouter.ai/api/v1/models"   # Public HTTPS catalog URL; no API key is read or sent.
+
 # Cross-harness helper spawn runner settings and per-agent profiles.
 spawn:
   default_runner: herdr   # runner backend used when spawning helper panes
