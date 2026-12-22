@@ -1,5 +1,5 @@
 import { afterAll, expect, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -42,7 +42,7 @@ import { prepareReplayResults, replayResults, type PlanNode } from "../src/core/
 import * as resultsModule from "../src/core/results.ts";
 import { prepareReplayRecovery, replayRecovery } from "../src/core/episodes.ts";
 
-const TMP = mkdtempSync(join(tmpdir(), "metrics-"));
+const TMP = realpathSync(mkdtempSync(join(tmpdir(), "metrics-"))); // macOS: /var is a link to /private/var
 // Inherited QUEUE_* paths are the bunfig preload's job now (plan 20261031_0911 P3).
 afterAll(() => {
 	rmSync(TMP, { recursive: true, force: true });
