@@ -7,6 +7,19 @@
   - `agent-score accept` awards points only for commits Main accepted, weighted by phase `difficulty: N`, ranked per dollar and per hour.
   - `agent-score validate <Agent> --plan <plan.md> --phase <P> --evidence <report.md> --section "<heading>"` scores no-commit validation phases backed by a ticked phase and a matching `heavy-run` log record.
   - `agent-score gate` recommends an agent respecting `ledger.prefer` when set, otherwise by score.
+  - `agent-score pairs [--days N]` prints the results of model comparisons per model pair: wins with a 95% Wilson interval, ties, voids, undecided trials, possible leaks, cost and served model. A missing transcript prints `unknown`. Reviewer cost is not included.
+
+### Model comparisons (`neurastream spawn compare`)
+
+Two implementers do the same task, and a reviewer who does not know the models picks one patch. You need two open plans with the same text from the first section to `## Progress`, each with its own clean worktree and branch at the same commit.
+
+1. `spawn compare start --id t1 --agents <a>,<b> --plans <p1>,<p2> --phase P1 --brief-file <file> --calls 200 --trust tests/a.test.ts` starts both arms. `--calls` is the total for both. `--trust` lists the files that decide the check; an arm that changes one is refused. Add `--dry-run` to only see the problems. The same command again shows the state and starts only an arm that never started.
+2. `spawn compare judge --id t1`, after both arms ended and committed, runs the done check on each commit and writes the packet with patch A and patch B. Give the packet to a reviewer.
+3. `spawn compare verdict --id t1 --packet <sha256> --pick A|B|tie` records the choice and then prints which arm to merge. A tie selects A, which was drawn by chance.
+
+- Stop an arm with `spawn stop <pane_id>` (`spawn list` shows it). A lost or stopped trial ends with `verdict --id t1 --pick void --note "<why>"`; use a new id for the next one.
+- `queue-close` lets only the selected arm close as complete. Close the winner first, then cancel the other plan. Uncommitted and unmerged work is never deleted.
+- `agent-score` counts an arm only after it was selected.
 
 ## Trace audits (`neurastream traces`)
 

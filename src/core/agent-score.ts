@@ -15,7 +15,8 @@ import { REVIEW_LINE } from "./guards/review.ts";
 import { archivedPlans } from "./queue-finished.ts";
 import { closeTime } from "./results.ts";
 import { efficiencyRules, runEfficiency } from "./trace-efficiency.ts";
-import { isTaskCategory, TASK_CATEGORIES } from "./oc-run.ts";
+import type { ArmRow } from "./compare.ts";
+import { armWon, isTaskCategory, readRunRows, TASK_CATEGORIES, unselectedArms, type CompareArm } from "./oc-run.ts";
 
 function opt(args: string[], name: string): string | undefined {
 	const i = args.indexOf(name);
@@ -214,6 +215,7 @@ function ocRuns(cfg: Config, cut: number): { agent: string; model: string; launc
 	for (const line of readFileSync(path, "utf8").split("\n")) {
 		if (!line.trim()) continue;
 		const r = JSON.parse(line) as Record<string, unknown>;
+		if (r.compare && !armWon(r.compare as CompareArm)) continue;
 		const end = typeof r.end === "number" ? r.end : undefined;
 		const start = Number(r.start);
 		if ((end ?? start) < cut) continue;
@@ -239,6 +241,7 @@ function ocRuns(cfg: Config, cut: number): { agent: string; model: string; launc
 
 /** Resolve one compatible attempt; a reused name alone cannot select an outcome's recipient. */
 function namedRunEvidence(cfg: Config, source: RunSource, agent: string, rest: string[]): Record<string, unknown> | null {
+	if (unselectedArms(cfg).has(agent)) return null;
 	const cut = nowSec() - cfg.score.board_days * 86400;
 	const oc = ocRuns(cfg, cut).filter(candidate => candidate.agent === agent);
 	// A rate-limited attempt whose name failed over to the next agent did no work: never its recipient.
@@ -494,8 +497,9 @@ function table(days: number, cfg: Config, source: RunSource): {
 	// observation of one attempt collapses before any row grows (plan 20261213_0302 P3).
 	const attempts: Attempt[] = [];
 	const seen = new Set<string>();
+	const unselected = unselectedArms(cfg);
 	for (const r of listed) {
-		if (r.kind !== "sub") continue;
+		if (r.kind !== "sub" || unselected.has(r.id)) continue;
 		const key = attemptKey(r.id, r.launchStart);
 		if (seen.has(key)) continue;
 		seen.add(key);
@@ -706,6 +710,31 @@ function wilson(x: number, n: number): { lo: number; hi: number } {
 	const center = (p + z * z / (2 * n)) / denom;
 	const half = (z * Math.sqrt((p * (1 - p) + z * z / (4 * n)) / n)) / denom;
 	return { lo: Math.max(0, center - half), hi: Math.min(1, center + half) };
+}
+
+/** `pairs`: what the comparisons of the window decided, per model pair. Cost and served model come from each arm's transcript run. */
+function pairsReport(days: number, cfg: Config, source: RunSource): void {
+	const cut = nowSec() - days * 86400;
+	const runs = new MultiRunSource([source]).listRuns(cut, { subOnly: true });
+	const runOf = (arm?: ArmRow): Run | undefined => arm && matchRunEvidence(runs, { agent: arm.agent });
+	const rows = (readRunRows(cfg) as ArmRow[]).filter(r => r?.compare && r.start >= cut);
+	const trials = [...Map.groupBy(rows, r => r.compare.id).values()].map(t => t.toSorted((a, b) => (a.model < b.model ? -1 : 1)));
+	for (const [pair, group] of Map.groupBy(trials, t => t.map(a => a.model).join(" vs "))) {
+		const results = group.map(([a, b]) => {
+			const served = runOf(a)?.scoreModel ?? "unknown";
+			return served !== "unknown" && served === runOf(b)?.scoreModel ? "void" : a!.compare.result ?? "undecided";
+		});
+		const count = (result: string): number => results.filter(r => r === result).length;
+		const decided = count("win") + count("loss");
+		printText(`${pair}: ${group.length} trial(s), ${count("tie")} tie, ${count("void")} void, ${count("undecided")} undecided, ${group.filter(t => t[0]!.compare.leak).length} possible leak`);
+		for (const [i, { model }] of group[0]!.entries()) {
+			const wins = count(i ? "loss" : "win");
+			const range = wilson(wins, decided);
+			const cost = group.reduce((sum, t) => sum + (runOf(t[i])?.scoreCost || NaN), 0);
+			printText(`  ${model}: ${wins} of ${decided} decided${decided ? ` (95% Wilson ${pyPercent0(range.lo)} to ${pyPercent0(range.hi)})` : ""}, cost ${Number.isNaN(cost) ? "unknown" : pyFixed(cost, 2)}, served ${[...new Set(group.map(t => runOf(t[i])?.scoreModel ?? "unknown"))].join(", ")}`);
+		}
+	}
+	printText("Reviewer cost is not included.");
 }
 
 /** P2: category-filtered cohort view on the agent-score board. Aggregates all attempts in
@@ -1105,6 +1134,10 @@ export function agentScore(args: string[], cfg: Config, source: RunSource, trace
 		}
 		if (cmd === "board") {
 			board(Number(rest.includes("--days") ? needOpt(rest, "--days") : cfg.score.board_days), cfg, source);
+			return 0;
+		}
+		if (cmd === "pairs") {
+			pairsReport(Number(opt(rest, "--days") ?? cfg.score.board_days), cfg, source);
 			return 0;
 		}
 		if (cmd === "cohort") {

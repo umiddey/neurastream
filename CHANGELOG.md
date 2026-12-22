@@ -4,6 +4,7 @@
 
 ### Added
 
+- `neurastream spawn compare start|judge|verdict`: two models do the same task with equal terms, a reviewer who does not know the models picks one patch, and `queue-close` lets only the selected arm close as complete. `agent-score pairs` prints the results per model pair; other scores count an arm only after it was selected.
 - `neurastream rules replay`: preview a guard level over recorded firings, or trace rule lists (`--actions FILE`) over the tool calls of named runs, with coverage and unknowns. Read-only.
 
 ## 0.3.81
