@@ -17,13 +17,15 @@ export interface FreeCache {
 	provider: string;
 	models: FreeModel[];
 }
+export function freeFallbackConfigured(cfg: Config): boolean {
+	const { provider } = cfg.free_fallback;
+	return cfg.ledger.providers.includes(provider) || Object.values(cfg.spawn.profiles).some(p => p.provider === provider);
+}
 /** Configuration plus the kept out-state is the only availability signal; never inspect keys. */
 export function freeFallbackProblem(cfg: Config, now = nowSec()): string | null {
 	const { enabled, provider } = cfg.free_fallback;
 	if (!enabled) return "free-models: disabled (set free_fallback.enabled true to opt in)";
-	if (!cfg.ledger.providers.includes(provider) && !Object.values(cfg.spawn.profiles).some(p => p.provider === provider)) {
-		return `free-models: provider ${provider} is not configured`;
-	}
+	if (!freeFallbackConfigured(cfg)) return `free-models: provider ${provider} is not configured`;
 	if (outUntil(cfg, provider, now) !== null) return `free-models: provider ${provider} is out; free models are blocked too`;
 	return null;
 }
