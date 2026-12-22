@@ -19,7 +19,7 @@ bun scripts/ui-preview.ts /tmp/preview.html [--tab now|queue|agents|spend|knowle
 ```
 
 ### Tabs
-- **Now**: 24h summary tiles (needs-you count, spend sparkline, agent runs, open plans), `WAITING on owner:` question/task cards with one-tap answers (`Yes` / `No` / `Reply…` / `Done`), "Tell Main" message box (text + up to 4 images, kept 12 hours), and the top 8 ranked queue rows.
+- **Now**: Unresolved `WAITING on owner:` decisions first, ordered by direct dependent plan count (queue order breaks ties); answered decisions follow while Main handles them. Cards show Do / Stuck / Why you, direct impact and one-tap answers (`Yes` / `No` / `Reply…` / `Done`). Replies bind to the full displayed question: a changed question requires a reload; cleared questions still pass the reply to Main. Below: "Tell Main" (text + up to 4 images, kept 12 hours), 24h summary tiles, current workers, machine health, recent CI, saved Results and the top 8 queue rows. Now reads only the Results cache, never session history or a build; counts appear only for a cache less than one hour old. Missing or stale Results are labelled unknown/stale; open Results to update them.
 - **Queue**: Full ranked `INDEX.md` list with drag-and-drop and tap reorder controls (`↑ top` / `↑` / `↓`). Reorders respect `Waits on:` dependencies and notify Main.
 - **Agents**: Live running agents, `agent-score` board, open incidents (including `False alarm` / `It's a bug — plan it` buttons for finding incidents), recent merges/CI, and machine health.
 - **Spend**: 24h spend tile paired with per-model spend breakdown.
