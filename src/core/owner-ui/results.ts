@@ -62,7 +62,7 @@ export interface ResultsView {
 }
 
 /** Saved numbers older than this start a fresh background build. */
-const RESULTS_MAX_AGE_SEC = 3600;
+export const RESULTS_MAX_AGE_SEC = 3600;
 /** A build that failed or got killed is retried no sooner than this. */
 const RESULTS_RETRY_SEC = 600;
 
@@ -112,22 +112,28 @@ export const noopResultsBuild: ResultsBuild = done => {
 let buildRunning = false;
 let lastBuildStart = 0;
 
-/** Reads the saved numbers and, when they are missing or stale, starts one build in the background. */
-export function resultsView(now: number, build: ResultsBuild, paths: Pick<QueuePaths, "queue_state">): ResultsView {
-	let saved: { at: number; data: ResultsData } | null = null;
+/** Reads only the saved Results file; never starts a build or reads session history. */
+export function savedResultsView(paths: Pick<QueuePaths, "queue_state">): ResultsView {
+	let saved: { at?: number; data?: ResultsData } | null = null;
 	try {
 		saved = JSON.parse(readFileSync(resultsCachePath(paths), "utf8"));
 	} catch {
-		// No build has finished yet.
+		// No build has finished yet, or the cache is unreadable.
 	}
-	if ((!saved || now - saved.at >= RESULTS_MAX_AGE_SEC) && !buildRunning && now - lastBuildStart >= RESULTS_RETRY_SEC) {
+	return { data: saved?.data ?? null, at: typeof saved?.at === "number" && Number.isFinite(saved.at) ? saved.at : null, building: false };
+}
+
+/** Reads the saved numbers and, when they are missing or stale, starts one build in the background. */
+export function resultsView(now: number, build: ResultsBuild, paths: Pick<QueuePaths, "queue_state">): ResultsView {
+	const saved = savedResultsView(paths);
+	if ((!saved.data || saved.at === null || now - saved.at >= RESULTS_MAX_AGE_SEC) && !buildRunning && now - lastBuildStart >= RESULTS_RETRY_SEC) {
 		buildRunning = true;
 		lastBuildStart = now;
 		build(() => {
 			buildRunning = false;
 		});
 	}
-	return { data: saved?.data ?? null, at: saved?.at ?? null, building: buildRunning };
+	return { data: saved.data, at: saved.at, building: buildRunning };
 }
 
 /** One y axis choice: where the number sits on a release side and which way is better. */

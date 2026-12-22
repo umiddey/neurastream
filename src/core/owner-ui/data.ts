@@ -16,7 +16,7 @@ import { activePlans, expandHome, openWaits, queueDependencies, queueReadiness, 
 import { summaryHolder, teamPlans, teamViews, type TeamPlanRow, type TeamView } from "../team-client.ts";
 import { recheckHolds, staleFiles, type HoldRunner } from "../waiting-check.ts";
 import { inboxPath, recentOwnerMessages, type MessageRow } from "./messages.ts";
-import { noopResultsBuild, resultsView, type ResultsBuild, type ResultsView } from "./results.ts";
+import { noopResultsBuild, resultsView, savedResultsView, type ResultsBuild, type ResultsView } from "./results.ts";
 
 export interface QuestionRow {
 	plan: string;
@@ -39,8 +39,8 @@ export interface QuestionRow {
 	team?: string;
 }
 
-/** The newest inbox record that carries an answer for this plan, if any. A missing or torn inbox is simply "no answer". */
-function lastAnswerFor(plan: string, paths: Pick<QueuePaths, "queue_state">): { answer: string; at: number } | null {
+/** Only the newest valid answer can answer the current question; never fall back to older history. */
+function lastAnswerFor(plan: string, question: string, paths: Pick<QueuePaths, "queue_state">): { answer: string; at: number } | null {
 	let lines: string[];
 	try {
 		lines = readFileSync(inboxPath(paths), "utf8").split("\n");
@@ -52,7 +52,9 @@ function lastAnswerFor(plan: string, paths: Pick<QueuePaths, "queue_state">): { 
 		if (!line) continue;
 		try {
 			const rec = JSON.parse(line) as Record<string, unknown>;
-			if (rec.plan === plan && typeof rec.answer === "string" && rec.answer) return { answer: rec.answer, at: Number(rec.ts) || 0 };
+			if (rec.plan === plan && typeof rec.answer === "string" && rec.answer) {
+				return rec.question === question && rec.question !== "(already cleared)" ? { answer: rec.answer, at: Number(rec.ts) || 0 } : null;
+			}
 		} catch {}
 	}
 	return null;
@@ -119,7 +121,9 @@ export function questionRows(cfg: Config, run?: HoldRunner): QuestionRow[] {
 	const stale = staleFiles(recheckHolds(cfg, plans, run));
 	return plans
 		.filter(p => p.waiting && p.status === "open" && p.waitingLine && !stale.has(p.file))
-		.map(p => {
+		.map(p => ({ p, answered: lastAnswerFor(p.file, p.waitingLine!, cfg.paths), dependents: readiness.dependents.get(p.file) ?? [] }))
+		.toSorted((a, b) => Number(!!a.answered) - Number(!!b.answered) || b.dependents.length - a.dependents.length)
+		.map(({ p, answered, dependents }) => {
 			let waitingMin = 0;
 			try {
 				waitingMin = Math.max(0, Math.round((now - statSync(p.file).mtimeMs) / 60_000));
@@ -132,10 +136,10 @@ export function questionRows(cfg: Config, run?: HoldRunner): QuestionRow[] {
 				waitingAsk: p.waitingAsk ?? p.waitingLine ?? "",
 				waitingBlocked: p.waitingBlocked,
 				waitingWhy: p.waitingWhy,
-				unblocks: (readiness.dependents.get(p.file) ?? []).map(at => plans[at - 1]!.title),
+				unblocks: dependents.map(at => plans[at - 1]!.title),
 				goal: p.goal,
 				waitingMin,
-				answered: lastAnswerFor(p.file, cfg.paths),
+				answered,
 			};
 		});
 }
@@ -396,7 +400,7 @@ export interface PageData {
 	stats: NowStats | null;
 	/** Each team's card, built from one already-read view per team (P4); absent or null when the views could not be read. */
 	teams?: TeamSection[] | null;
-	/** The Results tab's saved numbers and build state; absent on every other tab. The numbers come from a background process (computeResults), never from the request. */
+	/** Saved Results on Now and Results; only the Results tab may request a background build. */
 	results?: ResultsView | null;
 	/** The owner's messages newer than the keep window, newest first; null when unreadable. */
 	messages: MessageRow[] | null;
@@ -443,7 +447,7 @@ export function buildPageData(cfg: Config, source: RunSource, tab: string, build
 		pages: safe(() => publishedRows(cfg, pagesHost)),
 		stats: safe(() => nowStats(cfg, source, nowSec())),
 		teams: views === null ? null : safe(() => teamSections(cfg, views)),
-		results: tab === "results" ? safe(() => resultsView(nowSec(), build, cfg.paths)) : undefined,
+		results: tab === "results" ? safe(() => resultsView(nowSec(), build, cfg.paths)) : tab === "now" || tab === "" ? safe(() => savedResultsView(cfg.paths)) : undefined,
 		messages: safe(() => recentOwnerMessages(nowSec(), cfg.paths)),
 		lockMinutesLeft: lockMinutesLeft(cfg),
 	};
