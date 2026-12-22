@@ -50,6 +50,7 @@ export function checkPair(cfg: Config, spec: CompareSpec): { spent: ArmRow[]; pr
 	if (!/^[a-z0-9-]{1,20}$/.test(spec.id)) problems.push(`id "${spec.id}" must match [a-z0-9-]{1,20}`);
 	if (spec.agents.length !== 2 || spec.plans.length !== 2) return { spent, problems: [...problems, "give exactly two agents and two plans"], launch: [] };
 	if (spent[0]?.compare.result) problems.push(`comparison ${spec.id} is already ${spent[0].compare.result}; use a new id`);
+	if (spent[0]?.exit) problems.push(`${spent[0].agent} ended without a result; void ${spec.id} and use a new id`);
 	const calls = Math.floor(spec.calls / 2);
 	const cap = cfg.guards.sub_max_calls_cap;
 	if (!(calls >= 10 && calls <= cap)) problems.push(`--calls gives ${calls} per arm; it must be 10 to ${cap}`);

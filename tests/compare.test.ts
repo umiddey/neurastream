@@ -364,6 +364,22 @@ test("a failed budget write ends the row, opens no pane and spends the arm", asy
 	expect(started(fake)).toEqual([]);
 });
 
+test("an arm that never takes its brief stops the trial before arm 2 is paid for, also on a rerun", async () => {
+	const fake = panes();
+	fake.runner.wait = async () => ({ state: "idle" });
+	const r = await cli(start(), fake);
+	expect(r.code).toBe(1);
+	expect(r.err).toContain("cmp-t1-1 did not start or never took its brief");
+	expect(started(fake)).toEqual(["start cmp-t1-1"]);
+	expect(armRows(cfg)).toMatchObject([{ agent: "cmp-t1-1", exit: 1, final: false }]);
+
+	const again = panes();
+	const rerun = await cli(start(), again);
+	expect(rerun.code).toBe(2);
+	expect(rerun.err).toContain("cmp-t1-1 ended without a result");
+	expect(started(again)).toEqual([]);
+});
+
 test("when a gate refuses arm 2 the same command later starts only arm 2", async () => {
 	writeFileSync(SUBAGENTS, "## Allowed\n\n- `zebra`\n");
 	const fake = panes();

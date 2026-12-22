@@ -432,7 +432,7 @@ async function runCompare(args: string[], cfg: Config, deps: Required<SpawnDeps>
 		if (!l) return 0;
 		const code = await runSpawn(["--agent", l.agent, "--name", l.name, "--plan", l.plan, "--phase", flags["--phase"]!, "--cwd", l.cwd, "--category", "implement", "--brief", brief, "--no-wait"], deps, l);
 		if (code === 0) return launchAll(later);
-		deps.err(`spawn compare: ${l.name} did not start; the same command starts only arms without a record`);
+		deps.err(`spawn compare: ${l.name} did not start or never took its brief; no further arm was started`);
 		return 1;
 	};
 	return launchAll(launch);
@@ -503,6 +503,8 @@ async function finishNoWait(opts: {
 	fallbackFrom?: string;
 	failoverFrom?: string;
 	run?: number;
+	/** A comparison arm: a helper that never took its brief is a failed launch, so its twin is not paid for. */
+	arm: boolean;
 }): Promise<number> {
 	const pickedUp = await confirmPickUp(opts.runner, opts.handle);
 	if (!pickedUp) {
@@ -542,7 +544,7 @@ async function finishNoWait(opts: {
 		const failoverNote = opts.failoverFrom ? `, failover from ${opts.failoverFrom}` : "";
 		opts.out(`spawned ${opts.handle.name} in pane ${opts.handle.paneId} (${via}${failoverNote})`);
 	}
-	return 0;
+	return opts.arm && !pickedUp ? 1 : 0;
 }
 
 function loadBrief(parsed: ParsedLaunchArgs): string {
@@ -915,6 +917,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}, arm
 					...(fallbackFrom ? { fallbackFrom } : {}),
 					...(failoverFrom ? { failoverFrom } : {}),
 					run,
+					arm: arm !== undefined,
 				});
 			}
 
