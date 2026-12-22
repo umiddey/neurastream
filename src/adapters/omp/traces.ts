@@ -35,7 +35,7 @@ function usageOf(u: unknown): TraceUsage | undefined {
 		cacheRead: num(o.cacheRead),
 		cacheWrite: num(o.cacheWrite),
 		totalTokens: num(o.totalTokens),
-		cost: c ? num(c.total) : 0,
+		cost: c && typeof c.total === "number" && Number.isFinite(c.total) ? c.total : null,
 	};
 }
 
@@ -57,7 +57,11 @@ export function parseTraceFile(file: string, runId: string): TraceEvent[] {
 		return [];
 	}
 	const out: TraceEvent[] = [];
+	const seenMessages = new Set<string>();
+	const ambiguousMessages = new Set<string>();
+	let ordinal = 0;
 	for (const line of text.split("\n")) {
+		ordinal++;
 		if (!line.trim()) continue;
 		let parsed: unknown;
 		try {
@@ -81,7 +85,8 @@ export function parseTraceFile(file: string, runId: string): TraceEvent[] {
 		}
 		if (d.type === "model_usage") {
 			const usage = usageOf(d.usage);
-			if (usage) out.push({ kind: "usage", ts, runId, model: str(d.model), provider: str(d.provider), usage });
+			const messageKey = str(d.messageId) ? `${file}#id:${d.messageId}` : undefined;
+			if (usage) out.push({ kind: "usage", ts, runId, messageKey, model: str(d.model), provider: str(d.provider), usage });
 			continue;
 		}
 		const m = asObj(d.message) ?? (d.type === "message" || d.role ? d : null);
@@ -91,17 +96,21 @@ export function parseTraceFile(file: string, runId: string): TraceEvent[] {
 		const provider = str(m.provider);
 		const api = str(m.api);
 		const usage = usageOf(m.usage);
+		const messageKey = `${file}#${str(d.id) ? `id:${d.id}` : `line:${ordinal}`}`;
 		if (role === "assistant") {
+			if (seenMessages.has(messageKey)) ambiguousMessages.add(messageKey);
+			seenMessages.add(messageKey);
 			const content = Array.isArray(m.content) ? m.content : [];
 			for (const part of content) {
 				const p = asObj(part);
 				if (!p) continue;
 				if (p.type === "text") {
 					const t = String(p.text ?? "");
-					if (t.trim()) out.push({ kind: "assistantText", ts, runId, text: t, model, provider, api, usage, responseId: str(m.responseId) });
+					if (t.trim()) out.push({ kind: "assistantText", ts, runId, messageKey, text: t, model, provider, api, usage, responseId: str(m.responseId) });
 				} else if (p.type === "toolCall") {
 					out.push({
 						kind: "toolCall",
+						messageKey,
 						ts,
 						runId,
 						tool: str(p.name) ?? "?",
@@ -120,7 +129,7 @@ export function parseTraceFile(file: string, runId: string): TraceEvent[] {
 			// aborted or errored stream (owner interrupt, provider error) drops its partial content
 			// while keeping the usage of what streamed, so it is not marked.
 			if (content.length === 0 && m.stopReason !== "aborted" && m.stopReason !== "error") {
-				out.push({ kind: "assistantText", ts, runId, text: "", model, provider, api, usage, responseId: str(m.responseId) });
+				out.push({ kind: "assistantText", ts, runId, messageKey, text: "", model, provider, api, usage, responseId: str(m.responseId) });
 			}
 		} else if (role === "toolResult") {
 			out.push({
@@ -135,6 +144,7 @@ export function parseTraceFile(file: string, runId: string): TraceEvent[] {
 			});
 		}
 	}
+	for (const event of out) if (event.messageKey && ambiguousMessages.has(event.messageKey)) delete event.messageKey;
 	return out;
 }
 

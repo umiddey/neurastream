@@ -14,7 +14,7 @@ import { inboxPath, storeOwnerMessage } from "./messages.ts";
 import { pageRes } from "./render.ts";
 
 /** The last answer appended per plan, for the double-press guard (P8c): memory only, no file. */
-const lastAnswerByPlan = new Map<string, { answer: string; ts: number }>();
+const lastAnswerByPlan = new Map<string, { answer: string; question?: string; ts: number }>();
 const DOUBLE_PRESS_SEC = 10;
 
 /** Clears per-server answer deduplication memory when a fresh UI server starts. */
@@ -22,14 +22,14 @@ export function clearAnswerDedupe(): void {
 	lastAnswerByPlan.clear();
 }
 
-/** Appends the answer to the owner inbox unless this plan got the same trimmed answer in the last 10 s (P8c). */
+/** Appends the answer unless this plan got the same question and trimmed answer in the last 10 s. */
 function appendAnswer(plan: string, question: string, answer: string, login: string, paths: Pick<QueuePaths, "queue_state">): void {
 	const now = nowSec();
 	const last = lastAnswerByPlan.get(plan);
-	if (last !== undefined && last.answer === answer && now - last.ts < DOUBLE_PRESS_SEC) return;
+	if (last !== undefined && last.question === question && last.answer === answer && now - last.ts < DOUBLE_PRESS_SEC) return;
 	mkdirSync(paths.queue_state, { recursive: true });
 	appendFileSync(inboxPath(paths), `${JSON.stringify({ ts: now, plan, question, answer, login })}\n`);
-	lastAnswerByPlan.set(plan, { answer, ts: now });
+	lastAnswerByPlan.set(plan, { answer, question, ts: now });
 }
 
 export function handleAnswer(cfg: Config, source: RunSource, fields: Record<string, string>, login: string, wantsJson: boolean, pagesHost: string): Response {
@@ -47,6 +47,10 @@ export function handleAnswer(cfg: Config, source: RunSource, fields: Record<stri
 		appendAnswer(planFile, "(already cleared)", answer, login, cfg.paths);
 		if (wantsJson) return jsonSent("stale", receiptText("stale", new URLSearchParams()));
 		return pageRes(cfg, source, new URLSearchParams({ sent: "stale" }), undefined, pagesHost);
+	}
+	if (fields.question !== plan.waitingLine) {
+		const error = "This question changed. Reload the page before answering.";
+		return wantsJson ? jsonFail(error, 409) : textRes(error, 409);
 	}
 	appendAnswer(planFile, plan.waitingLine, answer, login, cfg.paths);
 	if (wantsJson) return jsonSent("answer", receiptText("answer", new URLSearchParams()));

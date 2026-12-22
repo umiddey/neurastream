@@ -10,6 +10,7 @@ import { computeResults, resultsCachePath } from "../core/owner-ui.ts";
 
 const cfg = loadConfig();
 const at = nowSec();
-const data = computeResults(cfg, getAdapter(cfg).runSource(cfg), at);
+const adapter = getAdapter(cfg);
+const data = computeResults(cfg, adapter.runSource(cfg), at, adapter.scoreTraces(cfg));
 const path = resultsCachePath(cfg.paths);
 writeAtomicSync(path, JSON.stringify({ at, data }));
