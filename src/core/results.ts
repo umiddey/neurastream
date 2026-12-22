@@ -10,11 +10,12 @@ import { splitShell } from "./blockers.ts";
 import { efficiencyRules, runEfficiency } from "./trace-efficiency.ts";
 import { nominalCost } from "./trace-provider.ts";
 import type { Config } from "./config.ts";
-import { buildEpisodes, matchRunEvidence, type EpisodeScoreEvent } from "./episodes.ts";
+import { buildEpisodes, canonicalPlan, matchRunEvidence, type Episode, type EpisodeScoreEvent } from "./episodes.ts";
 import { MultiRunSource } from "./adapter.ts";
 import { windows, type Ev } from "./metrics.ts";
 import type { IncidentView } from "./incidents.ts";
-import { gitTop, parsePlan, realish } from "./queue/lib.ts";
+import type { EpisodeLabel } from "./labels.ts";
+import { gitTop, gitOut, parsePlan, realish } from "./queue/lib.ts";
 import { repoRoots, walkMd } from "./queue-finished.ts";
 
 const HOUR = 3600;
@@ -271,9 +272,9 @@ function namedStems(text: string, stems: string[]): string[] {
  * Keys are `repo/stem` and must carry unique stems: which repo a bare mention belongs to is
  * the caller's resolution, not a text match.
  */
-export function prepareCosts(runs: Run[], keys: string[], events: EpisodeScoreEvent[] = []): PreparedCosts {
+export function prepareCosts(runs: Run[], keys: string[], events: EpisodeScoreEvent[] = [], sharedEpisodes?: Episode[]): PreparedCosts {
 	const listed = new MultiRunSource([{ listRuns: () => runs, mainSession: () => null }]).listRuns(0);
-	const episodes = buildEpisodes(listed, events, [], 0, true).map(episode => ({
+	const episodes = (sharedEpisodes ?? buildEpisodes(listed, events, [], 0, true)).map(episode => ({
 		id: episode.runId, launchStart: episode.launchStart, plan: episode.plan, phase: episode.phase, repo: episode.repo,
 	}));
 	const keyOf = new Map<string, string>();
@@ -427,7 +428,7 @@ export interface PreparedLedger {
 }
 
 /** Chains and charges once: `featuresReport` sums each window over the same prepared ledger. */
-export function prepareLedger(runs: Run[], plans: PlanNode[], selfRepo: string | null, events: EpisodeScoreEvent[] = []): PreparedLedger {
+export function prepareLedger(runs: Run[], plans: PlanNode[], selfRepo: string | null, events: EpisodeScoreEvent[] = [], sharedEpisodes?: Episode[]): PreparedLedger {
 	if (selfRepo !== null) selfRepo = realish(selfRepo);
 	const all = chains(plans, selfRepo);
 	// One cost key per stem: a stem several repos hold prices the self repo's copy, else the
@@ -441,7 +442,7 @@ export function prepareLedger(runs: Run[], plans: PlanNode[], selfRepo: string |
 			const curRepo = cur === undefined ? "" : cur.slice(0, cur.lastIndexOf("/"));
 			if (cur === undefined || (selfRepo !== null && c.repo === selfRepo && curRepo !== selfRepo) || (curRepo !== selfRepo && c.repo < curRepo)) stemKey.set(s, k);
 		}
-	return { plans, chains: all, stemKey, costs: prepareCosts(runs, [...stemKey.values()], events) };
+	return { plans, chains: all, stemKey, costs: prepareCosts(runs, [...stemKey.values()], events, sharedEpisodes) };
 }
 
 /** One row per finished chain closed in [from, to), summing retained attempts before `to` (including pre-window work), plus a per-kind summary with windowed overhead. A closed chain with no dated Progress entry has no place in a window and is left out. `ledger` reuses chains and charges prepared once. */
@@ -505,6 +506,177 @@ export function featuresReport(runs: Run[], plans: PlanNode[], selfRepo: string 
 	};
 	return { days, from, to, rows, summaries, coverage };
 }
+
+/** A closure's time is archive-commit time, not a mutable Progress stamp or forge merge. */
+export interface VerifiedClose {
+	key: string;
+	ts: number | null;
+	reason: string | null;
+	commits: string[];
+}
+
+/** Read local proof once per canonical repo/plan; no fetch, worktree mutation, or squash guess. */
+export function verifiedCloses(plans: PlanNode[], events: EpisodeScoreEvent[]): VerifiedClose[] {
+	const repos = new Map<string, { base: string | null; rows: string[][]; reason: string | null }>();
+	const proof = new Map<string, VerifiedClose>();
+	for (const plan of plans) {
+		const repo = realish(plan.repo), key = `${repo}/${plan.stem}`;
+		if (proof.has(key)) continue;
+		let history = repos.get(repo);
+		if (!history) {
+			const shallow = gitOut(repo, "rev-parse", "--is-shallow-repository");
+			const heads = gitOut(repo, "for-each-ref", "--format=%(symref)", "refs/remotes");
+			const defaults = [...new Set(heads.out.split("\n").filter(s => s.startsWith("refs/remotes/")))];
+			const base = heads.ok && defaults.length === 1 ? defaults[0]! : null;
+			const log = base ? gitOut(repo, "log", base, "--format=%H%x09%ct%x09%s") : null;
+			const reason = !shallow.ok || shallow.out !== "false" ? "missing or shallow local history" :
+				!base ? "unknown or conflicting remote-default ref" : !log?.ok ? "local default history unavailable" : null;
+			history = { base, rows: reason ? [] : log!.out.split("\n").map(l => l.split("\t")), reason };
+			repos.set(repo, history);
+		}
+		let close: VerifiedClose = { key, ts: null, reason: history.reason ?? "no qualifying archive/accepted commit proof", commits: [] };
+		const subject = `chore(plans): archive ${plan.stem}.md (done check passed)`;
+		for (const [sha, stamp, title] of history.rows) {
+			if (title !== subject || !sha || !Number.isFinite(Number(stamp))) continue;
+			const files = gitOut(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", sha);
+			const archives = files.out.split("\n").filter(f => f.startsWith("docs/plans/archive/") && path.basename(f) === `${plan.stem}.md`);
+			if (!files.ok || archives.length !== 1 || !files.out.split("\n").includes(`docs/plans/${plan.stem}.md`) ||
+				!gitOut(repo, "cat-file", "-e", `${sha}^:docs/plans/${plan.stem}.md`).ok ||
+				gitOut(repo, "cat-file", "-e", `${sha}^:${archives[0]}`).ok) continue;
+			const content = gitOut(repo, "show", `${sha}:${archives[0]}`);
+			if (!content.ok || !/^Status:\s*complete\s*$/m.test(content.out) || /^Status:\s*cancelled\s*$/m.test(content.out)) continue;
+			const phaseText = content.out.split(/^## Phases\s*$/m)[1]?.split(/^## /m)[0] ?? "";
+			const phases = [...phaseText.matchAll(/^- \[([ xX])\]/gm)];
+			if (phases.length === 0 || phases.some(p => p[1] === " ")) continue;
+			const ts = Number(stamp);
+			const accepted = events.filter(e => e.type === "accept" && typeof e.plan === "string" &&
+				canonicalPlan(e.plan) === canonicalPlan(plan.file) && typeof e.ts === "number" && e.ts <= ts &&
+				Array.isArray(e.commits) && e.commits.length > 0);
+			const declared = accepted.flatMap(e => e.commits as unknown[]);
+			if (declared.some(s => typeof s !== "string" || !/^[0-9a-f]{7,40}$/.test(s))) continue;
+			const commits = [...new Set(declared as string[])].toSorted();
+			if (!commits.length || commits.some(c => !gitOut(repo, "merge-base", "--is-ancestor", c, sha).ok ||
+				!gitOut(repo, "merge-base", "--is-ancestor", c, history.base!).ok)) continue;
+			if (close.ts === null || ts < close.ts) close = { key, ts, reason: null, commits };
+		}
+		proof.set(key, close);
+	}
+	return [...proof.values()].toSorted((a, b) => a.key.localeCompare(b.key));
+}
+
+export interface ReplayResultsInput {
+	runs: Run[];
+	episodes: Episode[];
+	ledger: PreparedLedger;
+	timelines: ChainTimeline[];
+	byRun: Map<Run, EpisodeScoreEvent[]>;
+	runPlans: Map<Run, string>;
+	byEpisode: Map<string, EpisodeScoreEvent[]>;
+	closures: VerifiedClose[];
+	labels: EpisodeLabel[];
+}
+
+/** Replay shares retained runs, attempts, cost preparation, timelines and local proof across nights. */
+export function prepareReplayResults(runs: Run[], plans: PlanNode[], events: EpisodeScoreEvent[], incidents: IncidentView[], selfRepo: string | null, labels: EpisodeLabel[] = []): ReplayResultsInput {
+	const retained = new MultiRunSource([{ listRuns: () => runs, mainSession: () => null }]).listRuns(0);
+	const episodes = buildEpisodes(retained, events, [], 0, true);
+	const ledger = prepareLedger(retained, plans, selfRepo, events, episodes);
+	const timelines = ledger.chains.map(c => chainTimeline(c, plans, { runs: retained, episodes, scoreEvents: events, incidents }));
+	const byRun = new Map<Run, EpisodeScoreEvent[]>();
+	const subs = retained.filter(r => r.kind === "sub");
+	for (const event of events) {
+		const run = matchRunEvidence(subs, event);
+		if (!run) continue;
+		const list = byRun.get(run) ?? [];
+		list.push({ ...event, ...(Array.isArray(event.fixes) ? {
+			fixes: event.fixes.filter((p): p is string => typeof p === "string").map(canonicalPlan),
+		} : {}) });
+		byRun.set(run, list);
+	}
+	const runPlans = new Map(retained.map(run => [run, canonicalPlan(run.plan ?? "")]));
+	const byEpisode = new Map<string, EpisodeScoreEvent[]>(episodes.map(ep => {
+		const run = matchRunEvidence(subs, { agent: ep.runId, launchStart: ep.launchStart, plan: ep.plan, phase: ep.phase });
+		return [ep.id, run ? byRun.get(run) ?? [] : []];
+	}));
+	return { runs: retained, episodes, ledger, timelines, byRun, runPlans, byEpisode, closures: verifiedCloses(plans, events), labels };
+}
+
+/** Apply a half-open night, keeping historical outcomes separate from current worker status. */
+export function replayResults(prep: ReplayResultsInput, w: { from: number; to: number }) {
+	const delivered = prep.closures.filter(c => c.ts !== null && c.ts < w.to);
+	const keys = new Set(delivered.map(c => c.key));
+	const inNight = (ts: number | null): boolean => ts !== null && ts >= w.from && ts < w.to;
+	const validations = new Set<string>();
+	for (const [run, events] of prep.byRun) for (const e of events) {
+		if (e.type === "validate" && typeof e.ts === "number" && inNight(e.ts)) validations.add(JSON.stringify([run.id, run.launchStart ?? run.startedAt]));
+	}
+	const regressions = new Set<string>(), ambiguous = new Set<string>();
+	for (const timeline of prep.timelines) for (const e of timeline.events) {
+		if (!inNight(e.ts)) continue;
+		const close = delivered.find(c => c.key === `${realish(e.repo)}/${e.stem}`);
+		if (!close || close.ts! > e.ts!) continue;
+		if (e.source === "fix" && e.confidence === "recorded") regressions.add(`${e.source}:${e.id}`);
+		else if (e.source === "incident" && e.confidence === "ambiguous") ambiguous.add(`${e.source}:${e.id}`);
+	}
+	for (const [run, events] of prep.byRun) for (const e of events) {
+		if (typeof e.ts !== "number" || !inNight(e.ts) || !Array.isArray(e.fixes)) continue;
+		const at = e.ts;
+		for (const fixed of e.fixes) {
+			if (typeof fixed !== "string") continue;
+			const plan = fixed, slash = plan.indexOf("/docs/plans/");
+			const key = slash < 0 ? "" : `${plan.slice(0, slash)}/${path.basename(plan, ".md")}`;
+			if (keys.has(key) && delivered.some(c => c.key === key && c.ts! <= at)) regressions.add(`fixes:${run.id}@${run.launchStart}:${key}:${at}`);
+		}
+	}
+	const good = new Set<string>();
+	for (const label of prep.labels.toSorted((a, b) => a.ts - b.ts)) {
+		if (label.ts >= w.to) continue;
+		if (label.label === "good") { good.add(label.episode); continue; }
+		if (label.label !== "bad") continue;
+		if (good.has(label.episode) && inNight(label.ts) && delivered.some(c => c.ts! <= label.ts &&
+			(prep.byEpisode.get(label.episode) ?? []).some(e => e.type === "accept" && typeof e.ts === "number" &&
+				e.ts <= label.ts && Array.isArray(e.commits) && e.commits.some((commit: unknown) => typeof commit === "string" && c.commits.includes(commit))))) {
+			regressions.add(`label:${label.episode}:${label.ts}`);
+		}
+		good.delete(label.episode);
+	}
+	const costs = attributeWindow(prep.ledger.costs, w.from, w.to);
+	const outcomeCosts = { accepted: 0, abandoned: 0, failed: 0, pending: 0, unknown: 0 };
+	const acceptedPlanPhases = new Set<string>();
+	for (const [run, evidence] of prep.byRun) {
+		if (evidence.some(e => e.type === "accept" && typeof e.ts === "number" && e.ts < w.to &&
+			Array.isArray(e.commits) && e.commits.length > 0)) {
+			acceptedPlanPhases.add(JSON.stringify([prep.runPlans.get(run), run.phase ?? ""]));
+		}
+	}
+	let failedAttemptCost = 0;
+	for (const sub of prep.ledger.costs.subs) {
+		if (!inNight(sub.enteredAt)) continue;
+		const events = (prep.byRun.get(sub.run) ?? []).filter(e => typeof e.ts === "number" && Number.isFinite(e.ts) && e.ts < w.to);
+		const accepted = events.some(e => e.type === "validate" || (e.type === "accept" && Array.isArray(e.commits) && e.commits.length > 0));
+		const failed = events.some(e => e.type === "reject" || e.type === "failure" || e.type === "exhausted") ||
+			(sub.run.status === "died" && typeof sub.run.endedAt === "number" && sub.run.endedAt < w.to);
+		if (failed) failedAttemptCost += sub.run.cost;
+		const plan = prep.runPlans.get(sub.run);
+		const replacement = plan && acceptedPlanPhases.has(JSON.stringify([plan, sub.run.phase ?? ""]));
+		const abandoned = !replacement && events.some(e => e.type === "discard" || e.type === "cancel");
+		const pending = typeof sub.run.startedAt === "number" && sub.run.startedAt < w.to && sub.run.lastWriteAt >= w.to &&
+			(sub.run.endedAt === null || sub.run.endedAt >= w.to);
+		outcomeCosts[accepted ? "accepted" : abandoned ? "abandoned" : failed ? "failed" : pending ? "pending" : "unknown"] += sub.run.cost;
+	}
+	return {
+		closures: prep.closures.filter(c => inNight(c.ts)).length, validations: validations.size,
+		unknownClosures: prep.closures.filter(c => c.ts === null).length,
+		closureUnknownReasons: [...new Set(prep.closures.flatMap(c => c.reason ? [c.reason] : []))].toSorted(),
+		regressions: regressions.size, ambiguousRegressions: ambiguous.size, costs, outcomeCosts, failedAttemptCost,
+		historyFrom: prep.ledger.costs.historyFrom,
+		unknownBeginnings: prep.ledger.chains.filter(c => {
+			const start = stemTime(c.stem);
+			return start === null || prep.ledger.costs.historyFrom === null || start < prep.ledger.costs.historyFrom;
+		}).length,
+	};
+}
+
 
 // Activity is a partition of the existing ledger, not a second billing model.
 export const ACTIVITY_CATEGORIES = ["routine-compliance", "verification", "implementation", "investigation", "steering", "unknown"] as const;
@@ -1087,6 +1259,7 @@ export interface ChainTimeline {
 }
 
 export interface TimelineInputs {
+	episodes?: Episode[];
 	runs?: Run[];
 	scoreEvents?: EpisodeScoreEvent[];
 	metricEvents?: Ev[];
@@ -1146,7 +1319,7 @@ export function chainTimeline(chain: Chain, plans: PlanNode[], inputs: TimelineI
 		}
 	}
 	const runs = new MultiRunSource([{ listRuns: () => inputs.runs ?? [], mainSession: () => null }]).listRuns(0);
-	for (const ep of buildEpisodes(runs, inputs.scoreEvents ?? [], [], 0, true)) {
+	for (const ep of inputs.episodes ?? buildEpisodes(runs, inputs.scoreEvents ?? [], [], 0, true)) {
 		const stem = stemOfPlan(ep.plan);
 		if (!chain.stems.includes(stem)) continue;
 		if (realish(ep.repo) !== repo) continue;

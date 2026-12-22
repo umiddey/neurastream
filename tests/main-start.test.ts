@@ -7,7 +7,9 @@ import { afterAll, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { strftime } from "../src/core/clock.ts";
+import { nowSec, strftime } from "../src/core/clock.ts";
+import { utcDate, writeFreeCache } from "../src/core/free-models.ts";
+import { recordOut } from "../src/core/provider-state.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
 import { openIncidents } from "../src/core/incidents.ts";
 import { mainHealth, WIP_EVIDENCE_ENV } from "../src/core/main-health.ts";
@@ -136,6 +138,25 @@ test("a null provider list prints unreadable and leaves the recorded state alone
 	expect(text).toContain('harness providers: unreadable — run neurastream doctor');
 	expect(text).not.toContain("provider changes");
 	expect(text).not.toMatch(/^providers: /m);
+});
+
+test("main-start places cached expiry beside providers and omits distant, disabled or unconfigured catalogs", async () => {
+	const { cfg } = sandbox("free-expiry", false);
+	const now = nowSec();
+	cfg.free_fallback = { ...cfg.free_fallback, enabled: true, provider: "openrouter" };
+	recordOut(cfg, "paid", now + 3600, "out", now);
+	writeFreeCache(cfg, { provider: "openrouter", fetched_at: now, models: [{ id: "vendor/today", contextLength: 1000, expiresOn: utcDate(now) }] });
+	const text = await mainStartText([], cfg, { inheritStdin: false }, STUB_DOCTOR);
+	expect(text).toContain(`free-model expiry (openrouter, fetched ${utcDate(now)}): vendor/today expires ${utcDate(now)}`);
+	expect(text.indexOf("free-model expiry")).toBeGreaterThan(text.indexOf("providers:"));
+	expect(text.split("\n").filter(line => line.startsWith("free-model expiry"))).toHaveLength(1);
+	writeFreeCache(cfg, { provider: "openrouter", fetched_at: now, models: [{ id: "vendor/later", contextLength: 1000, expiresOn: utcDate(now + 8 * 86400) }] });
+	expect(await mainStartText([], cfg, { inheritStdin: false }, STUB_DOCTOR)).not.toContain("free-model expiry");
+	cfg.free_fallback.enabled = false;
+	expect(await mainStartText([], cfg, { inheritStdin: false }, STUB_DOCTOR)).not.toContain("free-model expiry");
+	cfg.free_fallback.enabled = true;
+	cfg.ledger.providers = [];
+	expect(await mainStartText([], cfg, { inheritStdin: false }, STUB_DOCTOR)).not.toContain("free-model expiry");
 });
 
 test("no providers key prints neither harness line", async () => {

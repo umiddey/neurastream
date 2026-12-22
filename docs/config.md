@@ -38,6 +38,12 @@ paths:
 
 harness: omp                                # which adapter (docs/adapter.md) serves runs, traces, launch, install and doctor
 
+free_fallback:
+  enabled: false                           # opt in to free-model suggestions and daily catalog refresh
+  provider: openrouter                     # must appear in ledger.providers or a spawn profile's provider
+  warn_days: 7                             # integer >= 0; UTC days before catalog expiry to warn
+  url: "https://openrouter.ai/api/v1/models" # public HTTPS catalog; no API key is read or sent
+
 score:
   default_repo: ""                 # set your own scoring repo; empty = accept/check require --repo
   default_branch: ""               # no default: pass --branch
@@ -416,6 +422,16 @@ Doctor and `queue-check` fail when no `review.agents` entry is in `## Allowed` o
 `traces.efficiency` feeds `src/core/trace-efficiency.ts`, the waste counters behind `neurastream traces efficiency` and the board's waste columns. A call is wasted under the first rule that matches, at most once: `repeat-read` — a read-tool call with the same arguments JSON as an earlier one and no write-tool call between them, the `repeat_read_min`-th and later count; `repeat-fail` — a shell command repeated after an earlier result flagged it as an error, with no write-tool call between, every repeat counts; `failed-edit` — a write-tool call whose result is an error; `guard-repeat` — a toolResult text starting with a `guard_prefixes` entry whose first line repeats an earlier block's first line, every repeat counts; `poll` — shell commands matching `poll_pattern` in an unbroken run of consecutive calls, every one after the first counts. The read and fail chains reset on any write-tool call (a rerun after a change is not a blind repeat); the read tool names, shell tool names and write tool names come from the `guards` section.
 
 `traces.briefs` feeds `src/core/trace-briefs.ts`, the brief-quality report behind `neurastream traces briefs [--since N m|h|d] [--json] [--report]` (default window 30d). Each spawn a Main run made is one row: a `task` call whose result says `Spawned` (a refused spawn sent nothing). The row carries the brief's features: `chars`, `fileLines` (a `path:line` location), `verify`, `phase` and `plan` (the three patterns above), `budget` (a `Call budget:` line) and `acceptance` (non-empty lines under Acceptance headings). Each row joins to its agent's waste from `traces.efficiency` and to whether a score event of type accept, validate or diagnose named the agent. The report compares briefs with and without each feature and buckets them by `char_buckets`; a mean shows only with at least `min_n` rows on that side. `--json` carries these features and lengths, never the brief text.
+
+## Free-model fallback
+
+Enable with `neurastream config set free_fallback.enabled true`, then run `neurastream free-models [--refresh] [--role implementer|planner|reviewer]` (default role: implementer). The provider must be configured in `ledger.providers` or a spawn profile. Disabled, unconfigured, or recorded-out providers do not fetch; an out provider blocks free calls too.
+
+Only exact string `"0"` prompt and completion prices, tool support, and an explicit null or valid, non-expired expiration date qualify. The CLI uses a cache younger than 48 hours unless `--refresh` is given. Fetch failure uses a fresh cache or exits 1 if none is available. Cache state is `free-models.json` under `paths.queue_state`.
+
+Ranking uses the score board window: accepted work is **proven**, local runs/tokens without accepted work are **tried**, and no history is **unproven**. Only the top proven candidate is suggested, ordered by points/hour, survival, first-pass rate, then tokens—not points/dollar. Planner suggestions use planner scores; implementer and reviewer suggestions use worker scores. Provider-prefixed history matches only the configured provider.
+
+Setup is manual: the CLI prints quoted allow-list and spawn-profile commands, refuses a conflicting slug, and leaves pin creation to the operator or harness install. It never changes the allow-list, config, or pins. The synchronous spawn guard, only when no same-role agent is reachable, lists at most three **unranked** cached alternatives when the fallback provider is free with a fresh (48-hour) cache, or says an out fallback blocks free models; it never fetches. Main-start refreshes at most once per UTC day after a successful fetch and prints one expiry warning beside provider status for models expiring within `warn_days` or expired since fetch, including the catalog's fetched date. Failed daily refreshes are logged and preserve the old cache for expiry warnings.
 
 ## omp overlay (adapter install, not core)
 

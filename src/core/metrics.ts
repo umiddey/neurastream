@@ -6,10 +6,13 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Config } from "./config.ts";
-import type { Run, RunSource, TraceEvent } from "./adapter.ts";
+import type { Run, RunMessage, RunSource, TraceEvent } from "./adapter.ts";
 import { nominalCost } from "./trace-provider.ts";
 import { readEvents } from "./agent-score.ts";
 import { ownerText } from "./rollover.ts";
+import { queueReadiness, type QueueDependencies } from "./queue/lib.ts";
+import type { EfficiencyRules } from "./trace-efficiency.ts";
+import type { IncidentView, OwnerMessage, OwnerAnswer } from "./incidents.ts";
 
 export type Ev = Record<string, unknown>;
 
@@ -22,6 +25,281 @@ export interface Window {
 export interface Inputs {
 	runs: Run[];
 	events: Ev[];
+}
+
+/** Explicit replay requests do not share the legacy report's write path. */
+export interface ReplayRequest {
+	windows: Window[];
+	json: boolean;
+	attention?: string;
+}
+
+/** Parse offset-bearing calendar timestamps without Date's invalid-day normalization. */
+export function replayTime(value: string): number {
+	const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(Z|[+-]\d{2}:\d{2})$/.exec(value);
+	if (!m) throw new Error("expected ISO timestamp with Z or numeric offset");
+	const [, year, month, day, hour, minute, second, , offset] = m;
+	const y = Number(year), mo = Number(month), d = Number(day);
+	const leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+	const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+	if (mo < 1 || mo > 12 || d < 1 || d > days[mo - 1]! || Number(hour) > 23 || Number(minute) > 59 || Number(second) > 59 ||
+		(offset !== "Z" && (Number(offset!.slice(1, 3)) > 23 || Number(offset!.slice(4)) > 59))) throw new Error("invalid calendar timestamp");
+	const ts = Date.parse(value) / 1000;
+	if (!Number.isFinite(ts)) throw new Error("invalid timestamp");
+	return ts;
+}
+
+/** Positive elapsed bounds shared by command and measured-attention validation. */
+function replayBounds(from: string | undefined, to: string | undefined): Window {
+	if (!from || !to) throw new Error("--from and --to are required");
+	const w = { from: replayTime(from), to: replayTime(to) };
+	if (w.to <= w.from) throw new Error("window must have positive elapsed span");
+	return w;
+}
+
+/** Validate every flag before loading evidence, including malformed explicit invocations. */
+export function replayRequest(args: string[]): ReplayRequest {
+	const values = new Map<string, string>();
+	const comparisons: string[] = [];
+	let json = false;
+	for (let i = 0; i < args.length; i++) {
+		const key = args[i]!;
+		if (key === "--json" && !json) { json = true; continue; }
+		if (!["--from", "--to", "--compare", "--attention"].includes(key)) throw new Error(`invalid replay flag: ${key}`);
+		const value = args[++i];
+		if (!value || value.startsWith("--")) throw new Error(`missing ${key} value`);
+		if (key === "--compare") comparisons.push(value);
+		else {
+			if (values.has(key)) throw new Error(`duplicate ${key}`);
+			values.set(key, value);
+		}
+	}
+	const requested = [replayBounds(values.get("--from"), values.get("--to"))];
+	const seen = new Set([JSON.stringify(requested[0])]);
+	for (const pair of comparisons) {
+		const parts = pair.split(",");
+		if (parts.length !== 2) throw new Error("--compare requires from,to");
+		const w = replayBounds(parts[0], parts[1]);
+		if (w.to - w.from !== requested[0]!.to - requested[0]!.from) throw new Error("comparison spans must be equal");
+		const key = JSON.stringify(w);
+		if (seen.has(key)) throw new Error("duplicate window");
+		seen.add(key);
+		requested.push(w);
+	}
+	return { windows: requested, json, attention: values.get("--attention") };
+}
+
+export type ReplayState = "activity" | "stall" | "wait" | "idle" | "unknown";
+export interface ReplaySpan extends Window { state: Exclude<ReplayState, "unknown"> }
+export interface ReadinessSpan extends Window { dependencies: QueueDependencies }
+
+/** Successful paired calls are only an activity proxy, never run lifetime or delivery. */
+export function replaySpans(traces: TraceEvent[], events: Ev[], incidents: IncidentView[], rules: EfficiencyRules, readiness: ReadinessSpan[] = []): ReplaySpan[] {
+	const spans: ReplaySpan[] = [];
+	const pairs = new Map<string, { calls: TraceEvent[]; results: TraceEvent[] }>();
+	const poll = new RegExp(rules.poll_pattern);
+	for (const e of traces) {
+		if (!e.callId || (e.kind !== "toolCall" && e.kind !== "toolResult")) continue;
+		const key = JSON.stringify([e.runId, e.callId]);
+		let pair = pairs.get(key);
+		if (!pair) { pair = { calls: [], results: [] }; pairs.set(key, pair); }
+		(e.kind === "toolCall" ? pair.calls : pair.results).push(e);
+	}
+	for (const { calls, results } of pairs.values()) {
+		if (calls.length !== 1 || results.length !== 1) continue;
+		const c = calls[0]!, r = results[0]!;
+		if (c.ts === null || r.ts === null || !Number.isFinite(c.ts) || !Number.isFinite(r.ts) || r.ts <= c.ts || r.isError ||
+			rules.guard_prefixes.some(p => (r.text ?? "").startsWith(p)) ||
+			(rules.shell_tools.includes(c.tool ?? "") && poll.test(String(c.args?.command ?? "")))) continue;
+		spans.push({ from: c.ts, to: r.ts, state: "activity" });
+	}
+	const seen = new Set<string>();
+	for (const i of incidents) {
+		if (i.kind !== "worker-stall" || !i.fingerprint.startsWith("watch:worker-stall:") || seen.has(i.id)) continue;
+		seen.add(i.id);
+		if (Number.isFinite(i.ts) && Number.isFinite(i.lastSeen) && i.lastSeen > i.ts) spans.push({ from: i.ts, to: i.lastSeen, state: "stall" });
+	}
+	for (const e of events) {
+		if (e.type !== "limit" || typeof e.since !== "number") continue;
+		const from = e.since / 1000;
+		const to = typeof e.back_at === "number" ? e.back_at / 1000 : typeof e.minutes === "number" ? from + e.minutes * 60 : from;
+		if (Number.isFinite(from) && Number.isFinite(to) && to > from) spans.push({ from, to, state: "wait" });
+	}
+	for (const s of readiness) {
+		if (queueReadiness(s.dependencies).eligible.length === 0) spans.push({ from: s.from, to: s.to, state: "idle" });
+	}
+	return spans;
+}
+
+/** Sweep clipped boundaries; concurrent workers count once, in evidence precedence order. */
+export function replayPartition(w: Window, spans: ReplaySpan[]): Record<ReplayState, number> {
+	const order = ["activity", "stall", "wait", "idle"] as const;
+	const edges: { at: number; state: typeof order[number]; delta: number }[] = [];
+	for (const s of spans) {
+		const from = Math.max(w.from, s.from), to = Math.min(w.to, s.to);
+		if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) continue;
+		edges.push({ at: from, state: s.state, delta: 1 }, { at: to, state: s.state, delta: -1 });
+	}
+	edges.sort((a, b) => a.at - b.at);
+	const seconds = { activity: 0, stall: 0, wait: 0, idle: 0, unknown: 0 };
+	const active = { activity: 0, stall: 0, wait: 0, idle: 0 };
+	let last = w.from;
+	for (const e of edges) {
+		const state = order.find(k => active[k] > 0) ?? "unknown";
+		seconds[state] += e.at - last;
+		active[e.state] += e.delta;
+		last = e.at;
+	}
+	seconds[order.find(k => active[k] > 0) ?? "unknown"] += w.to - last;
+	return seconds;
+}
+
+export interface MeasuredAttention extends Window {
+	interventionsComplete: boolean;
+	reviewComplete: boolean;
+	intervals: (Window & { kind: "intervention" | "morning-review"; source: string })[];
+}
+
+/** Validate read-only measurements once; missing completeness is unknown, never zero effort. */
+export function replayMeasurements(value: unknown, requested: Window[]): Map<string, MeasuredAttention> {
+	if (!Array.isArray(value)) throw new Error("attention must be a JSON array");
+	const result = new Map<string, MeasuredAttention>(), owners = new Map<string, string>();
+	for (const row of value) {
+		if (!row || typeof row !== "object" || typeof row.from !== "string" || typeof row.to !== "string" || !Array.isArray(row.intervals)) throw new Error("invalid attention parent");
+		const w = replayBounds(row.from, row.to), key = JSON.stringify(w);
+		if (!requested.some(r => r.from === w.from && r.to === w.to) || result.has(key)) throw new Error("duplicate or unmatched attention parent");
+		for (const field of ["interventionsComplete", "reviewComplete"]) {
+			if (row[field] !== undefined && typeof row[field] !== "boolean") throw new Error("attention completeness must be boolean");
+		}
+		const intervals: MeasuredAttention["intervals"] = [], seen = new Set<string>();
+		for (const interval of row.intervals) {
+			if (!interval || typeof interval.from !== "string" || typeof interval.to !== "string" ||
+				!["intervention", "morning-review"].includes(interval.kind) || typeof interval.source !== "string" || !interval.source.trim()) throw new Error("invalid attention interval");
+			const span = replayBounds(interval.from, interval.to);
+			if (interval.kind === "intervention" ? span.from < w.from || span.to > w.to : span.from < w.to) throw new Error("attention interval outside its permitted window");
+			const owner = owners.get(interval.source);
+			if (owner !== undefined && owner !== key) throw new Error("measurement source assigned across windows");
+			owners.set(interval.source, key);
+			const identity = JSON.stringify([span.from, span.to, interval.kind, interval.source]);
+			if (seen.has(identity)) continue;
+			seen.add(identity);
+			intervals.push({ ...span, kind: interval.kind, source: interval.source });
+		}
+		result.set(key, { ...w, interventionsComplete: row.interventionsComplete === true, reviewComplete: row.reviewComplete === true, intervals });
+	}
+	return result;
+}
+
+/** Union real measured spans, including morning review after the unattended window. */
+export function measuredAttention(measurement: MeasuredAttention | undefined, closures: number) {
+	const intervals = measurement?.intervals ?? [];
+	const union = (kind?: string): number => {
+		const spans = intervals.filter(i => kind === undefined || i.kind === kind);
+		if (!spans.length) return 0;
+		return replayPartition({ from: Math.min(...spans.map(i => i.from)), to: Math.max(...spans.map(i => i.to)) },
+			spans.map(i => ({ from: i.from, to: i.to, state: "activity" }))).activity;
+	};
+	const interventionsComplete = measurement?.interventionsComplete === true, reviewComplete = measurement?.reviewComplete === true;
+	const recordedSeconds = union();
+	const hours = interventionsComplete && reviewComplete && recordedSeconds > 0 ? recordedSeconds / 3600 : null;
+	return {
+		interventions: interventionsComplete ? new Set(intervals.filter(i => i.kind === "intervention").map(i => i.source)).size : null,
+		interventionSeconds: interventionsComplete ? union("intervention") : null,
+		reviewSeconds: reviewComplete ? union("morning-review") : null,
+		recordedSeconds, hours, closuresPerOwnerHour: hours === null ? null : closures / hours,
+		interventionsComplete, reviewComplete,
+		reason: hours !== null ? null : !interventionsComplete || !reviewComplete ? "missing or incomplete measured attention" : "zero measured owner hours",
+	};
+}
+
+export interface ReplayAttentionInput {
+	messages: RunMessage[];
+	basis: "transcript" | "cache-fallback";
+	retainedFrom: number | null;
+	retainedTo: number | null;
+	undated: number;
+}
+
+/** Retained Main messages win; the capped cache is fallback, not additive history. */
+export function prepareReplayAttention(runs: Run[], cache: OwnerMessage[], answers: OwnerAnswer[]): ReplayAttentionInput {
+	const transcript = runs.filter(r => r.kind === "main").flatMap(r => r.messages);
+	const basis = transcript.length ? "transcript" : "cache-fallback";
+	const raw = transcript.length ? transcript : [
+		...cache.map(m => ({ role: "user", cost: null, text: m.text, ts: typeof m.at === "number" ? m.at : null })),
+		...answers.map(m => ({ role: "assistant", cost: null, text: m.answer, ts: typeof m.at === "number" ? m.at : null })),
+	];
+	const messages: RunMessage[] = [], seen = new Set<string>();
+	let retainedFrom: number | null = null, retainedTo: number | null = null, undated = 0;
+	for (const m of raw) {
+		const text = blocks(m.text).map(b => b.text).join("\n").replace(/\s+/g, " ").trim();
+		if (m.ts === null || !Number.isFinite(m.ts)) { undated++; continue; }
+		const key = JSON.stringify([m.ts, m.role, text]);
+		if (seen.has(key)) continue;
+		seen.add(key);
+		messages.push(m);
+		retainedFrom = retainedFrom === null ? m.ts : Math.min(retainedFrom, m.ts);
+		retainedTo = retainedTo === null ? m.ts : Math.max(retainedTo, m.ts);
+	}
+	return { messages, basis, retainedFrom, retainedTo, undated };
+}
+
+/** Message counts are lower-bound proxies, never measured interventions or human minutes. */
+export function replayAttention(prep: ReplayAttentionInput, w: Window, patterns: RegExp[]) {
+	const counts: M4 = { users: 0, corrections: 0, questions: 0 };
+	for (const m of prep.messages) {
+		if (m.ts === null || !inWindow(m.ts, w)) continue;
+		if (m.role === "user") {
+			const own = ownerText(blocks(m.text).map(b => b.text).join("\n"));
+			if (own === undefined) continue;
+			counts.users++;
+			if (patterns.some(p => p.test(own))) counts.corrections++;
+		} else if (m.role === "assistant" && blocks(m.text).findLast(b => b.type === "text")?.text.trimEnd().endsWith("?")) counts.questions++;
+	}
+	return { ...counts, basis: prep.basis, retainedFrom: prep.retainedFrom, retainedTo: prep.retainedTo, undated: prep.undated,
+		coverage: prep.basis === "cache-fallback" ? "truncated/unknown (last 50 messages, 20 answers)" : "retained transcript only; completeness unknown",
+		lowerBound: true };
+}
+
+/** Notification evidence is distinct from owner attention, deduplicated by recorded identity. */
+export function replayAlerts(events: Ev[], incidents: IncidentView[], w: Window) {
+	const deferred = new Set<string>(), sent = new Set<string>(), groups = new Set<string>();
+	for (const e of events) {
+		if (typeof e.ts !== "number" || !inWindow(e.ts, w)) continue;
+		if (e.type === "attention-deferred") deferred.add(String(e.incident ?? e.id ?? JSON.stringify(e)));
+		if (e.type === "attention-deferred-notice") deferred.add(String(e.id ?? e.text ?? JSON.stringify(e)));
+		if (e.type === "attention-digest-sent") sent.add(String(e.date ?? e.id ?? e.ts));
+	}
+	for (const i of incidents) if (inWindow(i.ts, w)) groups.add(i.group ?? i.fingerprint ?? i.id);
+	return { deferred: deferred.size, digestDeliveries: sent.size, incidentGroups: groups.size };
+}
+
+export interface ReplayCoverage {
+	basis: string;
+	complete: boolean;
+	reason: string | null;
+}
+
+export interface ReplayMetric {
+	value: number | null;
+	coverage: ReplayCoverage;
+}
+
+export type ReplayDeltas = Record<string, { absolute: number | null; percent: number | null; reason: string | null }>;
+
+/** Compare only equal evidence bases with complete coverage; zero is not a percentage base. */
+export function replayComparison(current: Record<string, ReplayMetric>, baseline: Record<string, ReplayMetric>): ReplayDeltas {
+	const deltas: ReplayDeltas = {};
+	for (const [name, metric] of Object.entries(current)) {
+		const prior = baseline[name];
+		const reason = !prior ? "baseline unavailable" :
+			metric.coverage.basis !== prior.coverage.basis ? "incompatible evidence basis" :
+			!metric.coverage.complete || !prior.coverage.complete ? metric.coverage.reason ?? prior.coverage.reason ?? "incomplete coverage" :
+			metric.value === null || prior.value === null ? "null value or denominator" : null;
+		const absolute = reason === null ? metric.value! - prior!.value! : null;
+		deltas[name] = { absolute, percent: absolute === null || prior!.value === 0 ? null : absolute / prior!.value! * 100,
+			reason: reason ?? (prior!.value === 0 ? "zero baseline; percentage unavailable" : null) };
+	}
+	return deltas;
 }
 
 const DAY = 86400;
