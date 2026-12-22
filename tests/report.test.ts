@@ -10,7 +10,8 @@ import type { IncidentView } from "../src/core/incidents.ts";
 import { flipRows, topFlipFiles, type EpisodeKey } from "../src/core/report.ts";
 import { kindStats, m7, noisyDetectors, silentFailures } from "../src/core/report.ts";
 import { loadConfig } from "../src/core/config.ts";
-import { buildReport, type ActivityWindow } from "../src/core/report.ts";
+import { buildReport } from "../src/core/report.ts";
+import type { ActivityWindow } from "../src/core/results.ts";
 import type { RunSource } from "../src/core/adapter.ts";
 
 // P3: activity rendering in the weekly report (plan 20261213_0505).

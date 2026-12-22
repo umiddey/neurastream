@@ -29,7 +29,7 @@ test("results tab activity block shows current/prior calls, recorded and nominal
 		cur: {
 			from: 1_000_000_000 - 7 * 86400,
 			to: 1_000_000_000,
-			buckets: ["routine-compliance", "verification", "implementation", "investigation", "steering", "unknown"].map(category => ({
+			buckets: (["routine-compliance", "verification", "implementation", "investigation", "steering", "unknown"] as const).map(category => ({
 				category,
 				calls: 3,
 				recorded: 6,
@@ -74,7 +74,7 @@ test("results tab activity block shows current/prior calls, recorded and nominal
 		prev: {
 			from: 1_000_000_000 - 14 * 86400,
 			to: 1_000_000_000 - 7 * 86400,
-			buckets: ["routine-compliance", "verification", "implementation", "investigation", "steering", "unknown"].map(category => ({
+			buckets: (["routine-compliance", "verification", "implementation", "investigation", "steering", "unknown"] as const).map(category => ({
 				category,
 				calls: 0,
 				recorded: 0,

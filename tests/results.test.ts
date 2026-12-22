@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { ompRunSource } from "../src/adapters/omp/sessions.ts";
 import type { Run, RunMessage, TraceEvent } from "../src/core/adapter.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
-import { activityWindow, attributeCosts, chainTimeline, chains, closeTime, featuresReport, gatherTags, loadPlans, prepareActivity, prepareLedger, registryTags, releasesReport, toolActivity, type ActivityAttempt, type PlanNode } from "../src/core/results.ts";
+import { activityWindow, attributeCosts, chainTimeline, chains, closeTime, featuresReport, gatherTags, loadPlans, prepareActivity, prepareLedger, registryTags, releasesReport, toolActivity, type ActivityAttempt, type ActivityCategory, type PlanNode } from "../src/core/results.ts";
 import { MultiRunSource } from "../src/core/adapter.ts";
 import { appendMetric, type Ev } from "../src/core/metrics.ts";
 import { realish } from "../src/core/queue/lib.ts";
@@ -136,7 +136,7 @@ test("activity: mixed tools plus text split one charge, coalesce equal categorie
 	expect(a.calls).toHaveLength(4);
 });
 test("activity: structural precedence rejects opaque scripts and unwraps only heavy-run argv", () => {
-	const cases: [string, string][] = [
+	const cases: [string, ActivityCategory][] = [
 		["queue-check", "routine-compliance"], ["main-start", "routine-compliance"],
 		["bun test tests/x.ts", "verification"], ["bun run typecheck", "verification"], ["bun run lint", "verification"],
 		["heavy-run label 'P1 verify' -- bun test", "verification"], ["queue-close plan", "steering"],
