@@ -29,6 +29,16 @@ export function ocRunsLog(cfg: Config): string {
 	return join(cfg.paths.score_state, "oc-runs.jsonl");
 }
 
+/**
+ * The comparison one run is an arm of. Start writes `base` (the common commit) and `input` (sha256
+ * over all both arms were given); `judge` adds `exit` of the check at `commit` and `packet` (sha256).
+ */
+export interface CompareArm {
+	id: string; arm: 1 | 2; base: string; input: string; check: string; trusted: string[];
+	label?: "A" | "B"; commit?: string; packet?: string; exit?: number; leak?: boolean;
+	result?: "win" | "loss" | "tie" | "void"; note?: string;
+}
+
 /** One parsed oc-runs row. */
 export interface OcRunRow { [k: string]: unknown }
 /** Every oc-runs row that parses, in file order. Recovery reconciliation reads these; no lock (callers that need one hold the log lock). */
@@ -40,11 +50,17 @@ export function readRunRows(cfg: Config): OcRunRow[] {
 	} catch { return []; }
 }
 
-export function appendRunRow(cfg: Config, row: { agent: string; model: string; plan: string; cwd: string; start: number; phase?: string; role?: string; category?: string; recoveryRoot?: number; attempt?: number; profile?: string; briefHash?: string; revision?: string; callBudget?: number; timeoutMs?: number }): number {
+export function appendRunRow(cfg: Config, row: { agent: string; model: string; plan: string; cwd: string; start: number; phase?: string; role?: string; category?: string; recoveryRoot?: number; attempt?: number; profile?: string; briefHash?: string; revision?: string; callBudget?: number; timeoutMs?: number; compare?: CompareArm }): number {
 	const log = join(cfg.paths.score_state, "oc-runs.jsonl");
 	mkdirSync(dirname(log), { recursive: true });
 	return withFileLock(`${log}.lock`, () => {
 		const start = row.start;
+		const arm = row.compare;
+		// Checked under the lock: of two concurrent starts only one may own an arm.
+		if (arm && readRunRows(cfg).some(r => {
+			const other = r?.compare as CompareArm | undefined;
+			return other?.id === arm.id && (other.arm === arm.arm || other.input !== arm.input || other.base !== arm.base || other.result !== undefined);
+		})) throw new Error(`comparison ${arm.id}: arm ${arm.arm} is already recorded, or the id was started with other input`);
 		const rec: Record<string, unknown> = {
 			agent: row.agent,
 			model: row.model,
@@ -62,6 +78,7 @@ export function appendRunRow(cfg: Config, row: { agent: string; model: string; p
 		...(row.revision ? { revision: row.revision } : {}),
 		...(row.callBudget !== undefined ? { callBudget: row.callBudget } : {}),
 		...(row.timeoutMs !== undefined ? { timeoutMs: row.timeoutMs } : {}),
+		...(arm ? { compare: arm } : {}),
 		};
 		appendFileSync(log, `${pyDumps(rec)}\n`);
 		return start;

@@ -6,6 +6,7 @@ import path from "node:path";
 import { allAdapters, getAdapter, helperBusy, reviewHookProblemForAgent, type HarnessAdapter } from "../adapters/index.ts";
 import { MultiRunSource } from "../core/adapter.ts";
 import { nowSec } from "../core/clock.ts";
+import { checkPair, type ArmRow } from "../core/compare.ts";
 import { canonicalPlan } from "../core/episodes.ts";
 import { ConfigError, loadConfig, type Config } from "../core/config.ts";
 import { appendRunRow, endRunRow, isTaskCategory, TASK_CATEGORIES } from "../core/oc-run.ts";
@@ -25,6 +26,7 @@ export const SPAWN_USAGE = [
 	"       neurastream spawn read <target> [--source <visible|recent|recent-unwrapped|detection>] [--lines <N>] [--runner <name>] [--json]",
 	"       neurastream spawn stop <pane_id> [--runner <name>] [--json]",
 	"       neurastream spawn sweep [--runner <name>] [--json]",
+	"       neurastream spawn compare start --id <id> --agents <a>,<b> --plans <p1>,<p2> --phase <phase> --brief-file <path> --calls <N> --trust <path>,... [--dry-run]",
 ].join("\n");
 
 /** How long a `--no-wait` spawn waits for the helper to visibly pick its brief up: herdr reports `idle` both before pick-up and for a paste that never submitted (the unsent-brief bug), so the wait alone cannot tell the two apart — the flow presses one Enter and waits again (see `confirmPickUp`). */
@@ -364,6 +366,70 @@ async function runSweep(args: string[], cfg: Config, deps: Required<SpawnDeps>):
 	}
 }
 
+/** Flags each `spawn compare` action takes; every one but `--dry-run` has a value and is required. */
+const COMPARE_FLAGS: Record<string, string[]> = {
+	start: ["--id", "--agents", "--plans", "--phase", "--brief-file", "--calls", "--trust", "--dry-run"],
+};
+
+/** One line on a recorded arm: ended, or running/lost by whether its pane still exists. */
+async function armState(row: ArmRow, cfg: Config, deps: Required<SpawnDeps>): Promise<string> {
+	if (row.end !== undefined) return `${row.agent}: finished (exit ${row.exit})`;
+	try {
+		const panes = await deps.getRunner(cfg.spawn.profiles[row.profile]?.runner ?? cfg.spawn.default_runner).list();
+		return `${row.agent}: ${panes.some((p) => p.name === row.agent) ? "running" : "lost (no pane)"}; never started again`;
+	} catch (err) {
+		return `${row.agent}: not ended, panes unreadable (${err instanceof Error ? err.message : String(err)})`;
+	}
+}
+
+/** Runs `neurastream spawn compare`: exit 0 done, 1 launch failed, 2 refused with every problem listed. */
+async function runCompare(args: string[], cfg: Config, deps: Required<SpawnDeps>): Promise<number> {
+	const [action = "", ...rest] = args;
+	const known = COMPARE_FLAGS[action] ?? [];
+	const flags: Record<string, string> = {};
+	const refuse = (text: string): number => {
+		deps.err(`spawn compare: ${text}`);
+		return 2;
+	};
+	for (let i = 0; i < rest.length; i++) {
+		const flag = known.find((f) => rest[i] === f || rest[i]!.startsWith(`${f}=`));
+		if (!flag) return refuse(`unknown argument: ${rest[i]}`);
+		const taken = flag === "--dry-run" ? { value: "yes", nextIndex: i } : takeFlagValue(rest, i, flag);
+		if ("error" in taken) return refuse(taken.error);
+		flags[flag] = taken.value;
+		i = taken.nextIndex;
+	}
+	const absent = known.filter((f) => f !== "--dry-run" && !flags[f]);
+	if (!known.length || absent.length) return refuse(`${absent.length ? `missing ${absent.join(", ")}` : `unknown action "${action}"`}\n${SPAWN_USAGE}`);
+
+	let brief: string;
+	try {
+		brief = readFileSync(path.resolve(flags["--brief-file"]!), "utf8");
+	} catch (err) {
+		return refuse(String(err));
+	}
+	const list = (flag: string): string[] => flags[flag]!.split(",").map((v) => v.trim()).filter(Boolean);
+	const { spent, problems, launch } = checkPair(cfg, {
+		id: flags["--id"]!,
+		agents: list("--agents"),
+		plans: list("--plans").map((p) => path.resolve(p)),
+		phase: flags["--phase"]!,
+		brief,
+		calls: Number(flags["--calls"]),
+		trusted: list("--trust"),
+	});
+	for (const state of await Promise.all(spent.map((r) => armState(r, cfg, deps)))) deps.out(state);
+	if (problems.length) return refuse(`refused:\n${problems.map((p) => `- ${p}`).join("\n")}`);
+	const first = launch[0];
+	if (!first) return 0;
+	deps.out(`base ${first.compare.base}\ncheck ${first.compare.check}\ntrusted ${first.compare.trusted.join(", ")}\ncalls per arm ${first.calls}`);
+	if (flags["--dry-run"]) {
+		deps.out(`would start ${launch.map((l) => l.name).join(", ")}; the spawn gates run only at launch`);
+		return 0;
+	}
+	return refuse("only --dry-run works");
+}
+
 /**
  * Confirms a `--no-wait` helper picked its brief up: herdr reports `idle` both before pick-up and
  * for a long paste that never submitted (the unsent-brief bug — the paste sits in the input as an
@@ -593,6 +659,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}): Pr
 	if (sub === "read") return runRead(args.slice(1), cfg, deps);
 	if (sub === "stop") return runStop(args.slice(1), cfg, deps);
 	if (sub === "sweep") return runSweep(args.slice(1), cfg, deps);
+	if (sub === "compare") return runCompare(args.slice(1), cfg, deps);
 
 	const parsed = parseLaunchArgs(args);
 	if ("error" in parsed) {
