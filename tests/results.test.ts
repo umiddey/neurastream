@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { ompRunSource } from "../src/adapters/omp/sessions.ts";
 import type { Run, RunMessage } from "../src/core/adapter.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
-import { attributeCosts, chainTimeline, chains, closeTime, featuresReport, gatherTags, loadPlans, prepareLedger, registryTags, releasesReport, type PlanNode } from "../src/core/results.ts";
+import { attributeCosts, chainTimeline, chains, closeTime, featuresReport, gatherTags, loadPlans, prepareLedger, prepareReplayResults, replayResults, verifiedCloses, registryTags, releasesReport, type PlanNode } from "../src/core/results.ts";
 import { appendMetric, type Ev } from "../src/core/metrics.ts";
 import { realish } from "../src/core/queue/lib.ts";
 
@@ -108,6 +108,106 @@ writeFileSync(join(ARCHIVE, `${OLD}.md`), planText("Old", ["long done"], "comple
 writeFileSync(join(ARCHIVE, "20261019_1200_old-progress.md"), "# Progress archive\n\n- 2026-10-19 08:00 X: noise\n");
 writeFileSync(join(PLANS, "CANCELLED.md"), "# Cancelled\n");
 writeFileSync(join(NSREPO, "docs/plans", `${NS}.md`), planText("Ns", ["engine work"], "complete", ["- 2026-10-20 10:00 CEST Main: ns done. Findings: none"]));
+
+test("overnight closure requires historical complete archive and locally reachable accepted commits", () => {
+	const repo = join(TMP, "closure-proof"), stem = "20261213_0405_delivery", file = join(repo, "docs/plans", `${stem}.md`);
+	mkdirSync(join(repo, "docs/plans/archive/202612"), { recursive: true });
+	const who = ["-c", "user.email=t@t", "-c", "user.name=t"];
+	git(["init", "-q", "--initial-branch=trunk"], repo);
+	writeFileSync(file, planText("Delivery", ["build"], "complete", ["- 2026-12-13 01:00 Main: complete. Findings: none"]));
+	git(["add", "docs/plans"], repo);
+	git([...who, "commit", "-qm", "implementation"], repo, ["2026-12-13T01:00:00Z", "2026-12-13T01:00:00Z"]);
+	const commit = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).stdout!.trim();
+	const archive = join(repo, "docs/plans/archive/202612", `${stem}.md`);
+	git(["mv", file, archive], repo);
+	git([...who, "commit", "-qm", `chore(plans): archive ${stem}.md (done check passed)`], repo, ["2026-12-13T02:00:00Z", "2026-12-13T02:00:00Z"]);
+	git(["update-ref", "refs/remotes/test/trunk", "HEAD"], repo);
+	git(["symbolic-ref", "refs/remotes/test/HEAD", "refs/remotes/test/trunk"], repo);
+	const node: PlanNode = { stem, file: archive, repo, parents: [], ambiguous: [], archived: true, closed: true, closedAt: 9999999999, progress: [] };
+	const ts = Date.parse("2026-12-13T02:00:00Z") / 1000;
+	const accept = { type: "accept", agent: "worker", launchStart: ts - 4000, plan: file, phase: "P1", ts: ts - 3000, commits: [commit] };
+	expect(verifiedCloses([node, node], [accept, accept])).toEqual([{ key: `${realish(repo)}/${stem}`, ts, reason: null, commits: [commit] }]);
+	for (const events of [[], [{ ...accept, type: "validate", commits: [] }], [{ ...accept, commits: ["deadbeef"] }],
+		[{ ...accept, commits: [commit, "not-a-commit"] }], [{ ...accept, ts: ts + 1 }]]) {
+		expect(verifiedCloses([node], events)[0]?.ts).toBeNull();
+	}
+	writeFileSync(archive, planText("Delivery", ["build"], "complete", ["- 2099-01-01 00:00 Main: later progress. Findings: none"]));
+	expect(verifiedCloses([node], [accept])[0]?.ts).toBe(ts);
+	expect(verifiedCloses([{ ...node, repo: join(TMP, "not-a-repo") }], [accept])[0]?.ts).toBeNull();
+	git(["symbolic-ref", "--delete", "refs/remotes/test/HEAD"], repo);
+	expect(verifiedCloses([node], [accept])[0]?.reason).toContain("remote-default");
+	git(["symbolic-ref", "refs/remotes/test/HEAD", "refs/remotes/test/trunk"], repo);
+	const shallow = join(TMP, "shallow-proof");
+	git(["clone", "-q", "--depth=1", `file://${repo}`, shallow], TMP);
+	expect(verifiedCloses([{ ...node, repo: shallow, file: join(shallow, "docs/plans", `${stem}.md`) }], [accept])[0]?.reason).toContain("shallow");
+});
+
+test("archive-only, cancelled historical content and CI/worker success never prove delivery", () => {
+	for (const status of ["cancelled", "complete"] as const) {
+		const repo = join(TMP, `not-delivered-${status}`), stem = "20261213_0405_no_delivery", file = join(repo, "docs/plans", `${stem}.md`);
+		mkdirSync(join(repo, "docs/plans/archive"), { recursive: true });
+		git(["init", "-q"], repo);
+		writeFileSync(file, planText("No delivery", [], status, []));
+		git(["add", "."], repo);
+		git(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "impl"], repo);
+		const commit = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).stdout!.trim();
+		git(["mv", file, join(repo, "docs/plans/archive", `${stem}.md`)], repo);
+		git(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", status === "cancelled" ? `chore(plans): archive ${stem}.md (done check passed)` : "archive only"], repo);
+		git(["update-ref", "refs/remotes/test/trunk", "HEAD"], repo);
+		git(["symbolic-ref", "refs/remotes/test/HEAD", "refs/remotes/test/trunk"], repo);
+		const node = tlNode(stem, repo, []);
+		expect(verifiedCloses([node], [{ type: "accept", plan: file, commits: [commit], ts: 1 }])[0]?.ts).toBeNull();
+		const prep = prepareReplayResults([{ ...fakeRun("success", "sub", 2, []), plan: file, startedAt: 10, endedAt: 20 }], [node], [{ type: "ci", repo, ts: 20 }], [], null);
+		expect(replayResults(prep, { from: 0, to: 100 }).closures).toBe(0);
+	}
+});
+
+test("overnight costs conserve 3B buckets and separate failed from explicitly abandoned, without future replacement leakage", () => {
+	const repo = realish(join(TMP, "cost-proof")), stem = "20261213_0405_cost", file = `${repo}/docs/plans/${stem}.md`;
+	const failed = { ...fakeRun("failed", "sub", 2, [msg("user", 0, 10, "")]), plan: file, phase: "P1", launchStart: 10, startedAt: 10, endedAt: 30, status: "died" as const };
+	const unnamed = { ...fakeRun("unknown", "sub", 1, [msg("user", 0, 15, "")]), startedAt: 15 };
+	const main = fakeRun("main", "main", 1, [msg("assistant", 1, 20, stem), msg("assistant", 4, null, "undated"), { role: "assistant", cost: null, ts: 25, text: "" }]);
+	const replacement = { ...failed, id: "retry", launchStart: 110, startedAt: 110, endedAt: 140, status: "done" as const, cost: 3, messages: [msg("user", 0, 110, "")] };
+	const cancel = { type: "discard", agent: "failed", launchStart: 10, plan: file, phase: "P1", ts: 40 };
+	const accept = { type: "accept", agent: "retry", launchStart: 110, plan: file, phase: "P1", ts: 150, commits: ["abc"] };
+	const prep = prepareReplayResults([failed, unnamed, main, replacement], [tlNode(stem, repo, []), tlNode(stem, `${repo}-other`, [])], [cancel, accept], [], null);
+	const early = replayResults(prep, { from: 0, to: 100 });
+	expect(early.costs.direct + early.costs.estimated + early.costs.unattributed).toBe(early.costs.spend);
+	expect(early.costs.undated).toBe(4);
+	expect(early.costs.missingPrices).toBe(1);
+	expect(early.failedAttemptCost).toBe(2);
+	expect(early.outcomeCosts.abandoned).toBe(2);
+	expect(replayResults(prep, { from: 0, to: 200 }).outcomeCosts.abandoned).toBe(0);
+	const unjudged = prepareReplayResults([failed], [tlNode(stem, repo, [])], [], [], null);
+	expect(replayResults(unjudged, { from: 0, to: 100 }).outcomeCosts).toMatchObject({ failed: 2, abandoned: 0 });
+});
+
+test("overnight regressions require exact delivered-plan evidence and dated labels; validation is not delivery", () => {
+	const repo = realish(join(TMP, "regression-proof")), stem = "20261213_0405_feature", plan = `${repo}/docs/plans/${stem}.md`;
+	const worker = { ...fakeRun("worker", "sub", 2, []), launchStart: 10, plan, phase: "P1", startedAt: 10, endedAt: 40 };
+	const accept = { type: "accept", agent: "worker", launchStart: 10, plan, phase: "P1", ts: 40, commits: ["abcdef12"] };
+	const fixes = { ...accept, ts: 80, fixes: [plan] };
+	const mention = { id: "mention", fingerprint: "mention", kind: "bug", source: "main" as const, summary: `maybe ${stem}`,
+		evidence: "", ts: 70, lastSeen: 70, count: 1, resolution: null, proposal: null };
+	const prep = prepareReplayResults([worker], [tlNode(stem, repo, []), tlNode(stem, `${repo}-other`, [])],
+		[accept, fixes, fixes, { ...accept, type: "validate", ts: 90, commits: [] }], [mention], null);
+	prep.closures = [{ key: `${repo}/${stem}`, ts: 50, reason: null, commits: ["abcdef12"] }];
+	const episode = prep.episodes[0]!.id;
+	prep.labels = [
+		{ episode, label: "good", ts: 55 },
+		{ episode, label: "bad", ts: 85 },
+		{ episode, label: "bad", ts: 85 },
+	] as never[];
+	expect(replayResults(prep, { from: 0, to: 80 })).toMatchObject({ closures: 1, regressions: 0, ambiguousRegressions: 1, validations: 0 });
+	expect(replayResults(prep, { from: 0, to: 100 })).toMatchObject({ closures: 1, regressions: 2, ambiguousRegressions: 1, validations: 1 });
+	expect(replayResults(prep, { from: 80, to: 100 }).regressions).toBe(2);
+	// Repeating a bad label is not a new good-to-bad flip in a later night.
+	expect(replayResults(prep, { from: 86, to: 100 }).regressions).toBe(0);
+	prep.closures = [{ key: `${repo}-other/${stem}`, ts: 50, reason: null, commits: ["fedcba98"] }];
+	expect(replayResults(prep, { from: 0, to: 100 }).regressions).toBe(0);
+	const validation = prepareReplayResults([worker], [tlNode(stem, repo, [])], [{ ...accept, type: "validate", commits: [] }], [], null);
+	expect(replayResults(validation, { from: 0, to: 100 })).toMatchObject({ closures: 0, validations: 1 });
+});
 
 // --- P1: the omp mapper stamps messages ---
 
