@@ -66,10 +66,26 @@ Precedence, first match wins:
 ## Autonomy tiers and planner mode
 
 - **Autonomy tiers (`autonomy.tier`, default `opinionated`)**: Switched via chat `tier strict|opinionated|full` (when `guards.chat_unlock: true`) or the owner phone page; stored in guard-protected `<queue_state>/autonomy-tier`.
-  - `strict`: Caps Main edits at `autonomy.strict_edit_limit` per `guards.main_window_min` and blocks `git push` / `glab mr merge` / `gh pr merge` until the owner sends `autonomy.go_phrase` (default `go push`, valid `autonomy.go_minutes` for one landing).
+  - `strict`: Caps Main edits at `autonomy.strict_edit_limit` per `guards.main_window_min` and holds every external effect (table below), by Main or a helper, until the owner sends `autonomy.go_phrase` (default `go push`, valid `autonomy.go_minutes`). One approval pays for one external command, run in its own call.
   - `opinionated`: Standard `guards.main_edit_limit` and `guards.main_max_calls`.
   - `full`: Drops edit/call caps and allows Main-authored `Priority skip:` lines.
-  - Owner-only protections (guard files, phone UI start, notify secrets, local `npm publish`, tier file) never loosen in any tier.
+  - Owner-only protections (guard files, phone UI start, notify secrets, tier file) never loosen in any tier. A local `npm publish` is not one of them: only `strict` holds it.
+
+  | Consequence | Example | Check and rule id | Can it be put back? |
+  |---|---|---|---|
+  | Read-only | `git log`, `cat a.ts` | secret paths only (`tool.notify-secret`) | nothing to put back |
+  | Local edit | `echo x > a.ts` | judged after the call: `main.edit-window`, `sub.rule` | yes, the guard restores the file |
+  | Shared change | a plan file, a guard file | `tool.shell-plan`, `tool.protected` before the call; plan-edit rules after it | yes, the guard restores the file |
+  | External effect | `git push`, `gh pr merge`, `glab mr merge`, `npm publish`, `gh release create` | `main.push-merge`, before the call | no |
+  | Unknown | `bun run build`, `git commit`, eval code | as a local edit; beside an external effect: `main.push-merge` | only the files the guard can see |
+
+  In `strict`, and in `opinionated` once Main's edit window is full, an external effect mixed with anything but reads is refused before it runs, and no approval is spent. `cd x && git push 2>&1 | tail -5` counts as alone; `git commit -m x && git push` does not.
+
+  Limits:
+  - `opinionated` with room in the window, and `full`, allow a mixed call.
+  - After such a call these are still judged too late to stop the push: write-lint for Main (`write_check.applies_to: all`), a file change no parser can see, and two parallel Main calls racing for the last window slot.
+  - A push inside a script file, a Python argument list or `eval "…"` is not seen.
+
 - **Planner mode (`autonomy.planner`, default `main`)**: Switched via chat `planner main|delegated` or `neurastream config set autonomy.planner delegated`.
   - `main`: Main researches code and writes plans.
   - `delegated`: A planner subagent (`Planner role for <plan path>` brief, `Planner: <agent>` header) owns the plan body and `## Code read by Main`; Main routes asks, dispatches implementers, verifies outcomes, and may only adjust `## Done check` and `verify:` commands.

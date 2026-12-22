@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- `tier strict` holds every push, merge, package publish and `release create`, by Main and by helpers, also behind options, `xargs`, `timeout` or a loop. One approval pays for one of them, run in its own call.
+- In `tier strict`, or once Main's edit window is full, a push mixed with other work (`git commit … && git push`) is refused before it runs. It used to be pushed first and refused after.
+- `no-push` also sees a push behind a shell keyword (`do git push`).
+
+### Fixed
+
+- Two calls racing for one approval can no longer both win it; a call refused for another reason no longer spends it; a rule tuned to `tell` no longer skips the landing check.
+
 ## 0.3.81
 
 ### Added
