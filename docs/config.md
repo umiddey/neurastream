@@ -372,7 +372,7 @@ Shares (24h calls): app 80% of 50%, lib 20% of 50%; other repositories 12, no pl
 Next by share: /home/me/projects/lib/docs/plans/a.md (#4, lib)
 ```
 
-A run counts whole in the window it starts in; a run that started earlier counts 0. A repository without a ready plan is skipped (`borrowed: …`) until it has one. With no usable history the line says `usage unknown, index order applies`. This is advice only: spawn gates still decide, and a `needs:` line names the higher plan the priority gate would ask about.
+A run counts whole in the window it starts in; a run that started earlier counts 0. Claude, Codex and AGY runs do not record their plan, so they count under `no plan`. A repository without a ready plan is skipped (`borrowed: …`) until it has one. With no usable history the line says `usage unknown, index order applies`. This is advice only: spawn gates still decide, and a `needs:` line names the higher plan the priority gate would ask about.
 
 `guards.protected` starts empty. Init and adapter install append the paths they own (package bins, notes, blockers, and, for the omp adapter, the pin dir and extension dir). Core does not hardcode those paths.
 
