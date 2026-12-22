@@ -26,6 +26,8 @@ This document covers the core enforcement rules implemented in `src/core/guards.
 
 Every guard refusal ends with its rule id in a `[rule ID]` suffix, and the guard log's BLOCK lines name it (`rule=ID`). `neurastream rules` prints one line per rule (detector kinds, pinned kinds, guard ids named in the levels file, then the tuner bar). `neurastream rules explain ID` answers for one **guard** id only (`tool.*`, `spawn.*`, `main.*`, `sub.*`; anything else is a usage error, exit 2): the configured level, the effective outcome, and the cause. It is the offline twin of the live refusal mapping (`tuned` in `src/core/guards/state.ts`), so explain agrees with what a refusal under that id does now. It never reads the BLOCK log lines, which some checks write before the level is applied — a logged BLOCK is not always an effective refusal, and some effective refusals log nothing.
 
+`neurastream rules replay` applies the same mapping to recorded firings under a proposed level ([README](../README.md#preview-a-rule-change)).
+
 Precedence, first match wins:
 
 1. `tool.unjudged` is not tuned at all: when git fails after a call, the post-tool check adds that refusal after judgment, bypassing the mapping. It refuses unconditionally; explain reports `cause=tuning does not apply`, and storing a level for it changes nothing.

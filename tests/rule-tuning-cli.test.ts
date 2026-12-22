@@ -1,13 +1,19 @@
 // Rules printer (plan 20261110_1746 P4b): `neurastream rules`. Temp home only.
 
-import { afterAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { afterAll, expect, spyOn, test } from "bun:test";
+import * as childProcess from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { rulesLines, runRules } from "../src/cli/rules.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
+import * as toolGuards from "../src/core/guards/tool.ts";
+import * as detectors from "../src/core/incident-detectors.ts";
+import * as levelsMod from "../src/core/rule-levels.ts";
 import { writeLevels } from "../src/core/rule-levels.ts";
-import type { RecordedReport } from "../src/core/rule-replay.ts";
+import type { ActionsReport, RecordedReport } from "../src/core/rule-replay.ts";
+import * as tuning from "../src/core/rule-tuning.ts";
+import * as watch from "../src/core/watch.ts";
 
 const DIRS: string[] = [];
 afterAll(() => {
@@ -240,6 +246,82 @@ test("replay: disabled tuning, pinned, corrupt and tool.unjudged stay block; a m
 	expect(readFileSync(c.paths.guard_log, "utf8")).not.toContain("rule-levels");
 });
 
+const WINDOW_ARGS = ["--from", "1700000000", "--to", "1700000100"];
+
+/** Every file under a sandbox home with its content. */
+function snapshot(dir: string): Record<string, string> {
+	const files = (readdirSync(dir, { recursive: true }) as string[]).filter((f) => statSync(join(dir, f)).isFile()).toSorted();
+	return Object.fromEntries(files.map((f) => [f, readFileSync(join(dir, f), "utf8")]));
+}
+
+/** One session line holding one bash call inside WINDOW_ARGS. */
+function bashLine(id: string, command: string): string {
+	return JSON.stringify({
+		type: "message", timestamp: "2023-11-14T22:13:20.000Z",
+		message: { role: "assistant", content: [{ type: "toolCall", id, name: "bash", arguments: { command } }] },
+	});
+}
+
+test("replay: both modes repeat byte for byte, change no file, start no live check and print no recorded text", () => {
+	const { dir, c } = home();
+	tuningOn(dir);
+	mkdirSync(c.paths.queue_state, { recursive: true });
+	writeFileSync(join(c.paths.queue_state, "rule-levels.json"), "{");
+	const longRun = "abcdefgh".repeat(4);
+	writeGuardLog(c.paths.guard_log, Array.from({ length: 2 }, () => `2023-11-14T22:13:20.000Z BLOCK hunter2 ${longRun} rule=tool.shell-plan`));
+	const sessions = join(dir, ".omp/agent/sessions/replay-proj");
+	mkdirSync(sessions, { recursive: true });
+	const hit = bashLine("c1", `curl https://private.example/hunter2/${longRun}`);
+	writeFileSync(join(sessions, "2023-11-14T22-13-20-000Z_replay.jsonl"), `${[hit, hit, bashLine("c2", "echo hunter2 > out.txt")].join("\n")}\n`);
+	const candidate = join(dir, "candidate.json");
+	writeFileSync(candidate, '{"allowed_hosts":["private.example"]}');
+	const broken = join(dir, "broken.json");
+	writeFileSync(broken, `{"allowed_hosts":["hunter2 ${longRun}"`);
+	const recorded = ["replay", "tool.shell-plan", "off", ...WINDOW_ARGS];
+	const actions = ["replay", "--actions", candidate, "--run", "MAIN 22-13-20", "--run", "MAIN 22-13-20", "--run", "hunter2", ...WINDOW_ARGS];
+	const before = snapshot(dir);
+
+	const errors = spyOn(console, "error").mockImplementation(() => {});
+	const live = [
+		spyOn(watch, "noteCorruptLevels"), spyOn(levelsMod, "writeLevels"), spyOn(tuning, "decideStep"),
+		spyOn(detectors, "runDetectors"), spyOn(toolGuards, "checkTool"), spyOn(globalThis, "fetch"),
+		spyOn(childProcess, "spawn"), spyOn(childProcess, "spawnSync"), spyOn(childProcess, "execFileSync"),
+	];
+	try {
+		const printed: string[] = [];
+		for (const args of [recorded, [...recorded, "--json"], actions, [...actions, "--json"]]) {
+			const first = captureRun(args, dir);
+			expect(first.code).toBe(0);
+			expect(captureRun(args, dir)).toEqual(first);
+			printed.push(first.out.join("\n"));
+		}
+		const recordedReport = JSON.parse(printed[1]!) as RecordedReport;
+		expect(recordedReport).toMatchObject({ scored: 2, unchanged: 2, ineffective: true, labels: "unknown", baseline: { cause: "corrupt" } });
+		expect(new Set(recordedReport.events.map((e) => e.id)).size).toBe(2);
+		expect(JSON.parse(printed[3]!) as ActionsReport).toMatchObject({
+			inspected: 3, duplicates: 1, absentRuns: 1, scored: 1, removed: 1, unscorable: { "unresolved-path": 1 }, denominator: 2, coverage: 0.5, labels: "unknown",
+		});
+		for (const file of [broken, join(dir, "hunter2.json")]) {
+			expect(captureRun(["replay", "--actions", file, "--run", "MAIN 22-13-20", ...WINDOW_ARGS], dir)).toEqual({ code: 2, out: [] });
+		}
+		expect(errors).toHaveBeenCalledTimes(2);
+		const all = [...printed, ...errors.mock.calls.map((call) => call.join(" "))].join("\n");
+		for (const text of ["hunter2", longRun, "private.example", dir]) expect(all).not.toContain(text);
+		for (const spy of live) expect(spy).not.toHaveBeenCalled();
+	} finally {
+		errors.mockRestore();
+		for (const spy of live) spy.mockRestore();
+	}
+	expect(snapshot(dir)).toEqual(before);
+});
+
+test("replay: an empty window has unknown coverage", () => {
+	const { dir } = home();
+	const { report } = replayJson(["tool.shell-plan", "off", ...WINDOW_ARGS], dir);
+	expect(report).toMatchObject({ inspected: 0, scored: 0, denominator: 0, coverage: null, events: [] });
+	expect(captureRun(["replay", "tool.shell-plan", "off", ...WINDOW_ARGS], dir).out.join("\n")).toContain("coverage=unknown");
+});
+
 test("replay rejects invalid/missing/repeated flags, bad levels, and non-guard IDs with exit 2 before history reads", () => {
 	const { dir, c } = home();
 	// Write unreadable/corrupt levels — exit 2 must still happen before reading config/levels/history.
@@ -258,6 +340,10 @@ test("replay rejects invalid/missing/repeated flags, bad levels, and non-guard I
 		["replay", "tool.shell-plan", "tell", "--from", "1", "--from", "1", "--to", "2"],
 		["replay", "tool.shell-plan", "tell", "--from", "1", "--to", "2", "--json", "--json"],
 		["replay", "tool.shell-plan", "tell", "--from", "1", "--to", "2", "--extra", "x"],
+		["replay", "tool.shell-plan", "tell", "--from", "1", "--to", "2", "--run", "r1"],
+		["replay", "--actions", "x.json", "--from", "1", "--to", "2"],
+		["replay", "--run", "r1", "--from", "1", "--to", "2"],
+		["replay", "--actions", "x.json", "--run", "--json", "--from", "1", "--to", "2"],
 	];
 	for (const args of badCases) {
 		expect(captureRun(args, dir)).toEqual({ code: 2, out: [] });

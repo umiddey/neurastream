@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `neurastream rules replay`: preview a guard level over recorded firings, or trace rule lists (`--actions FILE`) over the tool calls of named runs, with coverage and unknowns. Read-only.
+
 ## 0.3.81
 
 ### Added
