@@ -9,6 +9,17 @@ chmod 700 "$SNAP"
 
 # The snapshot lock is held by tmp-snapshot.ts (file-lock) for the whole run.
 
+# /tmp is empty after a reboot or crash, and --delete-after would then empty the snapshot too.
+# So the first run of a boot sets the last snapshot aside; the newest 3 of those are kept.
+if [[ $(uname -s) == Darwin ]]; then boot=$(sysctl -n kern.bootsessionuuid); else boot=$(cat /proc/sys/kernel/random/boot_id); fi
+if [[ -f "$SNAP/BOOT_ID" && $(cat "$SNAP/BOOT_ID") != "$boot" ]]; then
+  mv "$SNAP/tmp" "$SNAP/before-boot-$(date +%Y%m%d-%H%M%S)" || exit 1
+  mkdir "$SNAP/tmp"
+  old=("$SNAP"/before-boot-*)
+  for ((i = 0; i < ${#old[@]} - 3; i++)); do rm -rf "${old[i]}"; done
+fi
+echo "$boot" >"$SNAP/BOOT_ID"
+
 EXCLUDES=(${SNAP_EXCLUDES:-})
 rsync_args=(-a --ignore-errors --delete-after)
 for x in ${EXCLUDES[@]+"${EXCLUDES[@]}"}; do rsync_args+=(--exclude "$x"); done
