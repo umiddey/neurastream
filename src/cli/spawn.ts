@@ -34,6 +34,9 @@ export const SPAWN_USAGE = [
 /** How long a `--no-wait` spawn waits for the helper to visibly pick its brief up: herdr reports `idle` both before pick-up and for a paste that never submitted (the unsent-brief bug), so the wait alone cannot tell the two apart — the flow presses one Enter and waits again (see `confirmPickUp`). */
 const SUBMIT_WAIT_MS = 10_000;
 
+/** How long a turn's end must hold before a waiting spawn believes it (see `settledEnd`). */
+const SETTLE_WAIT_MS = 2_000;
+
 /** Injectable seams for `runSpawn` unit tests. */
 export interface SpawnDeps {
 	loadConfig?: () => Config;
@@ -478,6 +481,22 @@ async function confirmPickUp(runner: AgentRunner, handle: SpawnHandle): Promise<
 }
 
 /**
+ * Returns the end of the helper's turn once it holds. herdr's OpenCode screen plugin reports `idle`
+ * when the session appears and `working` some 300 ms later, so the first end can be a false one, and
+ * closing the pane on it kills the helper at its first step.
+ */
+async function settledEnd(runner: AgentRunner, handle: SpawnHandle, ended: SpawnSendResult, timeoutMs: number | undefined): Promise<SpawnSendResult> {
+	if (ended.state === "blocked") return ended;
+	try {
+		const next = await runner.wait(handle, { until: ["working"], timeoutMs: SETTLE_WAIT_MS });
+		if (next.state !== "working") return ended;
+	} catch {
+		return ended; // no work seen in time: the end is real
+	}
+	return settledEnd(runner, handle, await runner.wait(handle, timeoutMs === undefined ? {} : { timeoutMs }), timeoutMs);
+}
+
+/**
  * Sends the brief and waits for the helper's turn to end. herdr's `agent prompt --wait` returns
  * agent_prompt_stalled when it sees no working state within its fixed 5000 ms, but the brief was
  * accepted: a harness still loading a large repo picks it up later (four false stalls in one
@@ -485,13 +504,15 @@ async function confirmPickUp(runner: AgentRunner, handle: SpawnHandle): Promise<
  * `--no-wait` way and the turn's end is waited for; a helper that never picks up keeps the error.
  */
 async function sendAndWait(runner: AgentRunner, handle: SpawnHandle, brief: string, timeoutMs: number | undefined): Promise<SpawnSendResult> {
+	let ended: SpawnSendResult;
 	try {
-		return await runner.send(handle, brief, { wait: true, timeoutMs });
+		ended = await runner.send(handle, brief, { wait: true, timeoutMs });
 	} catch (err) {
 		if (!(err instanceof Error && err.message.includes("agent_prompt_stalled"))) throw err;
 		if (!(await confirmPickUp(runner, handle))) throw err;
-		return await runner.wait(handle, timeoutMs === undefined ? {} : { timeoutMs });
+		ended = await runner.wait(handle, timeoutMs === undefined ? {} : { timeoutMs });
 	}
+	return settledEnd(runner, handle, ended, timeoutMs);
 }
 
 /**

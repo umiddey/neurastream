@@ -326,6 +326,7 @@ test("E2E flow 1: omp Main spawns agy helper via herdr, blocks invalid spawns, a
 			"--timeout",
 			"600000",
 		],
+		["agent", "wait", "coder-gemini", "--until", "working", "--timeout", "2000"],
 		["agent", "read", "coder-gemini", "--source", "recent-unwrapped", "--format", "text"],
 		["agent", "read", "w1:p101", "--source", "visible", "--format", "text"],
 		["pane", "close", "w1:p101"],

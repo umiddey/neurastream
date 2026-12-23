@@ -479,7 +479,7 @@ test("neurastream spawn: happy path runs start -> send(wait) -> read -> stop wit
 	);
 	expect(code).toBe(0);
 	expect(err).toEqual([]);
-	expect(calls.map((c) => c.op)).toEqual(["start", "send", "read", "stop"]);
+	expect(calls.map((c) => c.op)).toEqual(["start", "send", "wait", "read", "stop"]);
 
 	const startSpec = calls[0]!.arg as SpawnLaunchSpec;
 	expect(startSpec).toEqual({
@@ -663,6 +663,20 @@ test("neurastream spawn: a herdr agent_prompt_stalled send waits for the late pi
 	});
 	expect(lostCode).toBe(1);
 	expect(lostErr.join("\n")).toContain("agent_prompt_stalled");
+});
+
+test("neurastream spawn: an end that turns back to working is not the end, the pane stays until the real one", async () => {
+	const cfg = setupSandbox();
+	const flicker = fakeRunner({ sendState: "done", waitStates: ["working", "done"], readOutput: "P1 complete" });
+	const code = await runSpawn(["--agent", "omp-coder", "--plan", PLAN, "--cwd", TOY, "--brief", "Do P1"], {
+		loadConfig: () => cfg,
+		getRunner: () => flicker.runner,
+		out: () => {},
+		err: () => {},
+	});
+	expect(code).toBe(0);
+	// back to working, the real end, and that end holds: only then the pane is read and closed
+	expect(flicker.calls.map((c) => c.op)).toEqual(["start", "send", "wait", "wait", "wait", "read", "stop"]);
 });
 
 test("neurastream spawn: --no-wait records the pane after pick-up and `spawn sweep` closes it when done", async () => {
