@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- `brief-lint` on a plan file also applies the queue's own rules (allowed sections, `## Reuse`, blocker scripts). A plan could pass `brief-lint` and then be refused by `queue-check`, which cost a second planner run.
 - `tmp-snapshot` no longer empties its copy after a crash or reboot. The first run of a new boot moves the last copy to `before-boot-<time>` next to it; the newest 3 are kept.
 
 ## 0.3.82

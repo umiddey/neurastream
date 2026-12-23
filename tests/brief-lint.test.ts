@@ -5,7 +5,7 @@
 // the old code.
 
 import { afterAll, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { briefLint } from "../src/core/brief-lint.ts";
@@ -580,6 +580,20 @@ test("a src/tests path the plan's blocker ALLOWED regex rejects is refused", () 
 	);
 	expect(outScope.rc).toBe(1);
 	expect(outScope.out).toContain("scope.sh does not allow src/core/brief-lint.ts");
+});
+
+test("a plan file fails on the sections the queue refuses; the same text outside docs/plans does not", () => {
+	const text = readFileSync(planWith("20261029_1600_sections.md", "read"), "utf8") + "\n## Design\nkeep it small\n";
+	const dir = join(TMP, "sections", "docs", "plans");
+	mkdirSync(dir, { recursive: true });
+	const plan = join(dir, "20261029_1600_sections.md");
+	writeFileSync(plan, text);
+	const refused = captureLint([plan]);
+	expect(refused.rc).toBe(1);
+	expect(refused.out).toContain('unknown section "## design"');
+	const note = join(TMP, "sections", "20261029_1600_sections.md");
+	writeFileSync(note, text);
+	expect(captureLint([note]).out).not.toContain("unknown section");
 });
 
 // P5e-b (plan 20261027_0915): `neurastream brief-lint --help` used to be read as a plan file and
