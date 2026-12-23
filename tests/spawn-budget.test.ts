@@ -381,7 +381,7 @@ test("agent-ledger --cap reports budgeted runs past their own budget; the global
 test("review spawn refuses a resolved harness (or fallback) whose PostToolUse hook is missing, while allowing omp and implementer spawns", () => {
 	fresh();
 	writeFileSync(PLAN, `${TOY_PLAN.replace("## Progress", "## Reuse\n- new: none — checked: src/a.ts:1 — reuse: none\n\n## Progress")}`);
-	writeFileSync(SUBAGENTS, "## Allowed\n\n- `toy-worker`\n- `toy-rev`\n- `omp-rev`\n- `fb-rev`\n");
+	writeFileSync(SUBAGENTS, "## Allowed\n\n- `toy-worker`\n- `toy-rev`\n- `omp-rev`\n- `fb-rev`\n- `oc-rev`\n- `ocfb-rev`\n");
 	writeFileSync(
 		join(HOME, ".config/neurastream/config.yml"),
 		`paths:
@@ -399,7 +399,7 @@ test("review spawn refuses a resolved harness (or fallback) whose PostToolUse ho
 guards:
   free_prefixes: ["${join(HOME, "Work/heavy-run.sh")}"]
 review:
-  agents: ["toy-rev", "omp-rev", "fb-rev"]
+  agents: ["toy-rev", "omp-rev", "fb-rev", "oc-rev", "ocfb-rev"]
   plan: false
 spawn:
   profiles:
@@ -412,6 +412,13 @@ spawn:
     fb-rev:
       harness: omp
       fallback_harness: agy
+      model: zai/glm
+    oc-rev:
+      harness: opencode
+      model: zai/glm
+    ocfb-rev:
+      harness: omp
+      fallback_harness: opencode
       model: zai/glm
 `,
 	);
@@ -442,6 +449,13 @@ spawn:
 	expect(fbRev.d.allow).toBe(false);
 	expect(fbRev.d.reason).toMatch(/PostToolUse/);
 
+	// opencode needs herdr's screen plugin instead of a hook, as primary and as fallback.
+	for (const agent of ["oc-rev", "ocfb-rev"]) {
+		const ocRev = guardCli("spawn", { agent, name: `rev-${agent}`, brief: reviewBrief, runningJobs: [] });
+		expect(ocRev.code).toBe(2);
+		expect(ocRev.d.reason).toContain("herdr integration install opencode");
+	}
+
 	// Implementer spawn on the hookless harness is untouched.
 	const impl = guardCli("spawn", { agent: "toy-rev", name: "impl-agy", brief: implBrief, runningJobs: [] });
 	expect(impl.code).toBe(0);
@@ -455,6 +469,14 @@ spawn:
 	const ompRev = guardCli("spawn", { agent: "omp-rev", name: "rev-omp", brief: reviewBrief, runningJobs: [] });
 	expect(ompRev.code).toBe(0);
 	expect(ompRev.d.allow).toBe(true);
+
+	// With herdr's screen plugin the opencode reviews pass too.
+	mkdirSync(join(HOME, ".config/opencode/herdr-opencode"), { recursive: true });
+	writeFileSync(join(HOME, ".config/opencode/herdr-opencode/tui.js"), "");
+	for (const agent of ["oc-rev", "ocfb-rev"]) {
+		writeFileSync(PLAN, `${readFileSync(PLAN, "utf8")}- 2026-10-19 12:01 before ${agent}: done.\n`);
+		expect(guardCli("spawn", { agent, name: `rev-${agent}`, brief: reviewBrief, runningJobs: [] }).d).toMatchObject({ allow: true });
+	}
 }, 30_000);
 
 test("P19: task spawn refusal advice lints each task's own brief (not the plan or another task) and stays advice-only", () => {

@@ -1,17 +1,22 @@
 // OpenCode (`opencode`) harness adapter, helpers only: launch spec with an isolated config, and the
 // hook translator behind the plugin in ./plugin, which holds the guard inside OpenCode.
 
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { Config } from "../../core/config.ts";
 import { asObj } from "../../core/pyjson.ts";
 import { pathArgs, touchedPaths } from "../../core/queue/lib.ts";
 import type { SpawnProfile } from "../../core/runner.ts";
+import { binOnPath } from "../../core/setup-detect.ts";
 import { parseHookPayload } from "../hook-bridge.ts";
 import type { HarnessAdapter } from "../index.ts";
-import { createTraceSource, defaultAdapterStubs, handleStandardHook, runAdapterDoctorCli, str, subagentLaunchSpecFrom } from "../shared.ts";
+import { createTraceSource, defaultAdapterStubs, handleStandardHook, runAdapterDoctorCli, str, subagentLaunchSpecFrom, writeJsonConfigObject } from "../shared.ts";
 import { AGENT, openPath } from "./plugin/index.ts";
 
 const OPENCODE_TOOL_MAP: Record<string, string> = { shell: "bash", patch: "edit" };
+
+/** The guard plugin OpenCode loads into every helper. */
+const GUARD_PLUGIN = join(import.meta.dir, "plugin");
 
 // The four header lines that name a file in OpenCode's patch text (`util/src/patch.ts`).
 const PATCH_TARGET = /^\*\*\* (?:Add File|Delete File|Update File|Move to): (.+)$/;
@@ -19,6 +24,35 @@ const PATCH_TARGET = /^\*\*\* (?:Add File|Delete File|Update File|Move to): (.+)
 /** The helpers' own OpenCode config directory, apart from the owner's. */
 export function opencodeConfigDir(cfg: Config): string {
 	return join(cfg.paths.queue_state, "opencode");
+}
+
+/** Herdr's own screen plugin, which tells herdr when the helper works or is idle. */
+function herdrPluginDir(home: string): string {
+	return join(home, ".config/opencode/herdr-opencode");
+}
+
+/** What a helper needs beside the binary and does not have, one line each. */
+function missingPlugins(home: string): string[] {
+	const missing: string[] = [];
+	if (!existsSync(join(GUARD_PLUGIN, "index.ts"))) missing.push(`opencode: guard plugin missing in ${GUARD_PLUGIN} — reinstall neurastream`);
+	if (!existsSync(join(herdrPluginDir(home), "tui.js"))) missing.push(`opencode: herdr's screen plugin missing in ${herdrPluginDir(home)} — run: herdr integration install opencode`);
+	return missing;
+}
+
+/** Writes the screen's settings whole, because the screen saves its own changes in the same file. */
+function writeScreenConfig(_cwd: string, cfg: Config): void {
+	const [problem] = missingPlugins(cfg.paths.home);
+	if (problem) throw new Error(problem);
+	writeJsonConfigObject(join(opencodeConfigDir(cfg), "cli.json"), { plugins: [herdrPluginDir(cfg.paths.home)] });
+}
+
+/** Checks the binary, the guard plugin and herdr's screen plugin. */
+function doctorOpencode(home: string, env: NodeJS.ProcessEnv): { ok: string[]; problems: string[] } {
+	const problems = missingPlugins(home);
+	const ok = problems.length === 0 ? ["opencode: guard plugin and herdr's screen plugin found"] : [];
+	if (binOnPath("opencode", env)) ok.unshift("opencode: binary found on PATH");
+	else problems.unshift("opencode: binary not found on PATH");
+	return { ok, problems };
 }
 
 /**
@@ -53,7 +87,7 @@ export function opencodeLaunchSpec(profile: SpawnProfile, cfg?: Config): { kind:
 			OPENCODE_DISABLE_AUTOUPDATE: "1",
 			OPENCODE_CONFIG_CONTENT: JSON.stringify({
 				model,
-				plugins: [{ package: join(import.meta.dir, "plugin"), options: { model } }],
+				plugins: [{ package: GUARD_PLUGIN, options: { model } }],
 				default_agent: AGENT,
 				agents: { build: { disabled: true }, plan: { disabled: true } },
 			}),
@@ -145,7 +179,12 @@ export const opencodeAdapter: HarnessAdapter = {
 		console.log("opencode: nothing needs installing");
 		return 0;
 	},
-	doctor: () => runAdapterDoctorCli("opencode", () => ({ ok: [], problems: ["OpenCode runs helpers only; set another harness for Main"] })),
+	doctor: () => runAdapterDoctorCli("opencode", doctorOpencode),
+	reviewHookStatus: (cfg) => {
+		const [reason] = missingPlugins(cfg.paths.home);
+		return { ok: reason === undefined, reason };
+	},
 	subagentLaunchSpec: opencodeLaunchSpec,
+	prepareSubagentCwd: writeScreenConfig,
 	handleHook: handleOpencodeHook,
 };

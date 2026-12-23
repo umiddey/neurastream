@@ -2,11 +2,11 @@
 // plugin host, the hook handler with real files and the real CLI, and the launch spec with its
 // refusals. OpenCode itself is never started.
 
-import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { handleOpencodeHook, opencodeLaunchSpec } from "../src/adapters/opencode/adapter.ts";
+import { handleOpencodeHook, opencodeAdapter, opencodeLaunchSpec } from "../src/adapters/opencode/adapter.ts";
 import plugin, { type Agent, type ContextEvent, type PluginContext, type Tool, type ToolResult } from "../src/adapters/opencode/plugin/index.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
 import { reviewHash } from "../src/core/plan-approval.ts";
@@ -596,3 +596,65 @@ test("a profile OpenCode cannot run safely is refused before a pane opens, as pr
 	expect(start("rescued").stderr).toContain("falling back to codex");
 	expect(readFileSync(sb.callsLog, "utf8")).toMatch(/pane split|tab create/);
 }, SLOW);
+
+/** Puts herdr's screen plugin where `herdr integration install opencode` puts it. */
+function installHerdrPlugin(home: string): string {
+	const dir = join(home, ".config/opencode/herdr-opencode");
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(join(dir, "tui.js"), "export default {};\n");
+	return dir;
+}
+
+test("spawn writes cli.json whole in the config directory herdr gets, also with another queue_state", () => {
+	const sb = createSandbox("screen", "spawn:\n  default_runner: herdr\n  profiles:\n    coder:\n      harness: opencode\n      model: acme/coder-1\n", ["coder"]);
+	const defaultState = join(sb.home, ".local/state/queue");
+	const state = join(sb.home, "other-state");
+	const cfgFile = join(sb.home, ".config/neurastream/config.yml");
+	writeFileSync(cfgFile, readFileSync(cfgFile, "utf8").replace(`queue_state: "${defaultState}"`, `queue_state: "${state}"`));
+	const cliJson = join(state, "opencode/cli.json");
+	const old = '{"plugins":["./old"],"theme":{"name":"old"}}';
+	const herdr = join(sb.binDir, "herdr");
+	writeFileSync(herdr, `#!/bin/sh\nprintf '%s\\n' "$@" >>'${sb.callsLog}'\nexit 1\n`);
+	chmodSync(herdr, 0o755);
+	const env: NodeJS.ProcessEnv = { ...process.env, HOME: sb.home, PATH: `${sb.binDir}:${dirname(process.execPath)}:${savedEnv.PATH ?? ""}`, HERDR_ENV: "1", NEURASTREAM_MAIN_LAUNCHER: "1" };
+	delete env.NEURASTREAM_ROLE;
+	delete env.NEURASTREAM_AGENT_ID;
+	const start = () => {
+		// Each start is a first one, with an older cli.json in place.
+		rmSync(state, { recursive: true, force: true });
+		mkdirSync(dirname(cliJson), { recursive: true });
+		writeFileSync(cliJson, old);
+		return spawnSync(process.execPath, [CLI, "spawn", "--agent", "coder", "--plan", sb.planFile, "--cwd", sb.repoDir, "--brief", "Implement P1 cleanly"], { env, encoding: "utf8" });
+	};
+
+	const refused = start();
+	expect(refused.status).not.toBe(0);
+	expect(refused.stderr).toContain("run: herdr integration install opencode");
+	expect(readFileSync(sb.callsLog, "utf8")).not.toContain("split");
+	expect(readFileSync(cliJson, "utf8")).toBe(old);
+
+	const screenPlugin = installHerdrPlugin(sb.home);
+	start();
+	const given = readFileSync(sb.callsLog, "utf8").split("\n").find((arg) => arg.startsWith("OPENCODE_CONFIG_DIR="));
+	expect(given).toBe(`OPENCODE_CONFIG_DIR=${dirname(cliJson)}`);
+	expect(JSON.parse(readFileSync(cliJson, "utf8"))).toEqual({ plugins: [screenPlugin] });
+	expect(existsSync(join(defaultState, "opencode"))).toBe(false);
+}, SLOW);
+
+test("doctor names the missing binary and herdr plugin, and is ok with both", () => {
+	const sb = createSandbox("doctor");
+	process.env.HOME = sb.home;
+	process.env.PATH = sb.binDir;
+	const lines: string[] = [];
+	const log = spyOn(console, "log").mockImplementation((line: string) => void lines.push(line));
+	try {
+		expect(opencodeAdapter.doctor()).toBe(1);
+		expect(lines.join("\n")).toContain("binary not found on PATH");
+		expect(lines.join("\n")).toContain("run: herdr integration install opencode");
+		writeFileSync(join(sb.binDir, "opencode"), "");
+		installHerdrPlugin(sb.home);
+		expect(opencodeAdapter.doctor()).toBe(0);
+	} finally {
+		log.mockRestore();
+	}
+});
