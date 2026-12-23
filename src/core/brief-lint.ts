@@ -1,9 +1,9 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { basename, dirname } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import type { Config } from "./config.ts";
 import { briefBudget, briefNamesPending, MAIN_PLAN_FILE } from "./guards.ts";
 import { exitText, helpDoc, printText } from "./help.ts";
-import { readIndex, sections } from "./queue/lib.ts";
+import { readIndex, readPlans, sections } from "./queue/lib.ts";
 import { plannerPlanProblem, plannerRolePlan } from "./guards/planner.ts";
 
 const OUTPUT_HINT = /(report|progress|review|handoff|log|brief)[\w-]*\.(md|log|txt|json)$|\.log$/;
@@ -216,6 +216,9 @@ export function briefLint(args: string[], cfg: Config): number {
 	let rc = 0;
 	for (const path of args) {
 		const { errs, warns } = lint(path, cfg);
+		// A plan the queue refuses must fail here too: its writer runs brief-lint and can still fix it.
+		const file = resolve(path);
+		if (MAIN_PLAN_FILE.test(file)) errs.push(...readPlans([file], cfg.paths.blockers, cfg.review.agents, cfg.paths.agent_dir)[0]!.errors);
 		for (const w of warns) printText(`WARN ${path}: ${w}`);
 		for (const e of errs) printText(`FAIL ${path}: ${e}`);
 		printText(`${errs.length ? "FAIL" : "OK  "} ${path}: ${errs.length} errors, ${warns.length} warnings`);

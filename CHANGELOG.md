@@ -10,6 +10,7 @@
 
 - Every hook harness (agy, claude, codex, opencode): a refusal after a tool call is now told to the helper. `hookPostToolRefusal` (`src/adapters/shared.ts`) returned its reason only when `!judged.allowed`, but `allowed` is a list, so the check never fired: the refused file was put back, but the helper saw the call as successful and carried on.
 - A waiting `neurastream spawn` now closes the helper's pane only once the end of its turn holds for 2 seconds (`settledEnd`, `src/cli/spawn.ts`). herdr's OpenCode screen plugin reports `idle` as soon as the session appears, so the first end could be a false one and the pane was closed at the helper's first step.
+- `brief-lint` on a plan file also applies the queue's own rules (allowed sections, `## Reuse`, blocker scripts). A plan could pass `brief-lint` and then be refused by `queue-check`, which cost a second planner run.
 
 ## 0.3.83
 
