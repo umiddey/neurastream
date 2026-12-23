@@ -641,6 +641,21 @@ test("spawn writes cli.json whole in the config directory herdr gets, also with 
 	expect(existsSync(join(defaultState, "opencode"))).toBe(false);
 }, SLOW);
 
+test("the opencode example in docs/config.md passes the launch spec's own checks", () => {
+	// Reads the real doc, so a wrong example (e.g. a model without its provider) fails here.
+	const doc = readFileSync(join(REPO, "docs/config.md"), "utf8");
+	const block = doc.split("```yaml").map((part) => part.split("```")[0] ?? "").find((text) => text.includes("harness: opencode"));
+	expect(block).toBeDefined();
+	const parsed = Bun.YAML.parse(block!) as Record<string, { profiles: Record<string, Record<string, unknown>> }>;
+	expect(parsed.spawn?.profiles).toBeTypeOf("object");
+	const cfg = createSandbox("doc-example").cfg;
+	for (const [agent, profile] of Object.entries(parsed.spawn!.profiles)) {
+		const spec = opencodeLaunchSpec({ agent, harness: "opencode", runner: String(profile.runner ?? "herdr"), direction: "right", startTimeoutMs: 1, timeoutMs: 1, args: [], env: {}, model: profile.model as string | undefined }, cfg);
+		expect(JSON.parse(spec.env!.OPENCODE_CONFIG_CONTENT!).model).toBe(profile.model);
+		expect(profile.model).toMatch(/^[^/#]+\/[^#]+(#[^#]+)?$/);
+	}
+});
+
 test("doctor names the missing binary and herdr plugin, and is ok with both", () => {
 	const sb = createSandbox("doctor");
 	process.env.HOME = sb.home;

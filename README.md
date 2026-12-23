@@ -4,7 +4,7 @@ Guardrails for running many AI coding agents at once.
 
 One **Main** agent plans the work and reviews it; cheaper **helper** agents do the coding. `neurastream` is the deterministic check layer between them: it keeps a ranked queue of written plans, blocks forbidden helper actions, caps concurrent helpers per provider, scores helpers by accepted work per dollar, and only closes a plan once its branch is actually merged.
 
-The core is harness-agnostic (`src/core/` never imports a harness). Adapters translate a tool's events into core guard calls, or any hook-capable harness can call `neurastream guard <event> --json`. The first adapter is [omp](https://github.com/can1357/oh-my-pi).
+The core is harness-agnostic (`src/core/` never imports a harness). Adapters translate a tool's events into core guard calls, or any hook-capable harness can call `neurastream guard <event> --json`. The adapters are [omp](https://github.com/can1357/oh-my-pi), agy, claude and codex; the `opencode` adapter runs helpers only (see [docs/adapter.md](docs/adapter.md)).
 
 A step-by-step visual walkthrough (50 steps, plain language) is in [docs/visual/neurastream-deck.html](docs/visual/neurastream-deck.html).
 
