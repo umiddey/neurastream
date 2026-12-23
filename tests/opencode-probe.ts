@@ -391,17 +391,25 @@ async function startServer(sb: Sandbox, env: Record<string, string>, ours: "acti
 	const plugin = async () =>
 		(await call<{ data: PluginEntry[] }>("GET", "/api/plugin")).data.find((entry) => entry.id === "neurastream" || entry.source?.type === "local");
 
-	/** The ends of all runs of a session so far: "" = succeeded. */
-	const endings = async (id: string): Promise<string[]> => {
-		const res = await request("GET", `/api/experimental/session/${id}/log`);
-		expect(res.ok, `session log → ${res.status} ${res.text.slice(0, 300)}`);
-		return res.text
-			.split("\n")
-			.filter((line) => line.startsWith("data:"))
-			.map((line) => JSON.parse(line.slice(5)) as { type?: string; data?: { error?: { message?: string } } })
-			.filter((event) => /^session\.execution\.(succeeded|failed|interrupted)/.test(event.type ?? ""))
-			.map((event) => (event.type?.includes("succeeded") ? "" : (event.data?.error?.message ?? event.type ?? "")));
+	/** Live events so far. `opencode serve` keeps none, its session log stays empty, so the probe listens from the start. */
+	const events: { type: string; data?: { sessionID?: string; error?: { message?: string } } }[] = [];
+	const feed = new AbortController();
+	cleanups.push(() => feed.abort());
+	const listen = async () => {
+		const res = await fetch(`http://127.0.0.1:${PORT}/api/event`, { headers: { authorization: `Basic ${btoa(`opencode:${password}`)}` }, signal: feed.signal });
+		const text = new TextDecoder();
+		let rest = "";
+		for await (const part of res.body ?? []) {
+			const lines = (rest + text.decode(part, { stream: true })).split("\n");
+			rest = lines.pop() ?? "";
+			for (const line of lines) if (line.startsWith("data:")) events.push(JSON.parse(line.slice(5)));
+		}
 	};
+	/** The ends of all runs of a session so far: "" = succeeded. */
+	const endings = (id: string): string[] =>
+		events
+			.filter((event) => event.data?.sessionID === id && /^session\.execution\.(succeeded|failed|interrupted)/.test(event.type))
+			.map((event) => (event.type.includes("succeeded") ? "" : (event.data?.error?.message ?? event.type)));
 	/** A plugin error can reach the client as a bare "internal error"; then its text is only in the server log. */
 	const explain = (text: string, mark: number): Promise<string> => {
 		if (/neurastream: |Agent not found|Model unavailable|No model is available/.test(text)) return Promise.resolve(text);
@@ -431,7 +439,7 @@ async function startServer(sb: Sandbox, env: Record<string, string>, ours: "acti
 			const gate = Promise.withResolvers<void>();
 			const ids = model.script(steps.map((calls, index) => ({ calls, hold: during && index === 0 ? gate.promise : undefined })));
 			const mark = log().length;
-			const before = (await endings(id)).length;
+			const before = endings(id).length;
 			const sent = await request("POST", `/api/session/${id}/prompt`, { text: "go" });
 			if (!sent.ok) return { error: await explain(`prompt refused: ${sent.status} ${sent.text.slice(0, 300)}`, mark), results: [], states: [], requests: model.requests };
 			if (during) {
@@ -441,7 +449,7 @@ async function startServer(sb: Sandbox, env: Record<string, string>, ours: "acti
 			}
 			const error = await until("the run to end", RUN_LIMIT, async () => {
 				await Promise.all([nothingAsked(id, "permission"), nothingAsked(id, "form")]);
-				return (await endings(id))[before];
+				return endings(id)[before];
 			});
 			const { data } = await call<{ data: { content?: { type: string; state?: unknown }[] }[] }>("GET", `/api/session/${id}/context`);
 			const parts = data.flatMap((message) => (Array.isArray(message.content) ? message.content : []));
@@ -459,6 +467,9 @@ async function startServer(sb: Sandbox, env: Record<string, string>, ours: "acti
 		const res = await request("GET", "/api/plugin").catch(() => undefined);
 		return res?.ok || undefined;
 	});
+	// A feed that breaks later shows as a run that never ends.
+	listen().catch(() => undefined);
+	await until("the event feed", START_LIMIT, () => events.length > 0 || undefined);
 	server.version = (await call<{ version: string }>("GET", "/api/status")).version;
 	if (ours !== "none") {
 		const { state } = await until("our plugin to load", START_LIMIT, plugin);
