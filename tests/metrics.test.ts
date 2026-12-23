@@ -402,6 +402,25 @@ test("M4 counts owner messages, corrections and Main's trailing-? questions from
 	expect(m4([main, sub], cur, patterns)).toEqual({ users: 2, corrections: 1, questions: 1 });
 });
 
+test("M4 counts each message in the window it was written in, not in the window its session ended in", () => {
+	const main = run({
+		id: "20261021-long",
+		kind: "main",
+		lastWriteAt: NOW - 100,
+		messages: [NOW - 200, NOW - 20 * DAY, null].map(ts => ({ role: "user", cost: 0, ts, text: JSON.stringify([{ type: "text", text: "no, wrong" }]) })),
+	});
+	expect(m4([main], cur, [/wrong/i])).toEqual({ users: 2, corrections: 2, questions: 0 });
+});
+
+test("M4 does not count a handoff whose dump the reader cut, wherever the cut falls", () => {
+	const handoff = buildHandoff({ generated: "x", note: "No \"holds\" \\ ü; do not stop.\n".repeat(20), previousSessionFile: "/x/previous.jsonl", ownerMessage: "continue" });
+	const dump = JSON.stringify([{ type: "text", text: handoff }]).replaceAll("ü", "\\u00fc");
+	const start = dump.indexOf("No ");
+	const messages = Array.from({ length: 80 }, (_, i) => ({ role: "user", cost: 0, ts: NOW - 100, text: dump.slice(0, start + 5 + i) }));
+	const main = run({ id: "20261023-cut", kind: "main", lastWriteAt: NOW - 100, messages });
+	expect(m4([main], cur, [/\bno\b/i, /stop/i])).toEqual({ users: 80, corrections: 0, questions: 0 });
+});
+
 test("M4 does not count the rollover note request or a handoff's note as owner corrections; the owner's own words count", () => {
 	const machine = [
 		noteRequest("/x/rollover/s.md", "neurastream on disk is 0.1.21, this session runs 0.1.19"),

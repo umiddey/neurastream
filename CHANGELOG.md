@@ -12,6 +12,7 @@
 ### Fixed
 
 - Two calls racing for one approval can no longer both win it; a call refused for another reason no longer spends it; a rule tuned to `tell` no longer skips the landing check.
+- M4 (owner corrections, questions) counts each message on the day it was written. A long session used to add all its old messages to the last day, and a handoff note longer than 20,000 characters counted as an owner correction; both raised false daily incidents.
 
 ### Added
 

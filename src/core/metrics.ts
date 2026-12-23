@@ -519,14 +519,10 @@ interface Block {
 /**
  * Content blocks from RunMessage.text, which is a JSON dump of the message content. A plain
  * string content counts as one text block; a dump that is not JSON is taken as plain text.
+ * The reader cuts long dumps, so one cut inside its last text is closed and read as far as it goes.
  */
 function blocks(raw: string): Block[] {
-	let v: unknown;
-	try {
-		v = JSON.parse(raw);
-	} catch {
-		return [{ type: "text", text: raw }];
-	}
+	const v = parseDump(raw) ?? raw;
 	if (typeof v === "string") return [{ type: "text", text: v }];
 	if (!Array.isArray(v)) return [];
 	const out: Block[] = [];
@@ -538,6 +534,18 @@ function blocks(raw: string): Block[] {
 	return out;
 }
 
+function parseDump(raw: string): unknown {
+	const cut = raw.replace(/(?<!\\)((?:\\\\)*)\\(?:u[0-9a-fA-F]{0,3})?$/, "$1");
+	for (const dump of [raw, `${cut}"}]`, `${cut}"`]) {
+		try {
+			return JSON.parse(dump);
+		} catch {
+			// Not this shape: try the next closing.
+		}
+	}
+	return undefined;
+}
+
 export interface M4 {
 	users: number;
 	corrections: number;
@@ -545,15 +553,16 @@ export interface M4 {
 }
 
 /**
- * M4: user messages in main runs written in the window, how many match a correction pattern,
- * and assistant messages whose last text block ends in "?". Messages may carry ts, but M4
- * keeps the whole-run measure: a main run counts by its lastWriteAt.
+ * M4: user messages in main runs, how many match a correction pattern, and assistant messages
+ * whose last text block ends in "?". Each message counts in the window it was written in; one
+ * without a timestamp counts by its run's lastWriteAt.
  */
 export function m4(runs: Run[], w: Window, patterns: RegExp[]): M4 {
 	const out: M4 = { users: 0, corrections: 0, questions: 0 };
 	for (const r of runs) {
-		if (r.kind !== "main" || !inWindow(r.lastWriteAt, w)) continue;
+		if (r.kind !== "main") continue;
 		for (const m of r.messages) {
+			if (!inWindow(m.ts ?? r.lastWriteAt, w)) continue;
 			if (m.role === "user") {
 				out.users++;
 				const text = blocks(m.text)
