@@ -838,7 +838,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}, arm
 				const targetAdapter = deps.getAdapter({ harness: harnessName });
 				const effectiveProfile =
 					harnessName === resolvedProfile.harness ? resolvedProfile : { ...resolvedProfile, harness: harnessName };
-				const spec = targetAdapter.subagentLaunchSpec?.(effectiveProfile) ?? {
+				const spec = targetAdapter.subagentLaunchSpec?.(effectiveProfile, cfg) ?? {
 					kind: harnessName,
 					args: resolvedProfile.args,
 					env: resolvedProfile.env,
