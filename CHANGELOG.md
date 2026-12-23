@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `tmp-snapshot` no longer empties its copy after a crash or reboot. The first run of a new boot moves the last copy to `before-boot-<time>` next to it; the newest 3 are kept.
+
 ## 0.3.82
 
 ### Changed
