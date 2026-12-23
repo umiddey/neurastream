@@ -404,7 +404,7 @@ spawn:
       fallback_harness: omp
       runner: herdr
       provider: xai-oauth
-      model: grok-4
+      model: xai/grok-4
       role: reviewer
 ```
 

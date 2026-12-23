@@ -326,6 +326,7 @@ test("E2E flow 1: omp Main spawns agy helper via herdr, blocks invalid spawns, a
 			"--timeout",
 			"600000",
 		],
+		["agent", "wait", "coder-gemini", "--until", "working", "--timeout", "2000"],
 		["agent", "read", "coder-gemini", "--source", "recent-unwrapped", "--format", "text"],
 		["agent", "read", "w1:p101", "--source", "visible", "--format", "text"],
 		["pane", "close", "w1:p101"],
@@ -470,7 +471,7 @@ process.exit(1);
 
 test("E2E flow 3: neurastream adapter install agy, doctor, and MultiRunSource merging omp + agy transcripts", () => {
 	const sb = createSandbox("flow3", { harness: "agy" });
-	expect(allAdapters().map((a) => a.name).sort()).toEqual(["agy", "claude", "codex", "omp"]);
+	expect(allAdapters().map((a) => a.name).sort()).toEqual(["agy", "claude", "codex", "omp", "opencode"]);
 
 	// Pre-populate hooks.json with existing top-level groups ("herdr", "hooks") + custom key to prove safe merge
 	const hooksPath = join(sb.home, ".gemini/config/hooks.json");

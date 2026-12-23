@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.84
+
+### Added
+
+- OpenCode helpers: `harness: opencode` starts helpers in OpenCode panes with the same guards as the other harnesses. The guard runs inside OpenCode as a plugin (it has no hooks file); the helper gets its own isolated config, so the owner's agents, plugins and MCP servers never load. Helpers only: Main cannot run on OpenCode, and there is no session reader, so `agent-score` shows only the spawn row. The helper logs in with OpenCode itself; a profile carries no `args` and no `env`, and the model must be `provider/model`. `tests/opencode-probe.ts` proves the guard against the real OpenCode in a container; run it again after each OpenCode upgrade.
+
+### Fixed
+
+- Every hook harness (agy, claude, codex, opencode): a refusal after a tool call is now told to the helper. `hookPostToolRefusal` (`src/adapters/shared.ts`) returned its reason only when `!judged.allowed`, but `allowed` is a list, so the check never fired: the refused file was put back, but the helper saw the call as successful and carried on.
+- A waiting `neurastream spawn` now closes the helper's pane only once the end of its turn holds for 2 seconds (`settledEnd`, `src/cli/spawn.ts`). herdr's OpenCode screen plugin reports `idle` as soon as the session appears, so the first end could be a false one and the pane was closed at the helper's first step.
+
 ## 0.3.83
 
 ### Fixed
