@@ -38,6 +38,15 @@ spawn:
   start_timeout_ms: 30000   # startup readiness timeout in milliseconds
   timeout_ms: 600000   # default prompt and wait timeout in milliseconds
   profiles: {}   # per-agent overrides ({harness, fallback_harness, runner, model, provider, role, direction, start_timeout_ms, timeout_ms, args, env, min_difficulty, max_difficulty, quota_account})
+  # OpenCode runs helpers only: its own isolated config, the guard lives in an OpenCode plugin,
+  # the helper logs in with OpenCode itself, and the profile carries no args and no env:
+  # grok:
+  #   harness: opencode
+  #   fallback_harness: omp
+  #   runner: herdr
+  #   provider: xai-oauth
+  #   model: xai/grok-4
+  #   role: reviewer
   cache_window_min: 5   # minutes a helper may sit idle before Main's resume paths refuse it (its prompt cache is cold; spawn a fresh helper instead); 0 refuses every measurable resume
   recovery_enabled: false   # bounded recovery: true lets an eligible interrupted assignment reserve one replacement under its remaining budget; false = advice only
   cache_window_by_provider: {}   # per-provider overrides of cache_window_min, keyed by provider slug ({zai: 10})

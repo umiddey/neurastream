@@ -15,6 +15,7 @@ import { agyAdapter } from "./agy/adapter.ts";
 import { claudeAdapter } from "./claude/adapter.ts";
 import { codexAdapter } from "./codex/adapter.ts";
 import { ompAdapter } from "./omp/adapter.ts";
+import { opencodeAdapter } from "./opencode/adapter.ts";
 
 export interface HarnessAdapter {
 	name: string;
@@ -58,8 +59,8 @@ export interface HarnessAdapter {
 	quota?(cfg: Config): Promise<QuotaReport | null>;
 	/** One stateless text completion through the harness's configured gateway. */
 	complete(req: CompleteRequest): Promise<CompleteResult>;
-	/** Optional subagent launch specification when spawning through an external runner. */
-	subagentLaunchSpec?(profile: SpawnProfile): { kind: string; args: string[]; env?: Record<string, string> };
+	/** Optional subagent launch specification when spawning through an external runner. A throw refuses the start before a pane opens. */
+	subagentLaunchSpec?(profile: SpawnProfile, cfg?: Config): { kind: string; args: string[]; env?: Record<string, string> };
 	/** Optional workspace/CWD preparation before launching a subagent in `cwd` (e.g. folder trust). */
 	prepareSubagentCwd?(cwd: string, cfg: Config): void;
 	/** Optional native harness hook translator (`neurastream adapter hook <name> <event>`). */
@@ -88,6 +89,7 @@ function adaptersMap(): Record<string, HarnessAdapter> {
 			[agyAdapter.name]: agyAdapter,
 			[claudeAdapter.name]: claudeAdapter,
 			[codexAdapter.name]: codexAdapter,
+			[opencodeAdapter.name]: opencodeAdapter,
 		};
 	}
 	return adaptersCache;

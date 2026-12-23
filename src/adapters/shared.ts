@@ -1306,7 +1306,7 @@ export function saveHookCall(cfg: Config, who: Who, callId: string | undefined, 
 /** The refusal text for a finished hook call the guard judged, or null when it is allowed or was never saved. */
 export function hookPostToolRefusal(cfg: Config, who: Who, callId: string | undefined, call: HookCall, failed: boolean): string | null {
 	const judged: Judgement | null = postTool(cfg.paths.queue_state, who, callId, call.tool, call.input, call.cwd, cfg, failed);
-	return judged && !judged.allowed ? judged.reasons.join("\n") : null;
+	return judged && judged.reasons.length > 0 ? judged.reasons.join("\n") : null;
 }
 
 function activeHeavyOwner(cfg: Config): string | null {
