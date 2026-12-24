@@ -338,12 +338,13 @@ function hasAgyHook(
 	doc: Record<string, unknown>,
 	field: HookField,
 	command: string,
+	matchers?: (string | undefined)[],
 ): boolean {
 	const agyField = field === "UserPromptSubmit" ? "PreInvocation" : field;
-	if (Array.isArray(doc[agyField]) && hasHookCommand(doc[agyField], command)) return true;
+	if (Array.isArray(doc[agyField]) && hasHookCommand(doc[agyField], command, matchers)) return true;
 	for (const value of Object.values(doc)) {
 		const group = asObj(value);
-		if (group && Array.isArray(group[agyField]) && hasHookCommand(group[agyField], command)) return true;
+		if (group && Array.isArray(group[agyField]) && hasHookCommand(group[agyField], command, matchers)) return true;
 	}
 	return false;
 }
@@ -758,6 +759,8 @@ export const agyAdapter: HarnessAdapter = {
 	doctor: runAgyDoctor,
 	quota: cfg => agyQuota(cfg),
 	reviewHookStatus: (cfg) => postToolHookStatus({ name: "agy", hooksFile: agyHooksFile(cfg.paths.home), postToolCmd: AGY_POST_TOOL_CMD, hasHook: hasAgyHook }),
+	auditHookStatus: (cfg) =>
+		postToolHookStatus({ name: "agy", hooksFile: agyHooksFile(cfg.paths.home), postToolCmd: AGY_POST_TOOL_CMD, hasHook: hasAgyHook, everyTool: { preToolCmd: AGY_PRE_TOOL_CMD, matchers: ["*", ""] } }),
 	subagentLaunchSpec: (profile: SpawnProfile) =>
 		subagentLaunchSpecFrom("agy", profile, true, skipPermissionsArgs(profile.args)),
 	prepareSubagentCwd: ensureAgyTrustedWorkspace,

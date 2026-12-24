@@ -1,6 +1,6 @@
 // Planner mode (plan 20261102_1515 P2): named planner spawn tracking and delegated plan-body checks.
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { withFileLock, writeAtomicSync } from "../file-lock.ts";
 import { MAIN_ONLY_LINE } from "../plan-approval.ts";
@@ -19,6 +19,21 @@ export function plannerPlanProblem(plan: string): string | null {
 	return ok
 		? null
 		: `the \`Planner role for\` path "${plan}" must be an absolute .md path in an existing docs/plans dir, alone as the first word after "for" (e.g. \`Planner role for /path/to/repo/docs/plans/20261103_1015_x.md\`).`;
+}
+
+/** The report path a brief's `Audit role for <report path>` line names, read like a planner's plan path, or null. */
+export function auditRoleReport(text: string): string | null {
+	const p = (/^[ \t]*Audit role for[ \t]+(\S+)/im.exec(text)?.[1] ?? "").replace(/[.,;:]+$/, "");
+	return p || null;
+}
+
+/** Check of an audit's report path, at its spawn and before every write: a normal absolute `<repo>/docs/reports/<name>.md` in a git repo, with no symlink from `docs` down. Returns the refusal text, or null when fine. */
+export function auditReportProblem(p: string): string | null {
+	const repo = path.normalize(p) === p ? /^(\/.+)\/docs\/reports\/[\w.-]+\.md$/.exec(p)?.[1] : undefined;
+	if (repo === undefined || !existsSync(path.join(repo, ".git")))
+		return `the \`Audit role for\` path "${p}" must be an absolute .md path directly in a git repo's docs/reports folder (e.g. \`Audit role for /path/to/repo/docs/reports/20261224_1015_audit_report.md\`).`;
+	const link = [path.join(repo, "docs"), path.join(repo, "docs/reports"), p].find(f => lstatSync(f, { throwIfNoEntry: false })?.isSymbolicLink());
+	return link === undefined ? null : `the \`Audit role for\` path "${p}" goes through the symlink ${link}; an audit report needs a real path.`;
 }
 
 /** P2(b): the named planner spawns, spawn name → the one plan path its brief may create and edit (planner-spawns.json in the state dir). Recorded only on an approved spawn: in main mode the spawn gate refused the brief, so a binding exists only for a delegated planner. */

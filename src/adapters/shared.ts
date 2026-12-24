@@ -447,7 +447,8 @@ export function installGroupedHooksJson(opts: {
  * Checks whether a harness's PostToolUse hook is installed and active in `hooksFile` (P5).
  *
  * Args:
- *     opts (object): Harness name, hooks file path, expected PostToolUse command, and optional custom matcher
+ *     opts (object): Harness name, hooks file path, expected PostToolUse command, and optional custom matcher;
+ *         `everyTool` also asks that PreToolUse and PostToolUse each run our command for every tool (audits)
  *
  * Returns:
  *     { ok: boolean; reason?: string }: Hook readiness status
@@ -456,20 +457,28 @@ export function postToolHookStatus(opts: {
 	name: string;
 	hooksFile: string;
 	postToolCmd: string;
-	hasHook?: (doc: Record<string, unknown>, field: HookField, command: string) => boolean;
+	hasHook?: (doc: Record<string, unknown>, field: HookField, command: string, matchers?: (string | undefined)[]) => boolean;
+	everyTool?: { preToolCmd: string; matchers: (string | undefined)[] };
 }): { ok: boolean; reason?: string } {
 	if (!existsSync(opts.hooksFile)) {
 		return { ok: false, reason: `${opts.name}: missing PostToolUse hook (${opts.hooksFile} absent) — run: neurastream adapter install ${opts.name}` };
 	}
 	const checkField =
 		opts.hasHook ??
-		((doc: Record<string, unknown>, field: HookField, command: string): boolean => {
+		((doc: Record<string, unknown>, field: HookField, command: string, matchers?: (string | undefined)[]): boolean => {
 			const hooks = asObj(doc.hooks);
 			const arr = hooks && Array.isArray(hooks[field]) ? hooks[field] : [];
-			return hasHookCommand(arr, command);
+			return hasHookCommand(arr, command, matchers);
 		});
 	try {
 		const doc = asObj(JSON.parse(readFileSync(opts.hooksFile, "utf8")));
+		if (opts.everyTool) {
+			for (const [field, command] of [["PreToolUse", opts.everyTool.preToolCmd], ["PostToolUse", opts.postToolCmd]] as const) {
+				if (!doc || !checkField(doc, field, command, opts.everyTool.matchers))
+					return { ok: false, reason: `${opts.name}: the ${field} hook in ${opts.hooksFile} does not run for every tool — run: neurastream adapter install ${opts.name}, and set its matcher to "*"` };
+			}
+			return { ok: true };
+		}
 		if (doc && checkField(doc, "PostToolUse", opts.postToolCmd)) return { ok: true };
 		return { ok: false, reason: `${opts.name}: PostToolUse hook missing in ${opts.hooksFile} — run: neurastream adapter install ${opts.name}` };
 	} catch (err) {

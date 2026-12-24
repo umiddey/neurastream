@@ -10,7 +10,7 @@ import { PyFloat, pyDumps } from "./pyjson.ts";
 import { gitRaw } from "./proc.ts";
 import { flippedEpisodes } from "./labels.ts";
 import { hardestPhase, parsePlan, phaseLineDifficulty, planRepo, type WorkDifficulty } from "./queue/lib.ts";
-import { plannerRolePlan, readPlannerSpawns, spawnNames } from "./guards/planner.ts";
+import { auditRoleReport, plannerRolePlan, readPlannerSpawns, spawnNames } from "./guards/planner.ts";
 import { REVIEW_LINE } from "./guards/review.ts";
 import { archivedPlans } from "./queue-finished.ts";
 import { closeTime } from "./results.ts";
@@ -499,7 +499,7 @@ function table(days: number, cfg: Config, source: RunSource): {
 	const listed = source.listRuns(cut);
 	// One attempt per (run ID + launch start): two same-name retries keep both rows, a duplicate
 	// observation of one attempt collapses before any row grows (plan 20261213_0302 P3).
-	const attempts: Attempt[] = [];
+	const found: Attempt[] = [];
 	const seen = new Set<string>();
 	const unselected = unselectedArms(cfg);
 	for (const r of listed) {
@@ -507,7 +507,7 @@ function table(days: number, cfg: Config, source: RunSource): {
 		const key = attemptKey(r.id, r.launchStart);
 		if (seen.has(key)) continue;
 		seen.add(key);
-		attempts.push({
+		found.push({
 			key,
 			id: r.id,
 			...(r.launchStart === undefined ? {} : { launchStart: r.launchStart }),
@@ -526,11 +526,11 @@ function table(days: number, cfg: Config, source: RunSource): {
 		// A cost-0 oc row is suppressed only when it matches a sub attempt — the exact launch
 		// pair, else the name's unique sub attempt (the legacy rule). An unmatched oc row stays
 		// its own zero-cost attempt.
-		if (matchRunEvidence(attempts, { agent: r.agent, ...(r.launchStart === undefined ? {} : { launchStart: r.launchStart }) })) continue;
+		if (matchRunEvidence(found, { agent: r.agent, ...(r.launchStart === undefined ? {} : { launchStart: r.launchStart }) })) continue;
 		const ocKey = attemptKey(r.agent, r.launchStart);
 		if (seen.has(ocKey)) continue;
 		seen.add(ocKey);
-		attempts.push({
+		found.push({
 			key: ocKey,
 			id: r.agent,
 			...(r.launchStart === undefined ? {} : { launchStart: r.launchStart }),
@@ -546,6 +546,8 @@ function table(days: number, cfg: Config, source: RunSource): {
 			firstText: "",
 		});
 	}
+	// An audit has no plan phase to accept, so its runs never enter the board.
+	const attempts = found.filter(a => auditRoleReport(a.firstText) === null && !a.plan?.includes("/docs/reports/"));
 	const evs = readEvents(cfg).filter(e => Number(e.ts) >= cut);
 	// Planner runs and planner points never mix into the Workers table; the signals are per-run,
 	// never per-model (one model may hold both roles): a scored plan, a bound planner spawn, the

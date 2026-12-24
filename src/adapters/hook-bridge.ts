@@ -22,6 +22,7 @@ export const LEGACY_STOP_CMD = "neurastream guard stop --json";
 interface HookLeaf {
 	type?: string;
 	command?: string;
+	if?: string;
 }
 
 interface HookRule {
@@ -140,14 +141,19 @@ export function canonicalHookTool(rawTool: string, cfg: Config, map: Record<stri
  * Args:
  *     entries (unknown[]): Array of hook entries from a harness config file
  *     command (string): Exact hook command string to look for
+ *     matchers ((string | undefined)[]): When given, only a grouped entry with one of these matchers counts, and only a handler with no `if`
  *
  * Returns:
  *     boolean: True if `command` is wired in `entries`
  */
-export function hasHookCommand(entries: unknown[], command: string): boolean {
+export function hasHookCommand(entries: unknown[], command: string, matchers?: (string | undefined)[]): boolean {
 	for (const item of entries) {
 		const rule = asObj(item) as HookRule | null;
 		if (!rule) continue;
+		if (matchers) {
+			if (matchers.includes(rule.matcher) && Array.isArray(rule.hooks) && rule.hooks.some((h) => asObj(h)?.command === command && h.if === undefined)) return true;
+			continue;
+		}
 		if (rule.command === command) return true;
 		if (Array.isArray(rule.hooks) && rule.hooks.some((h) => asObj(h)?.command === command)) {
 			return true;

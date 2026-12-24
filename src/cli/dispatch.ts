@@ -98,6 +98,7 @@ export function helpText(): string {
 		"                                run Main under the chosen or configured harness (omp includes automatic session rollover)",
 		"  neurastream spawn --agent <profile> [--plan <path>] [--cwd <dir>] (--brief <text> | --brief-file <path>) [--no-wait] [--json]",
 		"                                spawn a guarded subagent in a managed runner pane",
+		"                                (project audit: fill templates/audit-brief.md, no plan needed, give a --name)",
 		"  neurastream spawn list | read <target> | stop <pane_id>",
 		"                                inspect or stop runner-managed helper panes",
 		"  neurastream metrics <cmd>     self-metrics: report, features, releases, ci, false-alarm, rule (see README)",

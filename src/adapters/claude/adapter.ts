@@ -551,6 +551,8 @@ export const claudeAdapter: HarnessAdapter = {
 	install: runClaudeInstall,
 	doctor: runClaudeDoctor,
 	reviewHookStatus: (cfg) => postToolHookStatus({ name: "claude", hooksFile: claudeSettingsFile(cfg.paths.home), postToolCmd: CLAUDE_POST_TOOL_CMD }),
+	auditHookStatus: (cfg) =>
+		postToolHookStatus({ name: "claude", hooksFile: claudeSettingsFile(cfg.paths.home), postToolCmd: CLAUDE_POST_TOOL_CMD, everyTool: { preToolCmd: CLAUDE_PRE_TOOL_CMD, matchers: ["*", "", undefined] } }),
 	subagentLaunchSpec: (profile: SpawnProfile) =>
 		subagentLaunchSpecFrom("claude", profile, true, skipPermissionsArgs(profile.args)),
 	prepareSubagentCwd: ensureClaudeTrustedDir,

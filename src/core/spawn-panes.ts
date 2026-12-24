@@ -227,11 +227,11 @@ export function namesSince(progress: string, name: string, since: string): boole
 /**
  * Writes `- <now> neurastream: helper <name> (pane <id>) <how> with no Progress entry since <spawn minute>. Findings: none`
  * as the last Progress line of each plan the helper is staffed on, unless a Progress entry since its spawn already names it.
- * True only when every such line reads back; a plan missing on disk has nothing to trace.
+ * True only when every such line reads back; a plan missing on disk has nothing to trace, and an audit's report is never touched.
  */
 function traceHelperEnd(cfg: Config, name: string, paneId: string, how: "closed" | "gone", spawnedAt: number, now: number, note?: string | null): boolean {
 	const bound = helperPlan(name, readStaffingEntries(cfg.paths));
-	if (!bound) return true;
+	if (!bound || bound.role === "audit") return true;
 	const since = strftime(Math.floor(spawnedAt / 60000) * 60, "%Y-%m-%d %H:%M");
 	const base = `- ${strftime(Math.floor(now / 1000), "%Y-%m-%d %H:%M")} neurastream: helper ${name} (pane ${paneId}) ${how} with no Progress entry since ${since}`;
 	const line = note ? `${base} (${note}). Findings: none` : `${base}. Findings: none`;

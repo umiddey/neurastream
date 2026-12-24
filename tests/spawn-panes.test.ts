@@ -200,6 +200,17 @@ test("an entry naming the helper from before its spawn does not count", async ()
 	expect(readFileSync(plan, "utf8").trimEnd().split("\n").at(-1)).toContain("helper h1 (pane w1:p1) gone");
 });
 
+test("the sweep leaves an audit's report byte-identical", async () => {
+	const { cfg, state } = sandbox();
+	const report = join(state, "20261224_1015_audit_report.md");
+	const text = "# Audit\n\n## Phases\n- [ ] P1 quoted — verify: `true`\n\n## Progress\nStatus: open\n\n- quoted line\n";
+	writeFileSync(report, text);
+	writeFileSync(join(state, "staffing.json"), JSON.stringify({ [report]: { names: ["h1"], at: 1, roles: { h1: "audit" } } }));
+	recordSweepPane(cfg, "w1:p1", "h1", SPAWNED_0141);
+	await sweepDoneSpawns(cfg, seams([], []), AT_0152);
+	expect(readFileSync(report, "utf8")).toBe(text);
+});
+
 test("a pane that was done and then closed says closed", async () => {
 	const { cfg } = sandbox();
 	const plan = staffedPlan(cfg, ["h1"]);

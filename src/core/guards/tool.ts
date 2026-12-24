@@ -12,6 +12,7 @@ import { providerOfModel } from "../provider-state.ts";
 import * as q from "../queue/lib.ts";
 import { readSweepPanes, recordSweepPane } from "../spawn-panes.ts";
 import { isRolloverNote, protectedHit, protectedText, rawProtectedHit, runBlockers } from "./changes.ts";
+import { auditRoleReport } from "./planner.ts";
 import { reviewLockProblem } from "./review.ts";
 import { bypassLaunch, taskLaunch } from "./spawn.ts";
 import {
@@ -324,6 +325,10 @@ function subShellHides(command: string, dynamic: string[]): boolean {
 
 function mainTool(e: ToolEvent, input: Record<string, unknown>, cfg: Config, runs?: RunSource): Decision {
 	if (e.tool === "task") {
+		// An audit's lock is the hook inside the helper; only a caller that vouches for it may start one here.
+		const tasks: unknown[] = Array.isArray(input.tasks) ? input.tasks : [];
+		if (!e.helperHook && [input, ...tasks].some(o => Object.values(o ?? {}).some(v => typeof v === "string" && auditRoleReport(v) !== null)))
+			return deny("main-guard: an audit cannot start through this task tool: its helpers run without the report lock. Start it with `neurastream spawn --agent <profile> --name <name> --brief-file <brief>`.", "main.task-launch");
 		const advice: string[] = [];
 		const why = taskLaunch(input, cfg, e.runningJobs, "main", runs, advice);
 		return why ? deny(`main-guard: ${why}`, "main.task-launch") : advice.length ? { ...ALLOW, inject: advice.join("\n") } : ALLOW;

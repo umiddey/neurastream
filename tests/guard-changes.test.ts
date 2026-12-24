@@ -53,6 +53,14 @@ describe("changeRefusal", () => {
 		expect(changeRefusal(plan, null, "x", ctx({ bound }), cfg)).toBeNull();
 	});
 
+	test("an audit may change only its report, also at its call cap", () => {
+		const { home, cfg, ctx } = callSetup();
+		const report = join(home, "projects/app/docs/reports/20261224_1015_audit_report.md");
+		const bound = { role: "audit", plans: [report] } as HelperPlan;
+		expect(changeRefusal(join(home, "projects/app/src/a.ts"), null, "x", ctx({ bound }), cfg)).toMatch(/audit spawn X may write only its report/);
+		expect(changeRefusal(report, null, "x", ctx({ bound, calls: 100, cap: 100 }), cfg)).toBeNull();
+	});
+
 	test("a protected guard file refuses a write by Main; Main's shell calls are not judged here", () => {
 		const { cfg, ctx } = callSetup();
 		expect(changeRefusal(cfg.paths.queue_index, null, "x", ctx({ agent: "main", tool: "write" }), cfg)).toMatch(/protected guard file/);

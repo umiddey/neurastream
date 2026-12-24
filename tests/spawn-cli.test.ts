@@ -13,13 +13,20 @@ import { parseMainArgs, runMain } from "../src/cli/commands.ts";
 import { helpText } from "../src/cli/dispatch.ts";
 import { runSpawn } from "../src/cli/spawn.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
-import { writeWindow } from "../src/core/guards.ts";
+import { helperPlan, readStaffingEntries, writeWindow } from "../src/core/guards.ts";
 import { readSweepPanes } from "../src/core/spawn-panes.ts";
 import { nowSec, strftime } from "../src/core/clock.ts";
 import { defaultRunSource } from "../src/adapters/omp/sessions.ts";
 import type { AgentRunner, RunnerAgentInfo, SpawnHandle, SpawnLaunchSpec } from "../src/core/runner.ts";
 
 const REPO = join(import.meta.dir, "..");
+
+// These tests act as Main against fake runners; a suite started by a helper must not inherit its role.
+const savedRole = process.env.NEURASTREAM_ROLE;
+delete process.env.NEURASTREAM_ROLE;
+afterAll(() => {
+	if (savedRole !== undefined) process.env.NEURASTREAM_ROLE = savedRole;
+});
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), "neurastream-home-spawn-cli-")));
 const HOME = join(TMP, "home");
 const TOY = join(TMP, "repo");
@@ -842,6 +849,22 @@ function ocRows(cfg: Config): Record<string, unknown>[] {
 		.filter(l => l.trim())
 		.map(l => JSON.parse(l) as Record<string, unknown>);
 }
+
+test("an audit spawned without --name is bound under the agent's name and its run row names the report", async () => {
+	const cfg = setupSandbox(OC_PROFILE);
+	const report = join(TOY, "docs/reports/20261224_1015_audit_report.md");
+	const { runner } = fakeRunner({ readOutput: "Report written" });
+	const errors: string[] = [];
+	const code = await runSpawn(["--agent", "omp-coder", "--cwd", TOY, "--brief", `Audit role for ${report}\nFocus: ${PLAN}\nNever push.`], {
+		loadConfig: () => cfg,
+		getRunner: () => runner,
+		out: () => {},
+		err: (l) => errors.push(l),
+	});
+	expect({ code, errors: code === 0 ? [] : errors }).toEqual({ code: 0, errors: [] });
+	expect(helperPlan("omp-coder", readStaffingEntries(cfg.paths))).toEqual({ plans: [report], role: "audit" });
+	expect(ocRows(cfg).map(r => r.plan)).toEqual([report]);
+});
 
 test("neurastream spawn writes one oc-runs row per attempt: ended on wait, open on --no-wait", async () => {
 	// wait spawn --name x: row agent x with the profile model, plan, cwd; ended exit 0 final true
