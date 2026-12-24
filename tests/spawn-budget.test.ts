@@ -15,6 +15,9 @@ import { dirname, join } from "node:path";
 import type { Run, RunSource } from "../src/core/adapter.ts";
 import { agentLedger } from "../src/core/agent-ledger.ts";
 import { loadConfig } from "../src/core/config.ts";
+import { agyHooksFile, installAgy } from "../src/adapters/agy/adapter.ts";
+import { claudeSettingsFile, installClaude } from "../src/adapters/claude/adapter.ts";
+import { reviewHookProblemForAgent } from "../src/adapters/index.ts";
 import { ompRunSource } from "../src/adapters/omp/sessions.ts";
 
 const REPO = dirname(dirname(import.meta.path));
@@ -478,6 +481,53 @@ spawn:
 		expect(guardCli("spawn", { agent, name: `rev-${agent}`, brief: reviewBrief, runningJobs: [] }).d).toMatchObject({ allow: true });
 	}
 }, 30_000);
+
+test("an audit starts only on a harness whose before and after hooks run on every tool", () => {
+	fresh();
+	const kinds: [string, string, string?][] = [["claude-a", "claude"], ["claude-fb", "omp", "claude"], ["agy-a", "agy"], ["agy-fb", "omp", "agy"], ["omp-a", "omp"], ["codex-a", "codex"], ["oc-a", "opencode"]];
+	writeFileSync(SUBAGENTS, `## Allowed\n\n${kinds.map(([n]) => `- \`${n}\``).join("\n")}\n`);
+	const file = join(HOME, ".config/neurastream/config.yml");
+	writeFileSync(file, `${readFileSync(file, "utf8").trimEnd()}\nspawn:\n  profiles:\n${kinds.map(([n, h, fb]) => `    ${n}:\n      harness: ${h}\n${fb ? `      fallback_harness: ${fb}\n` : ""}      model: zai/glm\n`).join("")}`);
+	const cfg = loadConfig({ home: HOME, env: {} });
+	const audit = (agent: string): string | null | undefined => reviewHookProblemForAgent(agent, cfg, { audit: true });
+	expect(audit("omp-a")).toBeNull();
+
+	type Group = { matcher?: string; hooks: Record<string, unknown>[] };
+	type Events = Record<string, Group[]>;
+	for (const [kind, settings, key, install] of [["claude", claudeSettingsFile(HOME), "hooks", installClaude], ["agy", agyHooksFile(HOME), "neurastream", installAgy]] as const) {
+		install(HOME);
+		const installed = readFileSync(settings, "utf8");
+		const both = (change?: (events: Events) => void): unknown[] => {
+			const doc = JSON.parse(installed) as Record<string, Events>;
+			change?.(doc[key] ?? {});
+			writeFileSync(settings, JSON.stringify(doc));
+			return [audit(`${kind}-a`), audit(`${kind}-fb`)];
+		};
+		expect(both()).toEqual([null, null]);
+		for (const event of ["PreToolUse", "PostToolUse"]) {
+			const text = expect.stringContaining(event);
+			expect(both(e => { delete e[event]; })).toEqual([text, text]);
+			expect(both(e => { for (const g of e[event] ?? []) g.matcher = "Read"; })).toEqual([text, text]);
+			expect(both(e => { for (const g of e[event] ?? []) for (const h of g.hooks) h.if = "Read(*)"; })).toEqual([text, text]);
+			const bare = kind === "claude" ? null : text;
+			expect(both(e => { for (const g of e[event] ?? []) delete g.matcher; })).toEqual([bare, bare]);
+		}
+		// A review only needs its after-hook to be there, as before.
+		both(e => { for (const g of e.PostToolUse ?? []) g.matcher = "Read"; });
+		expect(reviewHookProblemForAgent(`${kind}-a`, cfg)).toBeUndefined();
+		both(e => { delete e.PreToolUse; });
+	}
+
+	const auditText = `Audit role for ${join(TOY, "docs/reports/20261224_1015_audit_report.md")}\nFocus: the whole project\nNever push.\nStop and report within ~100 calls.`;
+	mkdirSync(join(TOY, ".git"), { recursive: true });
+	for (const [agent, text] of [["claude-a", "PreToolUse"], ["claude-fb", "PreToolUse"], ["agy-a", "PreToolUse"], ["codex-a", "codex"], ["oc-a", "opencode"]] as const) {
+		const { code, d } = guardCli("spawn", { agent, name: "aud", brief: auditText, runningJobs: [] });
+		expect(code).toBe(2);
+		expect(d.reason).toContain("audit: ");
+		expect(d.reason).toContain(text);
+	}
+	expect(guardCli("spawn", { agent: "omp-a", name: "aud", brief: auditText, runningJobs: [] }).d).toMatchObject({ allow: true });
+}, 60_000);
 
 test("P19: task spawn refusal advice lints each task's own brief (not the plan or another task) and stays advice-only", () => {
 	fresh();

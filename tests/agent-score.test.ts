@@ -282,6 +282,32 @@ test("an oc row never overwrites the agent's named sub run on the board", () => 
 	const legacy = board(cfg, { listRuns: () => [sub("WorkerA", "model-a")], mainSession: () => null });
 	expect(legacy.split("\n").some((l) => l.includes("| oc/model |"))).toBe(false);
 });
+test("an audit run never enters the board: a same-name implementer keeps its row and its whole steering cost", () => {
+	const ts = nowSec();
+	const report = "/repo/docs/reports/20261224_1015_audit_report.md";
+	const impl: Run = { ...sub("h1", "model-a"), launchStart: 200 };
+	const audit: Run = { ...sub("h1", "model-b"), launchStart: 100, messages: [{ role: "user", cost: null, text: `Audit role for ${report}\nFocus: all`, ts: ts - 90 }] };
+	const main: Run = {
+		...sub("steers", "main"),
+		kind: "main",
+		id: "20261214_1000_main",
+		messages: [
+			{ role: "user", cost: null, text: "go", ts: ts - 60 },
+			{ role: "assistant", cost: 1, text: "h1: status please", ts: ts - 50 },
+		],
+	};
+	const rows = (runs: Run[], ledger = false): string[] => {
+		const cfg = cfgOf();
+		if (ledger) appendRunRow(cfg, { agent: "h1", model: "model-b", plan: report, cwd: "/repo", start: ts - 90 });
+		return board(cfg, { listRuns: () => runs, mainSession: () => null }).split("\n").filter(l => /^\|.*model-[ab]/.test(l));
+	};
+	const plain = rows([impl, main]);
+	expect(plain).toHaveLength(1);
+	expect(cols(plain[0] ?? "")[9]).toContain("1.00");
+	expect(rows([impl, audit, main])).toEqual(plain);
+	expect(rows([impl, main], true)).toEqual(plain);
+});
+
 test("two same-name attempts on different models keep their own cost and steering once; only the evidenced retry takes the accept", () => {
 	const cfg = cfgOf();
 	const ts = nowSec();

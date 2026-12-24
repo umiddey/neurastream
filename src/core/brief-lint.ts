@@ -4,7 +4,7 @@ import type { Config } from "./config.ts";
 import { briefBudget, briefNamesPending, MAIN_PLAN_FILE } from "./guards.ts";
 import { exitText, helpDoc, printText } from "./help.ts";
 import { readIndex, readPlans, sections } from "./queue/lib.ts";
-import { plannerPlanProblem, plannerRolePlan } from "./guards/planner.ts";
+import { auditReportProblem, auditRoleReport, plannerPlanProblem, plannerRolePlan } from "./guards/planner.ts";
 
 const OUTPUT_HINT = /(report|progress|review|handoff|log|brief)[\w-]*\.(md|log|txt|json)$|\.log$/;
 const TICKED_PHASE = /^\s*[-*]\s+\[[xX]\]/;
@@ -100,9 +100,12 @@ export function lintText(text: string, cfg: Config): { errs: string[]; warns: st
 	if (plannerProblem) errs.push(plannerProblem);
 	const creatingPlan = plannerTarget && !plannerProblem && !existsSync(plannerTarget)
 		&& !indexed.some(p => basename(p) === basename(plannerTarget)) ? plannerTarget : null;
+	const auditTarget = auditRoleReport(text);
+	const auditProblem = auditTarget ? auditReportProblem(auditTarget) : null;
+	if (auditProblem) errs.push(auditProblem);
 	for (const raw of [...paths].toSorted()) {
 		const p = clean(raw);
-		if (p === creatingPlan) continue;
+		if (p === creatingPlan || p === auditTarget) continue;
 		if (p.endsWith("-") || p.endsWith("_")) continue;
 		if (existsSync(p) || OUTPUT_HINT.test(p)) continue;
 		const parent = dirname(p);
@@ -136,7 +139,7 @@ export function lintText(text: string, cfg: Config): { errs: string[]; warns: st
 	// the worktree copy. (INCIDENT I-20261028-153): the plan's scope blocker did not allow a file
 	// the brief told the helper to change — when a plan blocker script carries ALLOWED='…', every
 	// src/tests path the brief names must be inside it.
-	if (/\bplans?\b/i.test(text)) {
+	if (!auditTarget && /\bplans?\b/i.test(text)) {
 		const noPlanLine = "no line names the plan's absolute path in its main checkout (paths.queue_index)";
 		const planPaths = [...paths].map(clean).filter(p => MAIN_PLAN_FILE.test(p) && p !== creatingPlan);
 		const named = planPaths.filter(p => indexed.includes(p));

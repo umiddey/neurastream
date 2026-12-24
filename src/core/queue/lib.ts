@@ -750,7 +750,8 @@ export function realish(p: string): string {
 	return up === abs ? abs : path.join(realish(up), path.basename(abs));
 }
 
-function under(p: string, root: string): boolean {
+/** True when `p` is `root` or inside it, as written or with symlinks resolved. */
+export function under(p: string, root: string): boolean {
 	const lex = (a: string, r: string): boolean => a === r || a.startsWith(`${r}/`);
 	return lex(p, root) || lex(realish(p), realish(root));
 }

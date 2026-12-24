@@ -194,6 +194,8 @@ export interface ToolEvent {
 	command: string;
 	/** Labels of the harness's own running background jobs at call time; undefined when the caller has no job info (CLI without it). */
 	runningJobs?: string[];
+	/** Set only by a caller whose own hook also runs inside the helpers its task tool starts; an audit spawn through that tool needs it. */
+	helperHook?: true;
 }
 
 export interface SpawnEvent {
@@ -204,8 +206,8 @@ export interface SpawnEvent {
 	runningJobs?: string[];
 	/** The spawn's name (its task name); keys the review lock of a named review spawn (P4f). */
 	name?: string;
-	/** Reason the resolved launch harness(es) cannot deliver a counted review verdict, if any (P5). */
-	reviewHookProblem?: string;
+	/** Reason the resolved launch harness(es) cannot deliver a counted review verdict, if any (P5). For an audit brief: why the hooks cannot hold its report lock; null = they were checked and can, undefined = not checked. */
+	reviewHookProblem?: string | null;
 }
 
 export interface InjectEvent {

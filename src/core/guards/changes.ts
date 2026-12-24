@@ -1039,10 +1039,11 @@ export function changeRefusal(p: string, before: string | null, after: string | 
 		if (!yours.includes(abs))
 			return `plan-guard: planner is delegated — ${p} is not your plan (yours: ${yours.join(", ") || "none"}); report what you need in your own plan's ## Progress. [rule sub.rule]`;
 	}
-	if (ctx.calls >= ctx.cap && !isPlan)
+	const audit = ctx.bound?.role === "audit";
+	const only = audit || ctx.bound?.role === "review" ? ctx.bound?.plans[0] : undefined;
+	if (ctx.calls >= ctx.cap && !isPlan && !(audit && only !== undefined && abs === resolve(only)))
 		return `plan-guard: call budget spent (${ctx.calls}/${ctx.cap}). Only reading and editing your plan's "## Progress" is allowed now: write what you did, what is verified, what is next, then end your run. [rule sub.rule]`;
-	const review = ctx.bound?.role === "review" ? ctx.bound.plans[0] : undefined;
-	if (review !== undefined && abs !== resolve(review)) return `plan-guard: review spawn ${ctx.agentId} may edit only its plan ${review}. [rule tool.review-lock]`;
+	if (only !== undefined && abs !== resolve(only)) return `plan-guard: ${audit ? "audit" : "review"} spawn ${ctx.agentId} may ${audit ? "write only its report" : "edit only its plan"} ${only}. [rule tool.review-lock]`;
 	if (isOrchestrationPath(p, ctx.plans, cfg.paths.queue_index)) {
 		if (!isPlan && !(delegated && yours.includes(abs))) return `plan-guard: ${p} belongs to Main (main index / blocker script); read it, never change it. Report instead. [rule sub.rule]`;
 		if (isPlan && ctx.tool !== "write" && ctx.tool !== "edit")

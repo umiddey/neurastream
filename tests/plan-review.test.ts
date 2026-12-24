@@ -2,13 +2,14 @@
 // Everything runs in-process against temp dirs; no live state dir, no real forge.
 
 import { afterAll, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ToolEvent } from "../src/core/adapter.ts";
 import { loadConfig, reloadingConfig } from "../src/core/config.ts";
 import { checkPlanEdit, checkSpawn, checkTool, reviewHash, reviewSpawnEnd } from "../src/core/guards.ts";
 import { nowSec } from "../src/core/clock.ts";
+import { CAP_FILE } from "../src/core/guards/changes.ts";
 import { recordReviewSpawn } from "../src/core/guards/review.ts";
 import { ownInputText, recordSpawns } from "../src/core/guards/state.ts";
 import type { CommandRunner } from "../src/core/mr-sweep.ts";
@@ -759,6 +760,66 @@ test("review reads count toward the sub call budget", () => {
 	registerReviewer();
 	const src = join(REPO, "src/a.ts");
 	expect(checkTool(spawnedAs("read", { path: src }, "rev1", { paths: [src], calls: gcfg.guards.sub_max_calls }), gcfg).allow).toBe(false);
+});
+
+const REPORT = join(REPO, "docs/reports/20261224_1015_audit_report.md");
+
+/** Binds "aud" to REPORT as its audit. */
+function registerAuditor(): void {
+	mkdirSync(GSTATE, { recursive: true });
+	writeFileSync(join(GSTATE, "staffing.json"), JSON.stringify({ [REPORT]: { names: ["aud"], at: 1, roles: { aud: "audit" } } }));
+}
+
+test("an audit may write only its report, spelled exactly, and is refused before the call", () => {
+	registerAuditor();
+	mkdirSync(join(REPO, "docs/reports"), { recursive: true });
+	mkdirSync(join(TMP, "elsewhere/deep"), { recursive: true });
+	symlinkSync(join(TMP, "elsewhere/deep"), join(REPO, "link"));
+	const big = join(REPO, "big.txt");
+	writeFileSync(big, "x".repeat(CAP_FILE + 1));
+	const src = join(REPO, "src/a.ts");
+	const call = (tool: string, input: Record<string, unknown>, extra: Record<string, unknown> = {}) => checkTool(spawnedAs(tool, input, "aud", extra), gcfg);
+	const write = { path: REPORT, content: "# Report\n" };
+	expect(call("write", write, { paths: [REPORT] })).toMatchObject({ allow: true });
+	expect(call("write", write, { paths: [REPORT], calls: gcfg.guards.sub_max_calls })).toMatchObject({ allow: true });
+	for (const [tool, input] of [
+		["write", { path: src, content: "x" }],
+		["edit", { path: src }],
+		["edit", { path: REPORT }],
+		["write", { content: "x" }],
+		["write", { ...write, path: "docs/reports/20261224_1015_audit_report.md" }],
+		["write", { ...write, path: `${REPO}/docs/../docs/reports/20261224_1015_audit_report.md` }],
+		["write", { ...write, path: `${REPO}/link/../docs/reports/20261224_1015_audit_report.md` }],
+		["write", { ...write, file_path: src }],
+		["write", { path: big, content: "x" }],
+	] as const)
+		expect(call(tool, { ...input }).reason).toContain("may write only its report");
+	rmSync(join(REPO, "docs/reports"), { recursive: true });
+	symlinkSync(join(TMP, "elsewhere"), join(REPO, "docs/reports"));
+	expect(call("write", write, { paths: [REPORT] }).allow).toBe(false);
+	rmSync(join(REPO, "docs/reports"));
+	mkdirSync(join(REPO, "docs/reports"));
+	symlinkSync(src, REPORT);
+	expect(call("write", write, { paths: [REPORT] }).allow).toBe(false);
+	for (const f of [REPORT, big, join(REPO, "link")]) rmSync(f);
+	expect(call("bash", { command: "git push" }).allow).toBe(false);
+	expect(call("eval", { code: "1" }).reason).toContain("may not run eval");
+	expect(call("bash", { command: "git log" })).toMatchObject({ allow: true });
+});
+
+test("reviewers and audits may search past sessions but not follow a link to a credential file", () => {
+	mkdirSync(join(GHOME, ".ssh"), { recursive: true });
+	writeFileSync(join(GHOME, ".ssh/id_sample"), "x\n");
+	const link = join(REPO, "notes.txt");
+	symlinkSync(join(GHOME, ".ssh/id_sample"), link);
+	for (const [id, register] of [["rev1", registerReviewer], ["aud", registerAuditor]] as const) {
+		register();
+		const shell = (command: string): boolean => checkTool(spawnedAs("bash", { command }, id), gcfg).allow;
+		expect(checkTool(spawnedAs("read", { path: link }, id), gcfg).reason).toContain("credentials or env files");
+		expect(checkTool(spawnedAs("bash", { command: `cat ${link}` }, id), gcfg).reason).toContain("credentials or env files");
+		expect(["--since 10d x", "--show x", "backfill", "topics"].map(a => shell(`neurastream recall ${a}`))).toEqual([true, true, false, false]);
+	}
+	rmSync(link);
 });
 
 test("a review spawn that writes PASS then FAIL has two verdicts: the record is FAIL", () => {

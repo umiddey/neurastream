@@ -23,6 +23,13 @@ import { wallToEpoch } from "../src/core/reset-time.ts";
 import { resolveSpawnProfile, type AgentRunner, type SpawnHandle, type SpawnLaunchSpec } from "../src/core/runner.ts";
 
 const REPO = join(import.meta.dir, "..");
+
+// These tests act as Main against fake runners; a suite started by a helper must not inherit its role.
+const savedRole = process.env.NEURASTREAM_ROLE;
+delete process.env.NEURASTREAM_ROLE;
+afterAll(() => {
+	if (savedRole !== undefined) process.env.NEURASTREAM_ROLE = savedRole;
+});
 const TMP = mkdtempSync("/tmp/neurastream-home-routing-");
 const NOW = 1_764_500_000;
 
@@ -824,6 +831,46 @@ test("the automatic failover takes the next agent in the routed order", async ()
 	expect(started).toEqual(["haiku", "glm"]);
 });
 
+test.each([false, true])("a rate-limited audit never moves to another agent, its hooks were checked for the first one only (error thrown: %p)", async (thrown) => {
+	const limit = "Error: quota_exhausted for current billing window";
+	const sb = createRoutingSandbox(`audit-no-failover-${thrown}`);
+	mkdirSync(join(sb.repoDir, ".git"), { recursive: true });
+	const started: string[] = [];
+	const errors: string[] = [];
+	const runner: AgentRunner = {
+		name: "herdr",
+		async start(spec: SpawnLaunchSpec): Promise<SpawnHandle> {
+			started.push(spec.name);
+			return { runner: "herdr", target: `pane-${spec.name}`, name: spec.name, paneId: `pane-${spec.name}`, kind: spec.kind, cwd: spec.cwd };
+		},
+		async send(): Promise<{ state: "idle" }> {
+			if (thrown) throw new Error(limit);
+			return { state: "idle" };
+		},
+		async wait(): Promise<{ state: "done" }> {
+			return { state: "done" };
+		},
+		async read(): Promise<string> {
+			return limit;
+		},
+		async list() {
+			return [];
+		},
+		async stop(): Promise<void> {},
+	};
+	const brief = `Audit role for ${join(sb.repoDir, "docs/reports/20261224_1015_audit_report.md")}\nFocus: the whole project\nNever push.\nPick note: glm reads long logs well`;
+	const code = await runSpawn(["--agent", "glm", "--name", "aud", "--brief", brief, "--json"], {
+		loadConfig: () => sb.cfg,
+		getAdapter,
+		allAdapters,
+		getRunner: () => runner,
+		knownRunners: () => ["herdr"],
+		cwd: () => sb.repoDir,
+		out: () => {},
+		err: (l) => errors.push(l),
+	});
+	expect({ started: started.length, code, errors: started.length ? [] : errors }).toEqual({ started: 1, code: 1, errors: [] });
+});
 test("runSpawn detects rate limits on idle/done and blocked/error outputs, closes failed pane, and fails over to next reachable same-role agent", async () => {
 	const sb = createRoutingSandbox("spawn-auto-failover");
 

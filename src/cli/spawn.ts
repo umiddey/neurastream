@@ -11,7 +11,7 @@ import { canonicalPlan } from "../core/episodes.ts";
 import { ConfigError, loadConfig, type Config } from "../core/config.ts";
 import { appendRunRow, endRunRow, isTaskCategory, TASK_CATEGORIES } from "../core/oc-run.ts";
 import { briefHashOf, escalateRecovery, gatherRecoveryEvidence, gitRevisionClean, markRecoveryDispatched, recoveryKey, reserveRecovery } from "../core/recovery.ts";
-import { atRunningCap, briefBudget, briefDifficulty, checkSpawn, recordBudgets, reviewSpawnEnd, subCallCap } from "../core/guards.ts";
+import { atRunningCap, auditRoleReport, briefBudget, briefDifficulty, checkSpawn, recordBudgets, reviewSpawnEnd, subCallCap } from "../core/guards.ts";
 import { defaultRunner } from "../core/mr-sweep.ts";
 import { agentProvider, agentRole, agentsForWork, isKeySpentText, recordOut, resetEpochFromText, SPENT_UNTIL } from "../core/provider-state.ts";
 import { readIndex } from "../core/queue/lib.ts";
@@ -585,6 +585,8 @@ function loadBrief(parsed: ParsedLaunchArgs): string {
 }
 
 function inferPlanPath(parsed: ParsedLaunchArgs, brief: string, cfg: Config): string | undefined {
+	const report = auditRoleReport(brief);
+	if (report) return report;
 	if (parsed.plan) return path.resolve(parsed.plan);
 	try {
 		return readIndex(cfg.paths.queue_index).find((file) => brief.includes(file));
@@ -642,9 +644,10 @@ function maybeRecordSpawnRateLimit(cfg: Config, agent: string, text: string, now
  *     runningJobs (string[] | undefined): Running labels; quota routing leaves capped agents out
  *
  * Returns:
- *     string | null: Next reachable same-role agent name, or null when none are available
+ *     string | null: Next reachable same-role agent name, or null when none are available or the brief is an audit (its hooks were checked for the first agent only)
  */
 function nextSameRoleAgent(cfg: Config, failedAgent: string, now: number, brief: string, runningJobs: string[] | undefined): string | null {
+	if (auditRoleReport(brief)) return null;
 	const { difficulty } = briefDifficulty(brief, cfg);
 	const order = agentsForWork(cfg, agentRole(cfg, failedAgent), difficulty, now, (agent) => !atRunningCap(agent, runningJobs, cfg));
 	return order.find((agent) => agent !== failedAgent) ?? null;
@@ -740,6 +743,7 @@ export async function runSpawn(args: string[], injectedDeps: SpawnDeps = {}, arm
 		getAdapter: deps.getAdapter,
 		allAdapters: deps.allAdapters,
 		knownRunners: deps.knownRunners,
+		audit: auditRoleReport(brief) !== null,
 	});
 	const decision = checkSpawn(
 		{

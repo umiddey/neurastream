@@ -69,6 +69,8 @@ export interface HarnessAdapter {
 	paneBusy?(paneText: string): boolean;
 	/** Whether this harness can deliver the post-tool edit hook needed to count review verdicts (P5). */
 	reviewHookStatus?(cfg: Config): { ok: boolean; reason?: string };
+	/** Whether this harness runs our before and after hooks on every tool call, so an audit's report lock holds; absent = it cannot. */
+	auditHookStatus?(cfg: Config): { ok: boolean; reason?: string };
 	/** Optional single-pass reader for `labels update`: reads runs, evidence, and briefs once at `minCutoff` and exposes `episodesFor(cutoff)` over those shared inputs; when absent, the CLI calls `episodes` and `runSource.listRuns` separately. */
 	labelUpdateInputs?(cfg: Config, minCutoff: number, events: EpisodeScoreEvent[]): { runs: Run[]; episodesFor: (cutoff: number) => Episode[] };
 }
@@ -158,15 +160,16 @@ export function helperBusy(runner: AgentRunner): (row: Pick<RunnerAgentInfo, "ki
 
 /**
  * Resolves `agent`'s launch harness and optional fallback harness from `cfg.spawn.profiles`
- * and returns the first missing-hook reason if either cannot deliver a counted review verdict (P5).
+ * and returns the first missing-hook reason if either cannot deliver a counted review verdict (P5),
+ * or, for an audit, cannot hold its report lock.
  *
  * Args:
  *     agent (string): Agent/profile name from the spawn request
  *     cfg (Config): Loaded configuration
- *     opts (object): Optional adapter/runner overrides for test dependency injection
+ *     opts (object): Optional adapter/runner overrides for test dependency injection; `audit` asks for the audit check
  *
  * Returns:
- *     string | undefined: Missing-hook reason when a resolved harness cannot count reviews
+ *     string | null | undefined: The missing-hook reason; null when an audit's harnesses were checked and are fine; undefined otherwise
  */
 export function reviewHookProblemForAgent(
 	agent: string,
@@ -176,8 +179,9 @@ export function reviewHookProblemForAgent(
 		allAdapters?: () => HarnessAdapter[];
 		knownRunners?: () => string[];
 		defaultHarness?: string;
+		audit?: boolean;
 	} = {},
-): string | undefined {
+): string | null | undefined {
 	if (!Object.hasOwn(cfg.spawn.profiles, agent)) return undefined;
 	const adapters = opts.allAdapters ? opts.allAdapters() : allAdapters();
 	const lookup = opts.getAdapter ?? getAdapter;
@@ -193,8 +197,14 @@ export function reviewHookProblemForAgent(
 	}
 	for (const harness of [profile.harness, profile.fallbackHarness]) {
 		if (!harness) continue;
-		const status = lookup({ harness }).reviewHookStatus?.(cfg);
+		const adapter = lookup({ harness });
+		if (opts.audit) {
+			const held = adapter.auditHookStatus?.(cfg) ?? { ok: false };
+			if (!held.ok) return held.reason ?? `${harness}: its hooks cannot hold the report lock; use a profile on another harness`;
+			continue;
+		}
+		const status = adapter.reviewHookStatus?.(cfg);
 		if (status && !status.ok) return status.reason ?? `${harness}: missing PostToolUse hook`;
 	}
-	return undefined;
+	return opts.audit ? null : undefined;
 }

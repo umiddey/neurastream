@@ -7,7 +7,7 @@
 // at it; the caller's QUEUE_* and NEURASTREAM_NOW are restored afterAll).
 
 import { afterAll, expect, test } from "bun:test";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { InjectEvent, SpawnEvent, ToolEvent } from "../src/core/adapter.ts";
@@ -518,6 +518,86 @@ test("one role per spawn: a brief with both a Planner role and a Plan review lin
 	expect(d.allow).toBe(false);
 	expect(d.reason).toContain("one role per spawn");
 	expect(taskLaunch({ tasks: [{ name: "gfccreview", agent: "toy-worker", task: brief, context: "" }], context: "" }, reviewCfg, [], "main")).toContain("one role per spawn");
+});
+
+// --- Audit role (plan 20261224_1620) ---
+
+const AUDIT = join(TOY, "docs/reports/20261224_1015_audit_report.md");
+const auditBrief = (report: string): string => `Audit role for ${report}\nWindow: last 10 days\nFocus: the plan queue\nExtra: none\n\nRead-only: never push.`;
+
+/** One audit spawn through checkSpawn and through taskLaunch: each refusal text ("" = allowed) and the role bound to "aud". */
+function auditSpawn(brief: string, c: Config = cfg, name = "aud", agent = "toy-worker"): { why: string; role: string | undefined }[] {
+	const named = name ? { name } : {};
+	writeFileSync(STAFFING, "{}");
+	const d = checkSpawn({ agent, invocationKind: "task", brief, runningJobs: [], reviewHookProblem: null, ...named }, c);
+	const cli = { why: d.allow ? "" : String(d.reason), role: helperPlan("aud", readStaffingEntries(cfg.paths))?.role };
+	writeFileSync(STAFFING, "{}");
+	const why = taskLaunch({ tasks: [{ ...named, agent, task: brief, context: "" }], context: "" }, c, [], "main");
+	return [cli, { why: why ?? "", role: helperPlan("aud", readStaffingEntries(cfg.paths))?.role }];
+}
+
+/** Both spawn paths refuse the audit with `text` and bind nothing. */
+function auditRefused(brief: string, text: string, name = "aud", agent = "toy-worker"): void {
+	for (const got of auditSpawn(brief, reviewCfg, name, agent)) {
+		expect(got.why).toContain(text);
+		expect(got.role).toBeUndefined();
+	}
+}
+
+test("a named audit passes without a plan and is bound to its report, in both planner modes", () => {
+	mkdirSync(join(TOY, "docs/reports"), { recursive: true });
+	for (const planner of ["main", "delegated"] as const) {
+		const c: Config = { ...cfg, autonomy: { ...cfg.autonomy, planner } };
+		expect(auditSpawn(auditBrief(AUDIT), c)).toEqual([{ why: "", role: "audit" }, { why: "", role: "audit" }]);
+		expect(helperPlan("aud", readStaffingEntries(cfg.paths))).toEqual({ plans: [AUDIT], role: "audit" });
+	}
+});
+
+test("an audit is refused without a name, a real new report path, an allowed agent or a single role", () => {
+	mkdirSync(join(TOY, "docs/reports"), { recursive: true });
+	const linked = join(TMP, "linked");
+	mkdirSync(join(linked, ".git"), { recursive: true });
+	mkdirSync(join(linked, "docs"), { recursive: true });
+	symlinkSync(join(TOY, "docs/reports"), join(linked, "docs/reports"));
+	auditRefused(auditBrief(AUDIT), "an audit spawn needs a name", "");
+	for (const bad of [join(TOY, "docs/plans/a.md"), `${TOY}/docs/x/../reports/a.md`, join(TMP, "norepo/docs/reports/a.md"), "docs/reports/a.md"])
+		auditRefused(auditBrief(bad), "must be an absolute .md path");
+	auditRefused(auditBrief(join(linked, "docs/reports/a.md")), "goes through the symlink");
+	auditRefused(auditBrief(AUDIT), "## Allowed", "aud", "stranger");
+	auditRefused(`Planner role for ${LOW}\n${auditBrief(AUDIT)}`, "one role per spawn");
+	auditRefused(`${auditBrief(AUDIT)}\nPlan review: ${LOW}\nScope: whole plan`, "one role per spawn");
+	writeFileSync(AUDIT, "old report\n");
+	auditRefused(auditBrief(AUDIT), "already exists");
+	rmSync(AUDIT);
+	symlinkSync(join(TMP, "gone.md"), AUDIT);
+	auditRefused(auditBrief(AUDIT), "goes through the symlink");
+	rmSync(AUDIT);
+});
+
+test("an audit spawn without a hook status is refused", () => {
+	const d = checkSpawn({ agent: "toy-worker", invocationKind: "task", brief: auditBrief(AUDIT), name: "aud", runningJobs: [] }, cfg);
+	expect(d.allow).toBe(false);
+	expect(d.reason).toContain("no hook status");
+});
+
+test("an audit and a worker of one task call may not share a name, in either order", () => {
+	const audit = { name: "twin", agent: "toy-worker", task: auditBrief(AUDIT), context: "" };
+	const worker = { name: "twin", agent: "toy-worker", task: `Work ${HIGH} on P1`, context: "" };
+	for (const tasks of [[audit, worker], [worker, audit]]) {
+		writeFileSync(STAFFING, "{}");
+		refresh(HIGH);
+		expect(taskLaunch({ tasks, context: "" }, cfg, [], "main")).toContain("another task of this call has the same name");
+		expect(readFileSync(STAFFING, "utf8")).toBe("{}");
+	}
+});
+
+test("a task call starts an audit only when the caller vouches for the helper's hook", () => {
+	writeFileSync(STAFFING, "{}");
+	const call = taskSpawn("aud", auditBrief(AUDIT), []);
+	expect(checkTool(call, cfg).reason).toContain("an audit cannot start through this task tool");
+	expect(checkTool({ ...call, input: { description: "audit", prompt: auditBrief(AUDIT), subagent_type: "toy-worker" } }, cfg).reason).toContain("an audit cannot start through this task tool");
+	expect(checkTool({ ...call, helperHook: true }, cfg)).toMatchObject({ allow: true });
+	writeFileSync(STAFFING, "{}");
 });
 
 test("unnamed agent-kind spawns on two plans keep the agent label on both entries", () => {

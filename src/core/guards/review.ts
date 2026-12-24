@@ -13,6 +13,7 @@ import { reviewHash } from "../plan-approval.ts";
 import * as q from "../queue/lib.ts";
 import { actionsRules, globMatch } from "../trace-actions.ts";
 import { unlandedRows } from "../wip-check.ts";
+import { auditReportProblem } from "./planner.ts";
 import { helperPlan, type HelperPlan, log, newProgressEntries, ownNewEntries, progressEntries, readStaffingEntries, type Spawner } from "./state.ts";
 
 // --- plan review gate state (plan 20261028_1600): the open-MR cache beside the edit window ---
@@ -293,9 +294,9 @@ export function recordReviewSpawn(name: string, plan: string | null, paths: Pick
 function secretPath(p: string, cfg: Config, cwd: string, toolCwd: string, globs: string[]): boolean {
 	const abs = path.resolve(toolCwd, p.startsWith("~/") ? path.join(cfg.paths.home, p.slice(2)) : p);
 	if ([cfg.paths.home, homedir()].some(home =>
-		[".config", ".ssh", ".gnupg", ".aws"].some(d => abs.startsWith(path.join(path.resolve(home), d) + path.sep)),
+		[".config", ".ssh", ".gnupg", ".aws"].some(d => q.under(abs, path.join(path.resolve(home), d))),
 	)) return true;
-	const candidates = [abs];
+	const candidates = [abs, q.realish(abs)];
 	for (const dir of cwd === toolCwd ? [cwd] : [cwd, toolCwd]) {
 		const rel = path.relative(dir, abs);
 		candidates.push(rel, `./${rel}`);
@@ -331,19 +332,26 @@ function reviewShellProblem(command: string, cfg: Config): string | null {
 	return null;
 }
 
-/** P4f: a named review spawn may read, use todo, and use the shell allow list. Its write and edit changes are judged after the call (changes.ts). Spawn, cancel and MCP tools are denied; so are secret reads. */
+/** P4f: a named review or audit spawn may read, use todo, and use the shell allow list. Its write and edit changes are judged after the call (changes.ts); an audit may only write its whole report, checked before the call. Spawn, cancel and MCP tools are denied; so are secret reads. */
 export function reviewLockProblem(e: ToolEvent, cfg: Config, bound: HelperPlan | null): string | null {
 	if (bound?.role === "ambiguous") return `review lock: ${e.agentId} is bound to ${bound.plans.join(", ")} with a planner or review role; one role per name — Main stops this pane.`;
-	if (bound?.role !== "review") return null;
+	if (bound?.role !== "review" && bound?.role !== "audit") return null;
 	const plan = bound.plans[0];
 	if (!plan) return null;
 	const input = e.input ?? {};
-	if (cfg.guards.write_tools.includes(e.tool)) return null;
+	const audit = bound.role === "audit";
+	const who = `${bound.role} spawn ${e.agentId}`;
+	if (cfg.guards.write_tools.includes(e.tool)) {
+		if (!audit) return null;
+		const targets = [input.path, input.file_path, input.file].filter(v => v !== undefined);
+		if (e.tool === "write" && auditReportProblem(plan) === null && typeof input.path === "string" && [...targets, ...(e.paths ?? [])].every(p => p === plan)) return null;
+		return `${who} may write only its report: write the whole report with the write tool, path exactly ${plan}.`;
+	}
 	const toolCwd = typeof input.cwd === "string" ? path.resolve(e.cwd, q.expandHome(input.cwd)) : e.cwd;
 	const globs = actionsRules(cfg).secret_globs;
 	if (cfg.guards.read_tools.includes(e.tool) || e.tool === "todo") {
 		const reads = [...(e.paths ?? []), ...q.touchedPaths(e.tool, input, e.cwd)];
-		return reads.some(p => secretPath(p, cfg, e.cwd, toolCwd, globs)) ? `review spawn ${e.agentId} may not read credentials or env files.` : null;
+		return reads.some(p => secretPath(p, cfg, e.cwd, toolCwd, globs)) ? `${who} may not read credentials or env files.` : null;
 	}
 	// P7 (plan 20261028_1600): the reviewer's shell is an allow list, not a ban list — eval never
 	// (it runs code), and bash only when every |/&&/||/;/& segment starts with a review.shell_allow
@@ -352,15 +360,15 @@ export function reviewLockProblem(e: ToolEvent, cfg: Config, bound: HelperPlan |
 	// fs.renameSync-style writes; I-20261031-350: a reviewer's shell ran anything unlisted.)
 	if (cfg.guards.shell_tools.includes(e.tool)) {
 		if (e.tool === "eval")
-			return `review spawn ${e.agentId} may not run eval; use the read tools or a bash command from review.shell_allow.`;
+			return `${who} may not run eval; use the read tools or a bash command from review.shell_allow.`;
 		const command = String(input.command ?? "");
 		const problem = reviewShellProblem(command, cfg);
-		if (problem) return `review spawn ${e.agentId} may run only review.shell_allow commands: ${problem}.`;
+		if (problem) return `${who} may run only review.shell_allow commands: ${problem}.`;
 		let redirect = false;
 		const segments = splitShell(command, () => { redirect = true; });
-		if (redirect) return `review spawn ${e.agentId} may run only review.shell_allow commands: a shell redirect.`;
+		if (redirect) return `${who} may run only review.shell_allow commands: a shell redirect.`;
 		const reads = [...(e.paths ?? []), ...q.touchedPaths(e.tool, input, e.cwd)];
-		if (reads.some(p => secretPath(p, cfg, e.cwd, toolCwd, globs))) return `review spawn ${e.agentId} may not read credentials or env files.`;
+		if (reads.some(p => secretPath(p, cfg, e.cwd, toolCwd, globs))) return `${who} may not read credentials or env files.`;
 		for (const seg of segments) {
 			let options = true;
 			for (let i = 1; i < seg.words.length; i++) {
@@ -370,12 +378,12 @@ export function reviewLockProblem(e: ToolEvent, cfg: Config, bound: HelperPlan |
 					continue;
 				}
 				if (options && word.startsWith("-")) continue;
-				if (secretPath(word, cfg, e.cwd, toolCwd, globs)) return `review spawn ${e.agentId} may not read credentials or env files.`;
+				if (secretPath(word, cfg, e.cwd, toolCwd, globs)) return `${who} may not read credentials or env files.`;
 			}
 		}
 		return null;
 	}
-	return `review spawn ${e.agentId} may only read, use todo, and edit its plan; ${e.tool} is denied.`;
+	return `${who} may only read, use todo, and ${audit ? "write its report" : "edit its plan"}; ${e.tool} is denied.`;
 }
 
 /** The brief names pending work the P3 way: `MR !N: <what it holds> — this task: <why not overlapping>` (GitHub `#N`), `Branch <name>: …`. */

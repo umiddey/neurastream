@@ -6,7 +6,7 @@ import { reviewHookProblemForAgent } from "../adapters/index.ts";
 import { GUARD_EVENTS, type Decision, type InjectEvent, type PlanEditEvent, type SpawnEvent, type StopEvent, type ToolEvent } from "../core/adapter.ts";
 import { plannerPin, verifyPlannerMode } from "../core/autonomy.ts";
 import { ConfigError, loadConfig } from "../core/config.ts";
-import { checkPlanEdit, checkSpawn, checkStop, checkTool, checkInject } from "../core/guards.ts";
+import { auditRoleReport, checkPlanEdit, checkSpawn, checkStop, checkTool, checkInject } from "../core/guards.ts";
 import type { Config } from "../core/config.ts";
 import { postTool, saveCall } from "../core/guards/changes.ts";
 
@@ -71,11 +71,12 @@ function decide(event: string, p: Record<string, unknown>, cfg: Config): Decisio
 		}
 		case "spawn": {
 			const agent = asString(p.agent);
-			const reviewHookProblem = reviewHookProblemForAgent(agent, cfg);
+			const brief = asString(p.brief ?? p.context ?? p.task);
+			const reviewHookProblem = reviewHookProblemForAgent(agent, cfg, { audit: auditRoleReport(brief) !== null });
 			const e: SpawnEvent = {
 				agent,
 				invocationKind: asString(p.invocationKind, "task"),
-				brief: asString(p.brief ?? p.context ?? p.task),
+				brief,
 				...(p.runningJobs === undefined ? {} : { runningJobs: asStringList(p.runningJobs) }),
 				...(p.name === undefined ? {} : { name: asString(p.name) }),
 				...(reviewHookProblem === undefined ? {} : { reviewHookProblem }),

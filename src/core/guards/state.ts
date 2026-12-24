@@ -228,11 +228,11 @@ export function staffingFile(paths: Pick<q.QueuePaths, "queue_state">): string {
 	return path.join(paths.queue_state, "staffing.json");
 }
 
-/** One staffing.json entry: the names of a plan's spawns and when the newest was spawned (epoch sec). `roles` marks the names that hold a planner or review role; a name without one is an implementer. An old bare-array entry has no spawn time and reads as at 0. */
+/** One staffing.json entry: the names of a plan's spawns and when the newest was spawned (epoch sec). `roles` marks the names that hold a planner, review or audit role; a name without one is an implementer. An old bare-array entry has no spawn time and reads as at 0. */
 export interface StaffingEntry {
 	names: string[];
 	at: number;
-	roles?: Record<string, "planner" | "review">;
+	roles?: Record<string, "planner" | "review" | "audit">;
 }
 
 /** plan → its staffing entry (staffing.json). `strict` throws on an unreadable file (a binding read must fail closed); a missing file reads as {} either way. */
@@ -249,9 +249,9 @@ export function readStaffingEntries(paths: Pick<q.QueuePaths, "queue_state">, st
 	for (const [k, v] of Object.entries(raw)) {
 		if (Array.isArray(v)) out[k] = { names: v.map(String), at: 0 };
 		else if (v && typeof v === "object" && "names" in v && Array.isArray(v.names)) {
-			const roles: Record<string, "planner" | "review"> = {};
+			const roles: Record<string, "planner" | "review" | "audit"> = {};
 			if ("roles" in v && v.roles && typeof v.roles === "object") {
-				for (const [n, r] of Object.entries(v.roles)) if (r === "planner" || r === "review") roles[n] = r;
+				for (const [n, r] of Object.entries(v.roles)) if (r === "planner" || r === "review" || r === "audit") roles[n] = r;
 			}
 			out[k] = { names: v.names.map(String), at: "at" in v ? Number(v.at) || 0 : 0, ...(Object.keys(roles).length ? { roles } : {}) };
 		}
@@ -266,10 +266,10 @@ export function readStaffing(paths: Pick<q.QueuePaths, "queue_state">): Record<s
 
 export interface HelperPlan {
 	plans: string[];
-	role: "planner" | "review" | "implementer" | "ambiguous";
+	role: "planner" | "review" | "audit" | "implementer" | "ambiguous";
 }
 
-/** The plan(s) whose staffing entry holds `agentId` exactly. One entry: its role. Two+ entries all implementers (an unnamed agent-kind label) → implementer; two+ where any is planner or review → ambiguous. None → null. Pure: `entries` is a readStaffingEntries result the caller holds. */
+/** The plan(s) whose staffing entry holds `agentId` exactly. One entry: its role. Two+ entries all implementers (an unnamed agent-kind label) → implementer; two+ where any is planner, review or audit → ambiguous. None → null. Pure: `entries` is a readStaffingEntries result the caller holds. */
 export function helperPlan(agentId: string, entries: Record<string, StaffingEntry>): HelperPlan | null {
 	if (!agentId) return null;
 	const hits = Object.entries(entries)
@@ -295,9 +295,9 @@ export function readSpawns(paths: Pick<q.QueuePaths, "queue_state">): Record<str
 }
 
 /** Plan → (name → role) of one call's spawns; null marks an unnamed agent-kind label. */
-export type StaffingRoles = Record<string, "planner" | "review" | "implementer" | null>;
+export type StaffingRoles = Record<string, "planner" | "review" | "audit" | "implementer" | null>;
 
-/** Remember the "## Progress" hash of the plans an agent was just spawned on. With `staffing` (plan → its named spawns), also record the names in staffing.json: a named role moves the name off every other plan (a name is bound to one plan); null (unnamed label) only merges. Planner and review roles are kept per name, an implementer role clears them. Returns the staffing.json write failure, null when written or nothing to write: the caller refuses the spawn on it, so it never runs unbound. */
+/** Remember the "## Progress" hash of the plans an agent was just spawned on. With `staffing` (plan → its named spawns), also record the names in staffing.json: a named role moves the name off every other plan (a name is bound to one plan); null (unnamed label) only merges. Planner, review and audit roles are kept per name, an implementer role clears them. Returns the staffing.json write failure, null when written or nothing to write: the caller refuses the spawn on it, so it never runs unbound. */
 export function recordSpawns(files: string[], paths: Pick<q.QueuePaths, "queue_state">, staffing: Record<string, StaffingRoles> = {}): string | null {
 	const spFile = spawnsFile(paths);
 	try {
@@ -333,7 +333,7 @@ export function recordSpawns(files: string[], paths: Pick<q.QueuePaths, "queue_s
 					const cur: StaffingEntry = st[f] ?? { names: [], at };
 					if (!cur.names.includes(name)) cur.names.push(name);
 					cur.at = at;
-					if (role === "planner" || role === "review") cur.roles = { ...cur.roles, [name]: role };
+					if (role === "planner" || role === "review" || role === "audit") cur.roles = { ...cur.roles, [name]: role };
 					else if (role === "implementer" && cur.roles) delete cur.roles[name];
 					st[f] = cur;
 				}

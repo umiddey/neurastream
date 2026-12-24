@@ -3,7 +3,7 @@
 
 import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
 	AGY_POST_TOOL_CMD,
@@ -357,6 +357,21 @@ test("agy hook translates PreToolUse and Stop using Antigravity protojson schema
 	expect(JSON.parse(stopEmpty.stdout)).toEqual({});
 });
 
+test("the claude and agy hooks pass an audit's report path on as typed", () => {
+	const sb = createHookSandbox("audit-lock", true);
+	const report = join(sb.repoDir, "docs/reports/20261224_1015_audit_report.md");
+	mkdirSync(join(sb.repoDir, "docs/reports"), { recursive: true });
+	mkdirSync(join(TMP, "audit-elsewhere/deep"), { recursive: true });
+	symlinkSync(join(TMP, "audit-elsewhere/deep"), join(sb.repoDir, "link"));
+	writeFileSync(join(sb.home, ".local/state/queue/staffing.json"), JSON.stringify({ [report]: { names: ["worker-1"], at: 1, roles: { "worker-1": "audit" } } }));
+	const claude = (file: string): string => runHookCli(["claude", "pre-tool"], sb.subEnv, JSON.stringify({ tool_name: "Write", tool_input: { file_path: file, content: "x" }, cwd: sb.repoDir, session_id: "s1" })).stdout;
+	const agy = (file: string): string => runHookCli(["agy", "pre-tool"], sb.subEnv, JSON.stringify({ conversationId: "c1", workspacePaths: [sb.repoDir], toolCall: { name: "write_to_file", args: { TargetFile: file, CodeContent: "x" } } })).stdout;
+	const sneaky = `${sb.repoDir}/link/../docs/reports/20261224_1015_audit_report.md`;
+	for (const hook of [claude, agy]) {
+		expect(hook(report)).not.toContain('"deny"');
+		expect(hook(sneaky)).toContain("may write only its report");
+	}
+});
 test("claude hook translates PreToolUse and Stop using Claude Code hook JSON", () => {
 	const sb = createHookSandbox("claude-active");
 

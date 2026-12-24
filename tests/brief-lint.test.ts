@@ -534,6 +534,24 @@ test.each(["20261215_1200_new.md", "new-subfolder/20261215_1201_new.md"])("a pla
 	expect(result.out).not.toContain("path does not exist");
 });
 
+test("a filled audit template lints clean, also with the word plan in its focus", () => {
+	scopeFixture();
+	mkdirSync(join(ROOT, ".git"), { recursive: true });
+	const file = join(TMP, "audit.md");
+	writeFileSync(
+		file,
+		readFileSync(join(import.meta.dir, "../templates/audit-brief.md"), "utf8")
+			.replace("<repo>/docs/reports/<YYYYMMDD_HHMM>", join(ROOT, "docs/reports/20261224_1015"))
+			.replace("<last 10 days>", "last 10 days")
+			.replace(/<what this audit[^>]*>/, "the plan queue and every plan of the last days")
+			.replace(/<limits[^>]*>/, "none")
+			.replace("<100>", "100"),
+	);
+	const { rc, out } = captureLint([file], scopeCfg);
+	rmSync(join(ROOT, ".git"), { recursive: true });
+	expect({ rc, out: rc === 0 ? "" : out }).toEqual({ rc: 0, out: "" });
+});
+
 test("planner creation keeps ordinary briefs, existing unindexed targets, wrong copies and missing inputs strict", () => {
 	scopeFixture();
 	const target = join(ROOT, "docs/plans/20261215_1202_unindexed.md");
