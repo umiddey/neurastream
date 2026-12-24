@@ -93,6 +93,19 @@ Precedence, first match wins:
   - `delegated`: A planner subagent (`Planner role for <plan path>` brief, `Planner: <agent>` header) owns the plan body and `## Code read by Main`; Main routes asks, dispatches implementers, verifies outcomes, and may only adjust `## Done check` and `verify:` commands.
   - Anchored by an owner-only `<config_dir>/guard-baseline` file; non-owner edits to the mode file or config key are automatically reverted.
 
+- **Audit role**: a helper that reads a whole project and writes one report. Main fills `templates/audit-brief.md`; its `Audit role for <repo>/docs/reports/<name>.md` line makes the spawn an audit. There is no switch and no plan.
+  - It may read, use todo, run the `review.shell_allow` commands, and write its report: the whole file with the write tool, the path spelled exactly as in the brief, also when its call budget is spent. Everything else is refused before the call.
+  - The spawn is refused without a name, when the report exists already, and when `docs`, `docs/reports` or the report is a symlink. `--agent` is the only agent tried: a rate limit ends the audit instead of moving it to another agent.
+  - Harnesses: omp, claude and agy, when both the before and the after hook run on every tool. codex is refused because its `apply_patch` file headers are not read, opencode because its hook overwrites the path the helper typed.
+  - The lock stops our own helper's mistakes; it is not a sandbox against an attacker. Not covered: two writers racing, hard links, a repo folder swapped after the spawn, and exclusive creation that never follows a link.
+  - Limits:
+    - Named secret files are refused, but a recursive search from a parent folder can still read them, as for reviewers.
+    - The hook check sees that the hook is wired, not that it runs.
+    - Files under `~/.config` are unreadable, so Main puts the config facts it needs into the brief.
+    - A CLI spawn ignores `Call budget:`.
+    - Give a `--name`; without one the agent's own name stays bound to the audit.
+    - A broken open plan or a `deny-path` blocker covering the report can refuse the write. The report then goes into the helper's final message.
+
 ## Revising remaining work
 
 This is Main's judgement over existing write/claim/review gates, not a new command, parser or task store. At review boundaries, consider recorded Findings, new reuse/shared dependencies, scope growth and existing stall advice. Unknown evidence or one isolated failure is not a reason to rewrite.
