@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.85
+
+### Added
+
+- Audits: ask for an audit of a project and a helper reads it and writes one report to `docs/reports/`. It needs no plan and can change nothing else. Fill `templates/audit-brief.md` and spawn it with a name on omp, claude or agy; codex and opencode are refused because their hooks cannot hold the lock. Audits do not count in the agent ranking.
+- Reviewers may search past sessions with `neurastream recall --since` and `--show`.
+
+### Fixed
+
+- A reviewer can no longer read a credential file through a link with a harmless name.
+
 ## 0.3.84
 
 ### Added
