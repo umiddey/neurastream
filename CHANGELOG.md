@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.87
+
+### Fixed
+
+- `queue-check` now matches a done claim about a sub-phase such as `P4-14` with that sub-phase's own verify command. Before, it read `P4-14` as `P4` and flagged proven work as an unbacked claim.
+
 ## 0.3.86
 
 ### Fixed
