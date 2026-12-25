@@ -10,6 +10,7 @@ import { deleteSpawnRecord, mainId } from "./guards.ts";
 import { activePlans, cancelledFile, cancelledLine, closeLog, expandHome, finishedEntry, finishedPath, gitOut as git, landed, prependFinished, sha, updateIndex } from "./queue/lib.ts";
 import { readEvents, scorePlanOnClose } from "./agent-score.ts";
 import { armCloseProblem } from "./compare.ts";
+import { canonicalPlan } from "./episodes.ts";
 import { heavyRun, heavyRunAt } from "./heavy-run.ts";
 import { fixedIncident } from "./incidents.ts";
 
@@ -117,7 +118,7 @@ export function queueClose(args: string[], cfg: Config, source?: RunSource): num
 	if (plan.errors.length) die(`plan does not match the template: ${plan.errors.join("; ")}`);
 	if (plan.status !== "complete" && plan.status !== "cancelled" && !(auto && plan.status === "open"))
 		die(`plan says "Status: ${plan.status}", not complete or cancelled`);
-	if (cfg.score.require_on_close && plan.status !== "cancelled" && !readEvents(cfg).some(e => ["accept", "validate", "diagnose", "penalty"].includes(String(e.type)) && typeof e.plan === "string" && path.resolve(e.plan) === file))
+	if (cfg.score.require_on_close && plan.status !== "cancelled" && !readEvents(cfg).some(e => ["accept", "validate", "diagnose", "penalty"].includes(String(e.type)) && typeof e.plan === "string" && canonicalPlan(e.plan) === canonicalPlan(file)))
 		die(`score.require_on_close is on and agent-score has no record for this plan; run \`agent-score accept|validate|diagnose|penalty ... --plan ${file}\` first`);
 	const cancelling = plan.status === "cancelled";
 	const unselected = cancelling ? undefined : armCloseProblem(cfg, plan);
