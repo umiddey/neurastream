@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.86
+
+### Fixed
+
+- With `score.require_on_close` on, `queue-close` now closes a plan in a subfolder such as `docs/plans/immediate/` once it has a score. Before, it refused it for ever.
+
 ## 0.3.85
 
 ### Added

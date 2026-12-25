@@ -11,7 +11,8 @@ import { fileClaimStore } from "../src/core/claims.ts";
 import { loadConfig, type Config } from "../src/core/config.ts";
 import { isBusy, tryLock } from "../src/core/file-lock.ts";
 import { queueClose } from "../src/core/queue-close.ts";
-import { scorePlanOnClose } from "../src/core/agent-score.ts";
+import { recordPenalty, scorePlanOnClose } from "../src/core/agent-score.ts";
+import { canonicalPlan } from "../src/core/episodes.ts";
 import { sha } from "../src/core/queue/lib.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "ns-qclose-finished-"));
@@ -320,6 +321,22 @@ test("score.require_on_close: a complete plan closes only once agent-score has a
 	writeFileSync(events, `${JSON.stringify({ type: "penalty", agent: "glm", kind: "rule-break", plan: COMPLETE, note: "x" })}\n`, { flag: "a" });
 	expect(queueClose([COMPLETE], cfg)).toBe(0);
 	expect(existsSync(COMPLETE)).toBe(false);
+});
+
+test("score.require_on_close: a plan in a docs/plans subfolder closes on the record agent-score writes for it", () => {
+	const base = seed();
+	const cfg: Config = { ...base, score: { ...base.score, require_on_close: true } };
+	const nested = join(TOY, "docs/plans/immediate/20261020_1400_nested.md");
+	mkdirSync(join(TOY, "docs/plans/immediate"), { recursive: true });
+	rmSync(join(TOY, "docs/plans/archive"), { recursive: true, force: true });
+	rmSync(INDEX);
+	writeFileSync(INDEX, `${nested}\n`);
+	writeFileSync(nested, plan("Nested plan", "complete", []));
+	rmSync(join(cfg.paths.score_state, "events.jsonl"), { force: true });
+	expect(queueClose([nested], cfg)).toBe(1);
+	recordPenalty(cfg, { agent: "glm", kind: "rule-break", plan: canonicalPlan(nested), note: "x" });
+	expect(queueClose([nested], cfg)).toBe(0);
+	expect(existsSync(nested)).toBe(false);
 });
 
 const PLANNER_SUMMARY = "Summary: short summary of the work\nPlanner: freshplan";
