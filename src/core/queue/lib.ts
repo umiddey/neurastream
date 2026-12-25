@@ -1569,9 +1569,12 @@ function progressEntryBlocks(text: string): string[] {
 	return blocks;
 }
 
+/** `P4`, `P15b`, and sub-phases such as `P4-14` or `P4-15a2`. */
+const PHASE_ID_SRC = String.raw`P\d+[a-z]?(?:-\d+(?:[a-z]\d*)?)?`;
+
 /** Phase ids the entry says are done: a done word within 40 characters of the id, in the same sentence. */
 function claimedPhases(entry: string): string[] {
-	const ids = new Set([...entry.matchAll(/\b(P\d+[a-z]?)\b/g)].map(m => m[1]!));
+	const ids = new Set([...entry.matchAll(new RegExp(String.raw`\b(${PHASE_ID_SRC})\b`, "g"))].map(m => m[1]!));
 	return [...ids].filter(id => new RegExp(String.raw`\b${id}\b[^.;\n]{0,40}\b${DONE_WORD_SRC}\b|\b${DONE_WORD_SRC}\b[^.;\n]{0,40}\b${id}\b`, "i").test(entry)).map(id => id.toUpperCase());
 }
 
@@ -1580,7 +1583,7 @@ function doneClaimProblems(p: Plan): QueueProblem[] {
 	const probs: QueueProblem[] = [];
 	const verifies = new Map<string, string>();
 	for (const line of items(sections(p.text).get("phases") ?? "")) {
-		const id = /\[.\]\s*(P\d+[a-z]?)/i.exec(line)?.[1];
+		const id = new RegExp(String.raw`\[.\]\s*(${PHASE_ID_SRC})\b`, "i").exec(line)?.[1];
 		const cmd = /verify:\s*`([^`]+)`/.exec(line)?.[1];
 		if (id && cmd) verifies.set(id.toUpperCase(), cmd);
 	}
@@ -1589,7 +1592,8 @@ function doneClaimProblems(p: Plan): QueueProblem[] {
 		if (!date || date < DONE_CLAIM_SINCE || REVIEW_ENTRY.test(entry.split("\n")[0]!) || NOT_DONE.test(entry)) continue;
 		const ids = claimedPhases(entry);
 		if (!ids.length) continue;
-		const backings = [...new Set(ids.flatMap(id => verifies.get(id) ?? []))];
+		// "P1-3" without a phase line of its own is a range: its first phase counts.
+		const backings = [...new Set(ids.flatMap(id => verifies.get(id) ?? verifies.get(id.split("-")[0]!) ?? []))];
 		if (p.doneCheck) backings.push(p.doneCheck);
 		// No verify command and no Done check to quote: nothing this plan can back a claim with, so it is not judged.
 		if (!backings.length) continue;

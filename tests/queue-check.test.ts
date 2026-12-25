@@ -135,6 +135,20 @@ test("a dated done claim must quote its phase verify (or the done check) with it
 	expect(doneProblems(`- ${DONE_CLAIM_SINCE} Main: P1 done\n  verify: \`${VERIFY_P1}\`\n  Findings: none`).length).toBe(1);
 });
 
+test("a done claim about a sub-phase is held to that sub-phase's verify, not its sibling's", () => {
+	boot();
+	const problems = (progress: string): string[] => {
+		writeFileSync(DONE_PLAN, donePlanText(progress).replace("- [ ] P2 Run.", "- [x] P4-14 Drop. drop — difficulty: 1 — verify: `echo fourteen`\n- [x] P4-15a2 Scan. scan — difficulty: 1 — verify: `echo fifteen`\n- [ ] P2 Run."));
+		writeFileSync(join(AGENT, "INDEX.md"), `${DONE_PLAN}\n`);
+		return queueProblems(cfg.paths).filter(p => p.where === DONE_PLAN).map(p => p.problem);
+	};
+	expect(problems(`- ${DONE_CLAIM_SINCE} Main: P4-14 DONE\n  verify: \`echo fourteen\` → exit 0\n  Findings: none`)).toEqual([]);
+	expect(problems(`- ${DONE_CLAIM_SINCE} Main: P4-15a2 done\n  verify: \`echo fifteen\` → exit 0\n  Findings: none`)).toEqual([]);
+	expect(problems(`- ${DONE_CLAIM_SINCE} Main: P4-14 done\n  verify: \`echo fifteen\` → exit 0\n  Findings: none`).length).toBe(1);
+	// a range has no phase line of its own; its first phase still backs it.
+	expect(problems(`- ${DONE_CLAIM_SINCE} Main: P1-2 done\n  verify: \`${VERIFY_P1}\` → exit 0\n  Findings: none`)).toEqual([]);
+});
+
 test("only an entry that says a phase is done is judged: reviews, section names and unrelated done words are not claims", () => {
 	boot();
 	// reviewer critique that names P1 and the "Done check" section.
