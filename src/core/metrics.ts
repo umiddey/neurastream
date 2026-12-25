@@ -498,9 +498,21 @@ export interface M3 {
 	big: string[];
 }
 
-/** M3: mean `tries` of `ci` events in the window, and the MRs that needed 3 or more. */
+/** The merges whose first `ci` event falls in the window. Each local clone of a project records its own event, so a merge counts once per project; events without a project fall back to their repo path. */
+export function ciMerges(events: Ev[], w: Window): Ev[] {
+	const first = new Map<string, Ev>();
+	for (const e of events) {
+		if (e.type !== "ci") continue;
+		const key = `${e.project ?? e.repo}#${e.mr}`;
+		const seen = first.get(key);
+		if (!seen || Number(e.ts) < Number(seen.ts)) first.set(key, e);
+	}
+	return [...first.values()].filter((e) => inWindow(Number(e.ts), w));
+}
+
+/** M3: mean `tries` of the merges in the window, and the MRs that needed 3 or more. */
 export function m3(events: Ev[], w: Window): M3 {
-	const ci = events.filter((e) => e.type === "ci" && inWindow(Number(e.ts), w));
+	const ci = ciMerges(events, w);
 	const sum = ci.reduce((s, e) => s + Number(e.tries), 0);
 	return {
 		n: ci.length,

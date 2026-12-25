@@ -22,7 +22,7 @@ import { strftime } from "./clock.ts";
 import { readBeats, type Heartbeat } from "./heartbeat.ts";
 import { runDetectorsGated, suppressedByLevel, type GatedInputs } from "./incident-detectors.ts";
 import { log, readStaffingEntries } from "./guards.ts";
-import { appendMetric, inWindow, readBlocks, readMetricEvents, reasonKey, windows, type Window } from "./metrics.ts";
+import { appendMetric, ciMerges, inWindow, readBlocks, readMetricEvents, reasonKey, windows, type Window } from "./metrics.ts";
 import { notifyProviders, waitingOwnerMessages } from "./notify.ts";
 import { addIncident, dismissIncident, openIncidents, readIncidents, type IncidentView } from "./incidents.ts";
 import { tryLock } from "./file-lock.ts";
@@ -783,7 +783,7 @@ export function judgeWindows(cfg: Config, label: string, before: Window, after: 
 	const row = (key: string) => rows.get(key)!;
 	const inCount = (type: string, w: Window) => metricEvents.filter(e => e.type === type && inWindow(Number(e.ts), w)).length;
 	const kindIn = (kind: string, w: Window) => incidents.filter(i => i.kind === kind && inWindow(i.ts, w)).length;
-	const merges = (w: Window) => inCount("ci", w);
+	const merges = (w: Window) => ciMerges(metricEvents, w).length;
 	const nums: VerdictNum[] = [
 		// 1 owner pain (a floor-passing rise is one vote; WORSE needs two, or a downgrade)
 		{ name: "corrections", group: 1, before: rate(row("m4_corrections").prev, bc), after: rate(row("m4_corrections").cur, ac), beforeCount: row("m4_corrections").prev ?? 0, afterCount: row("m4_corrections").cur ?? 0, dailyKey: "m4_corrections" },
