@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.88
+
+### Fixed
+
+- The release check and the CI numbers now count a merge once, also when several local clones of the same project are watched. Before, each clone added one, so the cost per merge was wrong and a release could be reported as worse for no reason. Merges recorded before this version keep the old count.
+
 ## 0.3.87
 
 ### Fixed

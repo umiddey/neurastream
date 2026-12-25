@@ -6,7 +6,7 @@
 
 import type { Config } from "./config.ts";
 import { appendMetric, readMetricEvents } from "./metrics.ts";
-import { defaultRunner, listOpenMrs, mentioned, parseList, repoForge, type CommandRunner, type Forge } from "./mr-sweep.ts";
+import { defaultRunner, listOpenMrs, mentioned, parseList, remotePath, repoForge, type CommandRunner, type Forge } from "./mr-sweep.ts";
 
 /** One pipeline. `other` = running, pending, canceled or skipped. */
 export interface Pipeline {
@@ -73,7 +73,9 @@ export function recordCiMr(cfg: Config, repoDir: string, mr: string, now: number
 		pipelines = undefined;
 	}
 	if (!Array.isArray(pipelines)) return { ok: false, code: 1, error: "ci command must print a JSON array on stdout" };
-	appendMetric(cfg, { type: "ci", mr, repo: repoDir, tries: pipelines.length, ts: now });
+	// The project is the same for every local clone; the repo path is not.
+	const project = remotePath(run(["git", "-C", repoDir, "remote", "get-url", "origin"], {}).stdout) ?? undefined;
+	appendMetric(cfg, { type: "ci", mr, repo: repoDir, project, tries: pipelines.length, ts: now });
 	return { ok: true, tries: pipelines.length, skipped: recordProducts(cfg, repoDir, now) };
 }
 

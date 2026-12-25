@@ -17,7 +17,8 @@ import { nowSec, strftime } from "../src/core/clock.ts";
 import { releaseVerdicts, watchDoctorLine, watchHealth, watchOnce, watchUnitPaths, type FailedUnit, type WatchDeps } from "../src/core/watch.ts";
 import type { CommandRunner } from "../src/core/mr-sweep.ts";
 import { registryTags, type ReleaseTag } from "../src/core/results.ts";
-import { appendMetric, readMetricEvents } from "../src/core/metrics.ts";
+import { recordCiMr } from "../src/core/ci.ts";
+import { appendMetric, ciMerges, readMetricEvents } from "../src/core/metrics.ts";
 import { nextEligibleWorker, type StallAdvice, type WorkerStall } from "../src/core/worker-intervention.ts";
 import { recordOut } from "../src/core/provider-state.ts";
 
@@ -387,6 +388,26 @@ test("ci: each merged MR records one M3 ci metric, once", () => {
 	watchOnce(cfg, ciDeps(T + 900, answers));
 	const ci = readMetricEvents(cfg).filter(e => e.type === "ci");
 	expect(ci.map(e => [e.mr, e.tries])).toEqual([["5", 2], ["6", 2]]);
+});
+
+test("ci: a merge seen from two clones of one project counts as one merge", () => {
+	const cfg = tempCfg("ci-clones");
+	healthy(cfg);
+	cfg.metrics.ci_pipelines_cmd = "ci-count {mr}";
+	const run = forgeCli({
+		"git -C /work/app remote get-url origin": "git@gitlab.example.com:g/app.git\n",
+		"git -C /work/app-clone remote get-url origin": "https://user@gitlab.example.com/g/app.git\n",
+		"git -C /work/other remote get-url origin": "git@gitlab.example.com:g/other.git\n",
+		"sh -c": "[{},{}]",
+	});
+	recordCiMr(cfg, "/work/app", "5", T, run);
+	recordCiMr(cfg, "/work/app-clone", "5", T + 900, run);
+	recordCiMr(cfg, "/work/other", "5", T, run);
+	const events = readMetricEvents(cfg);
+	expect(events.filter(e => e.type === "ci")).toHaveLength(3);
+	expect(ciMerges(events, { from: T - 1, to: T + 3600 }).map(e => e.repo)).toEqual(["/work/app", "/work/other"]);
+	// the second clone's later record is not a new merge in the next window
+	expect(ciMerges(events, { from: T + 1, to: T + 3600 })).toEqual([]);
 });
 
 test("ci: a commit that failed and then passed records one ci-flaky metric", () => {
