@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.89
+
+### Fixed
+
+- The count of Main's questions to the owner now takes only messages that stop on a question. Before, a note such as "Why is it red?" written between two commands counted too and raised a false alarm.
+- A plain `ls` of a secret file is no longer reported as reading it, because it shows only the name. `ls` whose output feeds another command is still reported.
+
 ## 0.3.88
 
 ### Fixed

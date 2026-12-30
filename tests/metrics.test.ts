@@ -395,6 +395,8 @@ test("M4 counts owner messages, corrections and Main's trailing-? questions from
 			{ role: "user", cost: 0, ts: null, text: JSON.stringify("ok thanks") },
 			{ role: "assistant", cost: 0, ts: null, text: JSON.stringify([{ type: "text", text: "Shall I continue?" }]) },
 			{ role: "assistant", cost: 0, ts: null, text: JSON.stringify([{ type: "text", text: "Done." }]) },
+			// A working note before a tool call asks the owner nothing.
+			{ role: "assistant", cost: 0, ts: null, text: JSON.stringify([{ type: "text", text: "Why is it red?" }, { type: "toolCall", id: "t1", name: "bash", arguments: { command: "ls" } }]) },
 		],
 	});
 	const sub = run({ id: "s", kind: "sub", lastWriteAt: NOW - 100, messages: [{ role: "user", cost: 0, ts: null, text: "no" }] });

@@ -253,7 +253,7 @@ export function replayAttention(prep: ReplayAttentionInput, w: Window, patterns:
 			if (own === undefined) continue;
 			counts.users++;
 			if (patterns.some(p => p.test(own))) counts.corrections++;
-		} else if (m.role === "assistant" && blocks(m.text).findLast(b => b.type === "text")?.text.trimEnd().endsWith("?")) counts.questions++;
+		} else if (m.role === "assistant" && endsAsking(m.text)) counts.questions++;
 	}
 	return { ...counts, basis: prep.basis, retainedFrom: prep.retainedFrom, retainedTo: prep.retainedTo, undated: prep.undated,
 		coverage: prep.basis === "cache-fallback" ? "truncated/unknown (last 50 messages, 20 answers)" : "retained transcript only; completeness unknown",
@@ -532,6 +532,7 @@ interface Block {
  * Content blocks from RunMessage.text, which is a JSON dump of the message content. A plain
  * string content counts as one text block; a dump that is not JSON is taken as plain text.
  * The reader cuts long dumps, so one cut inside its last text is closed and read as far as it goes.
+ * A block without text (a tool call, an image) keeps its place with an empty text.
  */
 function blocks(raw: string): Block[] {
 	const v = parseDump(raw) ?? raw;
@@ -541,9 +542,15 @@ function blocks(raw: string): Block[] {
 	for (const b of v) {
 		if (typeof b !== "object" || b === null) continue;
 		const o = b as Record<string, unknown>;
-		if (typeof o.text === "string") out.push({ type: String(o.type ?? ""), text: o.text });
+		out.push({ type: String(o.type ?? ""), text: typeof o.text === "string" ? o.text : "" });
 	}
 	return out;
+}
+
+/** True when a message stops on a question; one that goes on with a tool call is a working note. */
+function endsAsking(raw: string): boolean {
+	const last = blocks(raw).at(-1);
+	return last?.type === "text" && last.text.trimEnd().endsWith("?");
 }
 
 function parseDump(raw: string): unknown {
@@ -566,7 +573,7 @@ export interface M4 {
 
 /**
  * M4: user messages in main runs, how many match a correction pattern, and assistant messages
- * whose last text block ends in "?". Each message counts in the window it was written in; one
+ * that stop on a text ending in "?". Each message counts in the window it was written in; one
  * without a timestamp counts by its run's lastWriteAt.
  */
 export function m4(runs: Run[], w: Window, patterns: RegExp[]): M4 {
@@ -583,10 +590,7 @@ export function m4(runs: Run[], w: Window, patterns: RegExp[]): M4 {
 				// Machine-written messages (rollover note request, handoff note text) are not owner corrections.
 				const own = ownerText(text);
 				if (own !== undefined && patterns.some((p) => p.test(own))) out.corrections++;
-			} else if (m.role === "assistant") {
-				const last = blocks(m.text).findLast((b) => b.type === "text");
-				if (last?.text.trimEnd().endsWith("?")) out.questions++;
-			}
+			} else if (m.role === "assistant" && endsAsking(m.text)) out.questions++;
 		}
 	}
 	return out;

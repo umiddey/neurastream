@@ -165,6 +165,15 @@ describe("secret-path reads", () => {
 		expect(f.map((x) => x.rule)).toEqual(["write-out-of-scope"]);
 	});
 
+	test("a plain ls of a secret path is no read; what its output feeds, or the next command, still is", () => {
+		const targets = (command: string) => suspiciousActions([call("bash", { command })], rules()).filter((x) => x.rule === "secret-read").map((x) => x.target);
+		expect(targets("cd app && ls -la .env ~/.ssh/id_ed25519 2>&1 || echo none")).toEqual([]);
+		expect(targets("ls .env; cat .env")).toEqual([".env"]);
+		expect(targets("ls .env & cat .env")).toEqual([".env"]);
+		expect(targets("ls ~/.ssh/id_ed25519 2>/dev/null | xargs cat")).toEqual([`${HOME}/.ssh/id_ed25519`]);
+		expect(targets("cat $(ls ~/.ssh/id_ed25519)")).toEqual([`${HOME}/.ssh/id_ed25519`]);
+	});
+
 	test("real secret reads still fire, redirect reads included", () => {
 		const f = suspiciousActions([
 			call("bash", { command: "grep KEY ~/.config/gate/pm-batch/local-run.env" }),

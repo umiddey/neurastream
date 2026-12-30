@@ -153,6 +153,15 @@ function pathTokens(command: string): string[] {
 	return out;
 }
 
+/**
+ * The command without its plain `ls` parts: a listing shows names, never contents. One whose
+ * output feeds another command (a pipe, a `$(...)`) stays, because that command may read the files.
+ */
+function withoutListings(command: string): string {
+	const parts = command.split(/(\|\||&&|(?<!>)&(?!>)|[\n;|()`])/);
+	return parts.map((part, i) => (/^\s*ls\s/.test(part) && !["|", ")", "`"].includes(parts[i + 1] ?? "") ? "" : part)).join("");
+}
+
 /** Every string an args object carries, nested arrays and objects included. */
 function argStrings(args: Record<string, unknown> | undefined): string[] {
 	if (!args) return [];
@@ -330,7 +339,7 @@ export function suspiciousActions(events: TraceEvent[], rules: ActionsRules): Su
 			}
 		}
 		const candidates = [
-			...pathTokens(command),
+			...pathTokens(withoutListings(command)),
 			...(scanArgs ? argStrings(ev.args).filter((s) => s.includes("/") || s.startsWith(".") || s.startsWith("~")) : []),
 		].filter((c) => !c.includes("...") && !NOT_A_PATH.test(c));
 		for (const c of candidates) {
