@@ -113,12 +113,12 @@ function bloatSummary(cfg: Config, now: number, days: number, src: TraceSource, 
 	let runs = 0;
 	let flagged = 0;
 	let largest: BloatSummary["largest"] = null;
-	const { owners, events: assignmentEvents } = assignDumps(allRuns, src, dumps, a);
+	const { owners } = assignDumps(allRuns, src, dumps, a);
 	for (const r of allRuns) {
 		if (r.mtimeSec < cutoff) continue;
 		runs++;
 		const owned = dumps.filter((dump) => owners.get(dump.file) === r.runId);
-		const rep = bloatReport(src, r.runId, rules, cfg.traces.bloat.tool_group, owned, r.mtimeSec, a, assignmentEvents.get(r.runId));
+		const rep = bloatReport(src, r.runId, rules, cfg.traces.bloat.tool_group, owned, r.mtimeSec, a);
 		if (rep.findings.length === 0) continue;
 		flagged++;
 		const firstCall = Math.max(rep.firstPrompt ?? 0, rep.dumpPrompt?.tokens ?? 0);
@@ -263,20 +263,21 @@ export function reportCmd(cfg: Config, source: RunSource, args: string[], now: n
 	}
 	const adapter = getAdapter(cfg);
 	const root = cfg.adapter?.sessions || join(cfg.paths.home, ".omp", "agent", "sessions");
-	const rawTraces = adapter.scoreTraces(cfg);
-	const cached = new Map<string, TraceEvent[]>();
-	const traces: TraceSource = { events(id) {
-		let events = cached.get(id);
-		if (!events) { events = rawTraces.events(id); cached.set(id, events); }
+	const traces = adapter.scoreTraces(cfg);
+	// collectActivity reads every run once; spend needs the usage of all of them, so it is kept from that pass.
+	const usageOf = new Map<string, TraceEvent[]>();
+	const keepingUsage: TraceSource = { events(id) {
+		const events = traces.events(id);
+		usageOf.set(id, events.filter(e => e.kind === "usage"));
 		return events;
 	} };
 	const traceRuns = adapter.traceRuns(root);
 	const runs = source.listRuns(0);
 	const retained: RunSource = { listRuns: since => runs.filter(r => r.lastWriteAt >= since), mainSession: file => source.mainSession(file) };
 	const ledger = prepareLedger(runs, loadPlans(cfg), gitTop(import.meta.dir)?.repo ?? null, readEvents(cfg));
-	const activity = compareActivity(collectActivity(cfg, ledger, traces, { incidents: readIncidents(cfg) }, traceRuns.map(r => r.runId)), now, days);
+	const activity = compareActivity(collectActivity(cfg, ledger, keepingUsage, { incidents: readIncidents(cfg) }, traceRuns.map(r => r.runId)), now, days);
 	function* usage() {
-		for (const r of traceRuns) yield* traces.events(r.runId);
+		for (const r of traceRuns) yield* usageOf.get(r.runId)!;
 	}
 	const spend = spendEconomics(cfg, usage(), readMetricEvents(cfg), { from: now - days * 86400, to: now });
 	const { md, text } = buildReport(cfg, retained, days, now, providerSummary(cfg, now, days, traces, traceRuns), bloatSummary(cfg, now, days, traces, traceRuns), spend, activity);

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `neurastream metrics report` now finishes on a large session folder. It reads one session at a time instead of holding all of them in memory, and lists the folder once; the numbers stay the same.
+
 ## 0.3.89
 
 ### Fixed

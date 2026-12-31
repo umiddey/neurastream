@@ -108,13 +108,13 @@ export interface RunBloatReport {
  * command assigns dumps across runs by window, matching model and closest event timestamp.
  */
 export interface DumpAssignmentRun { runId: string; file: string; mtimeSec: number }
-export interface DumpAssignment { owners: Map<string, string>; unmatched: { file: string; ms: number }[]; events: Map<string, TraceEvent[]> }
+export interface DumpAssignment { owners: Map<string, string>; unmatched: { file: string; ms: number }[] }
 
 /** Assign each dump once, parsing only traces whose session start and mtime contain it. */
 export function assignDumps(runs: DumpAssignmentRun[], src: TraceSource, dumps: DumpRef[], a: Pick<HarnessAdapter, "dumpModel" | "traceStart"> = getAdapter()): DumpAssignment {
 	const owners = new Map<string, string>();
 	const unmatched: DumpRef[] = [];
-	const cached = new Map<string, ReturnType<TraceSource["events"]>>();
+	const cached = new Map<string, Pick<TraceEvent, "ts" | "model">[]>();
 	for (const dump of dumps) {
 		const model = a.dumpModel(dump.file);
 		const eligible: { ts: number; runId: string }[] = [];
@@ -124,7 +124,7 @@ export function assignDumps(runs: DumpAssignmentRun[], src: TraceSource, dumps: 
 			if (start !== null && dump.ms < start * 1000) continue;
 			let events = cached.get(run.runId);
 			if (!events) {
-				events = src.events(run.runId);
+				events = src.events(run.runId).map((e) => ({ ts: e.ts, model: e.model }));
 				cached.set(run.runId, events);
 			}
 			let firstTs: number | undefined;
@@ -141,11 +141,11 @@ export function assignDumps(runs: DumpAssignmentRun[], src: TraceSource, dumps: 
 		if (best.length === 1) owners.set(dump.file, best[0]!.runId);
 		else unmatched.push(dump);
 	}
-	return { owners, unmatched, events: cached };
+	return { owners, unmatched };
 }
 
-export function bloatReport(src: TraceSource, runId: string, rules: BloatRules, groupRegex: string, dumps: DumpRef[], mtimeSec: number, a: Pick<HarnessAdapter, "dumpParts" | "dumpPromptTokens"> = getAdapter(), parsedEvents?: TraceEvent[]): RunBloatReport {
-	const events = parsedEvents ?? src.events(runId);
+export function bloatReport(src: TraceSource, runId: string, rules: BloatRules, groupRegex: string, dumps: DumpRef[], mtimeSec: number, a: Pick<HarnessAdapter, "dumpParts" | "dumpPromptTokens"> = getAdapter()): RunBloatReport {
+	const events = src.events(runId);
 	const sizes = callSizes(events, rules.aggregate_apis);
 	const findings = bloatFindings(events, rules);
 	const aggregated = events.some((event) => event.api !== undefined && rules.aggregate_apis?.includes(event.api));
@@ -295,7 +295,7 @@ export async function runTraces(args: string[], opts: { home?: string } = {}): P
 	const relatedOf = (id: string): RelatedRun[] =>
 		sub === "claims" ? a.subagentTraces(root, id).map(({ name, events }) => ({ name, events })) : [];
 	const dumps = sub === "bloat" ? a.dumps(cfg.paths.home) : [];
-	const assignment = sub === "bloat" ? assignDumps(runs, src, dumps) : { owners: new Map<string, string>(), unmatched: [] as { file: string; ms: number }[], events: new Map<string, TraceEvent[]>() };
+	const assignment = sub === "bloat" ? assignDumps(runs, src, dumps) : { owners: new Map<string, string>(), unmatched: [] as { file: string; ms: number }[] };
 	const dumpOwners = assignment.owners;
 	const unmatchedDumps = assignment.unmatched;
 	const mtimeOf = (id: string): number => runs.find((r) => r.runId === id)?.mtimeSec ?? 0;
@@ -305,7 +305,7 @@ export async function runTraces(args: string[], opts: { home?: string } = {}): P
 		if (sub === "claims") return claimsReport(src, id, relatedOf(id));
 		if (sub === "actions") return actionsReport(src, id, rules as ActionsRules);
 		if (sub === "efficiency") return efficiencyReport(src, id, rules as EfficiencyRules);
-		return bloatReport(src, id, rules as BloatRules, cfg.traces.bloat.tool_group, assignedDumps(id), mtimeOf(id), a, assignment.events.get(id));
+		return bloatReport(src, id, rules as BloatRules, cfg.traces.bloat.tool_group, assignedDumps(id), mtimeOf(id), a);
 	};
 	if (windowSec !== undefined) {
 		const cutoff = nowSec() - windowSec;
