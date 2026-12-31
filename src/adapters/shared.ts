@@ -273,7 +273,8 @@ export function collectTraceRuns(files: string[], idForFile: (file: string) => s
 }
 
 /**
- * Creates a `TraceSource` backed by `traceRuns(root)` and a per-file trace parser.
+ * Creates a `TraceSource` backed by `traceRuns(root)` and a per-file trace parser. The root is
+ * listed once, on the first `events()` call: a caller that must see newer files builds a new source.
  *
  * Args:
  *     root (string): Sessions root directory
@@ -288,10 +289,12 @@ export function createTraceSource(
 	traceRunsFn: (root: string) => TraceRun[],
 	parseFileFn: (file: string, runId: string) => ReturnType<TraceSource["events"]>,
 ): TraceSource {
+	let files: Map<string, string> | undefined;
 	return {
 		events(runId: string) {
-			const match = traceRunsFn(root).find((r) => r.runId === runId);
-			return match ? parseFileFn(match.file, runId) : [];
+			files ??= new Map(traceRunsFn(root).map((r) => [r.runId, r.file]));
+			const file = files.get(runId);
+			return file === undefined ? [] : parseFileFn(file, runId);
 		},
 	};
 }

@@ -358,18 +358,19 @@ test("labels update CLI reads runs, evidence, and briefs in a single pass", () =
 	appendWatermark(cfg.paths.score_state, old);
 
 	let readCalls = 0;
-	const origRead = fs.readFileSync;
+	const origOpen = fs.openSync;
 	const briefSpy = spyOn(tracesMod, "spawnBriefsIn");
-	const readSpy = spyOn(fs, "readFileSync").mockImplementation(((...args: Parameters<typeof fs.readFileSync>) => {
+	const readSpy = spyOn(fs, "openSync").mockImplementation(((...args: Parameters<typeof fs.openSync>) => {
 		if (String(args[0]) === fSub) readCalls++;
-		return origRead(...args);
-	}) as typeof fs.readFileSync);
+		return origOpen(...args);
+	}) as typeof fs.openSync);
 	try {
 		expect(runLabels(["update", "--repo", "r"], { home })).toBe(0);
 	} finally {
 		readSpy.mockRestore();
 		briefSpy.mockRestore();
 	}
-	expect(readCalls).toBe(1);
+	// One marker scan (fileHasJsonToken) plus one read of the lines.
+	expect(readCalls).toBe(2);
 	expect(briefSpy.mock.calls.length).toBeLessThanOrEqual(1);
 });

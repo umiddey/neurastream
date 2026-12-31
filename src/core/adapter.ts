@@ -59,8 +59,9 @@ export interface MainSession {
 }
 
 export interface RunSource {
-	/** `opts.subOnly` skips harness-main transcripts: only sub-run models are needed (planner scoring). */
-	listRuns(since: number, opts?: { subOnly?: boolean }): Run[];
+	/** `opts.subOnly` skips harness-main transcripts: only sub-run models are needed (planner scoring).
+	 *  `opts.text` cuts each message text as it is read: all retained texts together do not fit in memory. */
+	listRuns(since: number, opts?: { subOnly?: boolean; text?: (role: string, text: string) => string }): Run[];
 	/** Evidence-only runs last written before `since` (sub-kind candidates only): the attempt
 	 *  fields a builder matches on (id/kind/launchStart/plan/phase/startedAt/lastWriteAt) with no
 	 *  message, token or cost builds, so pre-window history keeps reused-name episode ids and

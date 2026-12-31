@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.90
+
+### Fixed
+
+- `neurastream metrics report` now finishes on a large session folder (18 GB of history in about 3 minutes, under 2 GB of memory). It reads one session at a time instead of holding all of them in memory, and lists the folder once; the numbers stay the same.
+
 ## 0.3.89
 
 ### Fixed

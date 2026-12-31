@@ -254,14 +254,25 @@ function stemTime(stem: string): number | null {
 	return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5])).getTime() / 1000;
 }
 
-/** Stems named in a text, in order of first mention. */
-function namedStems(text: string, stems: string[]): string[] {
-	const hits: [string, number][] = [];
+/** Finds the stems a text names, in order of first mention. Dated stems are looked up at each date stamp: one pass per text, not one per stem. */
+export function stemFinder(stems: Iterable<string>): (text: string) => string[] {
+	const dated = new Map<string, string[]>();
+	const undated: string[] = [];
 	for (const s of stems) {
-		const at = text.indexOf(s);
-		if (at >= 0) hits.push([s, at]);
+		const stamp = /^\d{8}_\d{4}_/.exec(s)?.[0];
+		if (stamp === undefined) undated.push(s);
+		else dated.set(stamp, [...(dated.get(stamp) ?? []), s]);
 	}
-	return hits.toSorted((a, b) => a[1] - b[1]).map(([s]) => s);
+	return text => {
+		const hits = new Map<string, number>();
+		for (const m of text.matchAll(/(?=(\d{8}_\d{4}_))/g))
+			for (const s of dated.get(m[1]!) ?? []) if (!hits.has(s) && text.startsWith(s, m.index)) hits.set(s, m.index);
+		for (const s of undated) {
+			const at = text.indexOf(s);
+			if (at >= 0) hits.set(s, at);
+		}
+		return [...hits].toSorted((a, b) => a[1] - b[1]).map(([s]) => s);
+	};
 }
 
 /**
@@ -279,7 +290,7 @@ export function prepareCosts(runs: Run[], keys: string[], events: EpisodeScoreEv
 	}));
 	const keyOf = new Map<string, string>();
 	for (const k of keys) keyOf.set(k.slice(k.lastIndexOf("/") + 1), k);
-	const stems = [...keyOf.keys()];
+	const stemsIn = stemFinder(keyOf.keys());
 	const main: PreparedCosts["main"] = [];
 	const subs: PreparedCosts["subs"] = [];
 	for (const run of listed) {
@@ -290,7 +301,7 @@ export function prepareCosts(runs: Run[], keys: string[], events: EpisodeScoreEv
 		const first = run.messages.find(m => m.role === "user");
 		const episode = matchRunEvidence(episodes, { agent: run.id, launchStart: run.launchStart, plan: run.plan, phase: run.phase });
 		const explicit = episode?.plan ? `${episode.repo}/${path.basename(episode.plan, ".md")}` : undefined;
-		const named = !explicit && first ? namedStems(first.text, stems)[0] : undefined;
+		const named = !explicit && first ? stemsIn(first.text)[0] : undefined;
 		const key = explicit ? (keys.includes(explicit) ? explicit : undefined) : named ? keyOf.get(named) : undefined;
 		subs.push({ run, enteredAt: first?.ts ?? run.startedAt ?? run.lastWriteAt, key: key ?? null, direct: key !== undefined && explicit !== undefined });
 	}
@@ -338,8 +349,9 @@ export function attributeWindow(prep: PreparedCosts, from: number, to: number): 
 			else estimated += s.run.cost;
 		}
 	}
+	const stemsIn = stemFinder(prep.keyOf.keys());
 	for (const h of hours.values()) {
-		const named = namedStems(h.text, [...prep.keyOf.keys()]);
+		const named = stemsIn(h.text);
 		if (!named.length) overhead += h.cost;
 		else
 			for (const s of named) {
@@ -703,10 +715,10 @@ export interface ActivityAttempt {
 	run: Run;
 	enteredAt: number | null;
 	key: string | null;
-	trace: readonly TraceEvent[];
+	/** The run's trace holds events; the events themselves are never kept. */
+	traced: boolean;
 	calls: ActivityCall[];
 	units: ActivityUnit[];
-	messages: Map<string, ActivityShare[]>;
 	reasons: string[];
 }
 export interface PreparedActivity {
@@ -748,9 +760,10 @@ export function toolActivity(cfg: Config, event: TraceEvent, role?: string): Act
 	return "unknown";
 }
 
-/** Prepare charge units and original full-trace waste ordinals once, using exact message identities. */
-export function prepareActivity(cfg: Config, ledger: PreparedLedger, traces: ReadonlyMap<Run, readonly TraceEvent[]>, inputs: TimelineInputs = {}, unlinkedUsage: readonly TraceEvent[] = []): PreparedActivity {
+/** Prepare charge units and original full-trace waste ordinals once, using exact message identities. `traces` is asked once per run, so a caller can read each run's events on demand. */
+export function prepareActivity(cfg: Config, ledger: PreparedLedger, traces: { get(run: Run): readonly TraceEvent[] | undefined }, inputs: TimelineInputs = {}, unlinkedUsage: readonly TraceEvent[] = []): PreparedActivity {
 	const attempts: ActivityAttempt[] = [];
+	const nominal: PreparedActivity["nominal"] = [];
 	const subs = new Map(ledger.costs.subs.map(s => [s.run, s]));
 	for (const run of ledger.costs.runs) {
 		const trace = traces.get(run) ?? [];
@@ -820,17 +833,15 @@ export function prepareActivity(cfg: Config, ledger: PreparedLedger, traces: Rea
 				}
 			}
 		}
-		attempts.push({ run, enteredAt: subs.get(run)?.enteredAt ?? null, key: subs.get(run)?.key ?? null, trace, calls, units, messages, reasons: [...new Set(reasons)] });
-	}
-	const nominal: PreparedActivity["nominal"] = [];
-	for (const attempt of attempts) {
-		for (const e of attempt.trace) {
+		// After the units: ambiguous keys have left `messages` by now, so their usage stays unknown.
+		for (const e of trace) {
 			if (e.kind !== "usage" || !e.usage) continue;
 			nominal.push({
 				ts: e.ts, cost: e.model ? nominalCost(e.model, e.usage, cfg.traces.provider.prices) : null,
-				shares: e.messageKey ? attempt.messages.get(e.messageKey) ?? UNKNOWN_ACTIVITY : UNKNOWN_ACTIVITY,
+				shares: e.messageKey ? messages.get(e.messageKey) ?? UNKNOWN_ACTIVITY : UNKNOWN_ACTIVITY,
 			});
 		}
+		attempts.push({ run, enteredAt: subs.get(run)?.enteredAt ?? null, key: subs.get(run)?.key ?? null, traced: trace.length > 0, calls, units, reasons: [...new Set(reasons)] });
 	}
 	for (const e of unlinkedUsage) if (e.kind === "usage" && e.usage) nominal.push({
 		ts: e.ts, cost: e.model ? nominalCost(e.model, e.usage, cfg.traces.provider.prices) : null, shares: UNKNOWN_ACTIVITY,
@@ -913,20 +924,19 @@ export function activityWindow(prep: PreparedActivity, from: number, to: number)
 	}
 	const cancelled = new Set(prep.ledger.plans.filter(p => p.cancelled).map(p => `${p.repo}/${p.stem}`));
 	const hourKeys = new Map<number, Set<string>>();
+	const stemsIn = stemFinder(prep.ledger.costs.keyOf.keys());
 	for (const message of prep.ledger.costs.main) {
 		if (!inside(message.ts)) continue;
 		const hour = Math.floor(message.ts! / HOUR);
 		const keys = hourKeys.get(hour) ?? new Set<string>();
-		for (const [stem, key] of prep.ledger.costs.keyOf) {
-			if (message.text.includes(stem)) keys.add(stemCopies.get(stem) === 1 ? key : "");
-		}
+		for (const stem of stemsIn(message.text)) keys.add(stemCopies.get(stem) === 1 ? prep.ledger.costs.keyOf.get(stem)! : "");
 		hourKeys.set(hour, keys);
 	}
 	for (const attempt of prep.attempts) {
 		const active = attempt.run.kind === "sub" ? inside(attempt.enteredAt) : attempt.run.messages.some(m => inside(m.ts));
 		if (active) {
 			result.coverage.attempts++;
-			if (attempt.trace.length) result.coverage.traceCoveredAttempts++;
+			if (attempt.traced) result.coverage.traceCoveredAttempts++;
 			for (const reason of attempt.reasons) result.coverage.reasons[reason] = (result.coverage.reasons[reason] ?? 0) + 1;
 		}
 		for (const call of attempt.calls) {
@@ -988,7 +998,7 @@ export interface ActivityComparison {
 	prev: ActivityWindow;
 }
 
-/** Adapter-neutral build boundary: one read per trace id; ambiguous attempts keep nominal usage but no guessed activity join. */
+/** Adapter-neutral build boundary: one read per trace id, holding one run's events at a time; ambiguous attempts keep nominal usage but no guessed activity join. */
 export function collectActivity(cfg: Config, ledger: PreparedLedger, source: TraceSource, inputs: TimelineInputs = {}, traceIds: readonly string[] = []): PreparedActivity {
 	const byId = new Map<string, Run[]>();
 	for (const run of ledger.costs.runs) {
@@ -996,14 +1006,12 @@ export function collectActivity(cfg: Config, ledger: PreparedLedger, source: Tra
 		group.push(run);
 		byId.set(run.id, group);
 	}
-	const traces = new Map<Run, readonly TraceEvent[]>();
 	const unlinked: TraceEvent[] = [];
 	for (const id of new Set([...byId.keys(), ...traceIds])) {
-		const events = source.events(id);
-		const runs = byId.get(id);
-		if (runs?.length === 1) traces.set(runs[0]!, events);
-		else for (const e of events) if (e.kind === "usage") unlinked.push(e);
+		if (byId.get(id)?.length === 1) continue;
+		for (const e of source.events(id)) if (e.kind === "usage") unlinked.push(e);
 	}
+	const traces = { get: (run: Run) => byId.get(run.id)!.length === 1 ? source.events(run.id) : undefined };
 	return prepareActivity(cfg, ledger, traces, inputs, unlinked);
 }
 

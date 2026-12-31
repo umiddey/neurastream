@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Run, RunSource, TraceEvent } from "../src/core/adapter.ts";
 import { loadConfig } from "../src/core/config.ts";
+import { ompRunSource, SPAWN_NAME_ENTRY } from "../src/adapters/omp/sessions.ts";
 import {
 	appendMetric,
 	inWindow,
@@ -635,6 +636,129 @@ test("metrics report scans the window's runs for the bloat line: a rejected call
 	expect(reportCmd(cfg, source, ["--days", String(DAYS)], NOW)).toBe(0);
 	const written = Bun.file(join(cfg.paths.notes, "metrics.md"));
 	expect(await written.text()).toContain("Prompt bloat over 1 runs: 1 flagged, largest first call 1172629 tokens (MAIN 10-00-00)");
+});
+
+// Session lines of the recorded report below, in the shape the harness writes them.
+const lineUsage = (input: number, total: number | null) => ({ input, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: input + 5, ...(total === null ? {} : { cost: { total } }) });
+const banner = (ts: number) => ({ type: "session", timestamp: iso(ts), id: "x" });
+const userLine = (ts: number, text: string) => ({ type: "message", id: "u", timestamp: iso(ts), message: { role: "user", content: [{ type: "text", text }] } });
+const reply = (id: string, ts: number, tools: string[], cost: number | null, model = "model-a", text = "") => ({ type: "message", id, timestamp: iso(ts), message: {
+	role: "assistant", model, provider: "p", responseId: id, stopReason: tools.length ? "toolUse" : "stop", usage: lineUsage(1000, cost),
+	content: [...(text ? [{ type: "text", text }] : []), ...tools.map((name, i) => ({ type: "toolCall", id: `${id}-${i}`, name, arguments: { path: "x" } }))],
+} });
+const billed = (ts: number | null, input: number, model: string, messageId?: string) =>
+	({ type: "model_usage", ...(ts === null ? {} : { timestamp: iso(ts) }), ...(messageId ? { messageId } : {}), model, provider: "p", usage: lineUsage(input, 9) });
+
+// The snapshot was recorded from the code that held every run's events at once (831f6cc). A
+// different number is a bug in the reader, never a reason to update the text.
+test("metrics report over Main, helper, unknown, same-id and undated runs prints the recorded text", () => {
+	const home = join(TMP, "home-recorded"), cfg = spendCfg(home);
+	cfg.paths.work_roots = [];
+	const sessions = join(home, ".omp/agent/sessions"), dumps = join(home, ".omp/logs/http-400-requests");
+	mkdirSync(dumps, { recursive: true });
+	const at = NOW - 10_000, prior = NOW - 8 * DAY;
+	const session = (path: string, mtime: number, lines: object[]) => {
+		const file = join(sessions, "proj", `${path}.jsonl`);
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(file, lines.map(l => JSON.stringify(l)).join("\n") + "\n");
+		utimesSync(file, mtime, mtime);
+	};
+	session("2001-09-08T10-00-00-000Z_main", NOW - 100, [
+		banner(at), userLine(at, "no, that is wrong"),
+		reply("a1", at + 10, ["read", "edit"], 3), billed(at + 11, 100_000, "model-a", "a1"),
+		reply("a2", at + 20, ["read"], 2), billed(at + 21, 200_000, "model-a", "a2"),
+		billed(at + 30, 1000, "no-price"), billed(null, 1000, "model-a"),
+		reply("a3", at + 40, [], null, "big-model", "Shall I go on?"),
+	]);
+	session("2001-08-31T12-00-00-000Z_old", prior, [banner(prior), userLine(prior, "go"), reply("o1", prior + 1, ["edit"], 1.5), billed(prior + 2, 300_000, "model-b", "o1")]);
+	session("parent/helper", NOW - 200, [
+		banner(at), userLine(at + 50, "work"), reply("h1", at + 51, ["read"], 0.5), reply("h2", at + 52, ["read"], 0.5),
+		billed(at + 53, 400_000, "model-b", "h1"), billed(null, 1000, "model-b"), reply("h3", at + 54, [], 0.25, "model-b", "done"),
+	]);
+	// Its ledger row carries the spawn name, its trace the dated id: one row without a trace, one trace without a row.
+	session("2001-09-08T11-00-00-000Z_named", NOW - 300, [
+		banner(at), { type: "custom", customType: SPAWN_NAME_ENTRY, data: { id: "named" } }, userLine(at + 60, "work"),
+		reply("n1", at + 61, ["edit"], 0.75), billed(at + 62, 500_000, "model-a", "n1"), reply("n2", at + 63, [], 0.25, "model-a", "done"),
+	]);
+	session("parent/stranger", NOW - 400, [banner(at), userLine(at + 70, "work"), reply("s1", at + 71, ["read"], 4), billed(at + 72, 600_000, "model-a", "s1"), billed(null, 1000, "model-a")]);
+	for (const [dir, start] of [["parent", 80], ["parent2", 90]] as const) session(`${dir}/twin`, NOW - 500 + start, [
+		banner(at + start), userLine(at + start, "work"), reply("t1", at + start + 1, ["edit"], 1), billed(at + start + 2, start * 10_000, "model-a", "t1"), reply("t2", at + start + 3, [], 0.5, "model-a", "done"),
+	]);
+	writeFileSync(join(dumps, `${(at + 100) * 1000}-synthrecorded01.json`), readFileSync(join(import.meta.dir, "fixtures/traces/bloat-dump-rejected.json")));
+	const runs = ompRunSource(sessions, cfg).listRuns(0).filter(r => r.id !== "stranger");
+	expect(runs.map(r => r.id).toSorted()).toEqual(["MAIN 10-00-00", "MAIN 12-00-00", "helper", "named", "twin", "twin"]);
+	// The ledger holds a2 twice, so its key is ambiguous and its usage must stay "unknown".
+	const main = runs.find(r => r.id === "MAIN 10-00-00")!;
+	main.messages.push({ ...main.messages.find(m => m.messageKey?.endsWith("#id:a2"))! });
+	const source: RunSource = {
+		listRuns: (since, opts) => runs.filter(r => r.lastWriteAt >= since)
+			.map(r => ({ ...r, messages: r.messages.map(m => ({ ...m, text: opts?.text ? opts.text(m.role, m.text) : m.text })) })),
+		mainSession: () => null,
+	};
+	const log = spyOn(console, "log").mockImplementation(() => {});
+	try {
+		expect(reportCmd(cfg, source, ["--days", String(DAYS)], NOW)).toBe(0);
+		expect(log.mock.calls[0]![0]).toMatchInlineSnapshot(`
+		  "Self-metrics: last 7 days [2001-09-02 to 2001-09-09) vs previous 7 days.
+
+		  | metric | this window | previous | change |
+		  |---|---|---|---|
+		  | M1 cost per merge | n/a (0 merged) | n/a (0 merged) | n/a |
+		  | M2 idle calls | 14 | 0 | n/a |
+		  | M3 mean CI tries | n/a | n/a | n/a |
+		  | M4 owner corrections | 1 | 0 | n/a |
+		  | M4 Main questions | 1 | 0 | n/a |
+		  | M4 owner messages | 1 | 1 | +0.0% |
+		  | M5 guard blocks | 0 | 0 | n/a |
+		  | M9 adjusted merges per $ | 0.000 | 0.000 | n/a |
+
+		  M1 worker $50.25, main $41.00, accepts 0
+		  M2 top idle runs: helper 5, named 3, twin 3
+		  M3 CI runs 0; MRs at 3+ tries: none
+		  M4 owner messages 1, corrections 1, Main questions 1
+		  M5 guard blocks 0, false alarms 0; top reasons: none
+		  M6 incidents 0 opened, 0 planned, 0 dismissed, 0 fixed; median open→fixed n/a
+		  M9 adjusted merges per $ 0.000
+		  Nominal usage: USD 5.400180 (traces.provider.prices; priced 6, missing prices 1, undated 3)
+		  Configured fixed expense: EUR 20.00 account shared period [999395210, 1000000010) partial period; no proration (quota.accounts)
+		  Recorded charges only; invoice coverage unknown. Configured fees are not proof of payment.
+
+		  Activity / orchestration overhead (current → prior)
+		  Recorded: Main message dates; sub-entry basis (whole retained attempt, not event-time billing). Nominal: usage event dates; traces.provider.prices, not invoices.
+		  | activity | calls (share) current → prior | recorded valuation (share) current → prior | nominal valuation (share) current → prior |
+		  |---|---|---|---|
+		  | routine-compliance | 0 (0.0%) → 0 (0.0%) | 0.000000 (0.0%) → 0.000000 (0.0%) | 0.000000 (0.0%) → 0.000000 (0.0%) |
+		  | verification | 0 (0.0%) → 0 (0.0%) | 0.000000 (0.0%) → 0.000000 (0.0%) | 0.000000 (0.0%) → 0.000000 (0.0%) |
+		  | implementation | 1 (20.0%) → 1 (100.0%) | 1.500000 (1.8%) → 1.500000 (14.3%) | 0.100015 (1.9%) → 0.600030 (100.0%) |
+		  | investigation | 4 (80.0%) → 0 (0.0%) | 2.500000 (3.0%) → 0.000000 (0.0%) | 0.900045 (16.7%) → 0.000000 (0.0%) |
+		  | steering | 0 (0.0%) → 0 (0.0%) | 0.000000 (0.0%) → 0.000000 (0.0%) | 0.000000 (0.0%) → 0.000000 (0.0%) |
+		  | unknown | 0 (0.0%) → 0 (0.0%) | 80.250000 (95.3%) → 9.000000 (85.7%) | 4.400120 (81.5%) → 0.000000 (0.0%) |
+		  current [999395200, 1000000000): calls 5; recorded 84.250000; nominal USD 5.400180.
+		  current coverage: history start 999308800; retained attempts 6, in-window 5, trace-covered 2; assistant charge units 7, priced 6, missing 1; nominal priced 6, missing 1, undated 3; undated Main valuation 9.000000, calls 0, charge units 0.
+		  current activity confidence (units / valuation): recorded 2 / 1.000000, estimated 1 / 3.000000, unknown 11 / 80.250000; unknown activity valuation 80.250000.
+		  current ownership: direct 0.000000, estimated 0.000000, unattributed 84.250000; overhead subset 34.000000.
+		  current non-additive overlays: product 0.000000, maintenance 0.000000, unknown repository 84.250000; recorded cancellation 0.000000, abandonment unknown 84.250000; linked recovery 0.000000, recovery unknown 84.250000; waste 0 calls / 0.000000 estimated valuation.
+		  current coverage reasons: missing or ambiguous message identity: 1, unjoined residual valuation: 4, missing trace: 3.
+		  prior [998790400, 999395200): calls 1; recorded 10.500000; nominal USD 0.600030.
+		  prior coverage: history start 999308800; retained attempts 6, in-window 1, trace-covered 1; assistant charge units 1, priced 1, missing 0; nominal priced 1, missing 0, undated 3; undated Main valuation 9.000000, calls 0, charge units 0.
+		  prior activity confidence (units / valuation): recorded 1 / 1.500000, estimated 0 / 0.000000, unknown 1 / 9.000000; unknown activity valuation 9.000000.
+		  prior ownership: direct 0.000000, estimated 0.000000, unattributed 10.500000; overhead subset 10.500000.
+		  prior non-additive overlays: product 0.000000, maintenance 0.000000, unknown repository 10.500000; recorded cancellation 0.000000, abandonment unknown 10.500000; linked recovery 0.000000, recovery unknown 10.500000; waste 0 calls / 0.000000 estimated valuation.
+		  prior coverage reasons: none.
+		  Mixed-message valuation uses equal tool shares (estimated, not measured per-tool billing). Missing valuation is not free usage. Overlays overlap; failed checks and guard blocks are not automatically waste. Invoice currencies and fixed fees remain separate context. Coverage differs; association is not causal savings.
+
+		  Silent failures: 0 watch incidents; suspected false blocks: 0
+		  Flaky jobs: 0 same-commit red→green re-runs
+		  Dismiss rate by kind (opened, planned, fixed, dismissed):
+
+		  Approved rules, before vs after:
+		  (none approved yet)
+
+		  Provider honesty over 5 runs: 6 unoffered-tool, 5 cost-mismatch
+
+		  Prompt bloat over 5 runs: 1 flagged, largest first call 1172629 tokens (MAIN 10-00-00)"
+		`);
+	} finally { log.mockRestore(); }
 });
 
 test("metrics report writes notes/metrics.md and exits 0; a bad --days exits 2", () => {

@@ -10,7 +10,7 @@ import { dirname, join } from "node:path";
 import { ompTraceRuns, ompTraceSource, parseTraceFile } from "../src/adapters/omp/traces.ts";
 import { ompRunSource } from "../src/adapters/omp/sessions.ts";
 import { loadConfig } from "../src/core/config.ts";
-import { collectTraceRuns } from "../src/adapters/shared.ts";
+import { collectTraceRuns, createTraceSource } from "../src/adapters/shared.ts";
 
 const REPO = dirname(dirname(import.meta.path));
 const FIX = join(REPO, "tests", "fixtures", "traces");
@@ -104,6 +104,24 @@ test("subagent run one level deeper: found by stem, isError flag carried", () =>
 
 test("unknown run id: empty list, no throw", () => {
 	expect(src.events("nope-never")).toEqual([]);
+});
+
+test("many ids cost one listing, unknown ids none, and a new source finds a file added later", () => {
+	const files = ["a", "b", "c"];
+	let listings = 0;
+	const source = () => createTraceSource("root", () => {
+		listings++;
+		return files.map(id => ({ runId: id, file: `${id}.jsonl`, mtimeSec: 1 }));
+	}, (file, runId) => [{ kind: "assistantText", ts: 1, runId, text: file }]);
+	const first = source();
+	expect(listings).toBe(0);
+	expect(["a", "b", "c", "a"].map(id => first.events(id)[0]!.text)).toEqual(["a.jsonl", "b.jsonl", "c.jsonl", "a.jsonl"]);
+	expect(listings).toBe(1);
+	expect([first.events("nope"), first.events("nope"), first.events("other")]).toEqual([[], [], []]);
+	expect(listings).toBe(1);
+	files.push("later");
+	expect(source().events("later")[0]!.text).toBe("later.jsonl");
+	expect(listings).toBe(2);
 });
 
 test("single-run lookup keeps newest files across depths, first on ties, without sorting", () => {
