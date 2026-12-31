@@ -293,18 +293,60 @@ function frontmatterModel(agent: string, dir: string): string | null {
 	return m?.[1] ?? null;
 }
 
-function spawnedAgent(parentFile: string, stem: string): string | null {
-	let text: string;
+/** The collector paces itself by the machine's memory: reading all history leaves gigabytes of dead lines unless it is told to run. */
+const COLLECT_EVERY = 256 * 1024 * 1024;
+let readSinceCollect = 0;
+
+/** A file's lines in order, empty ones included; null when it cannot be opened. Each line is valid only until the next one is taken. */
+export function fileLines(file: string): Generator<Buffer> | null {
+	let fd: number;
 	try {
-		text = readFileSync(parentFile, "utf8");
+		fd = openSync(file, "r");
 	} catch {
 		return null;
 	}
-	for (const line of text.split("\n")) {
-		if (!line.includes(stem)) continue;
+	return linesOf(fd);
+}
+
+function* linesOf(fd: number): Generator<Buffer> {
+	try {
+		const buffer = Buffer.allocUnsafe(65536);
+		let pieces: Buffer[] = [];
+		for (;;) {
+			const count = readSync(fd, buffer, 0, buffer.length, null);
+			if (count === 0) break;
+			readSinceCollect += count;
+			if (readSinceCollect >= COLLECT_EVERY) {
+				readSinceCollect = 0;
+				Bun.gc(true);
+			}
+			let chunk = buffer.subarray(0, count);
+			for (let nl = chunk.indexOf(0x0a); nl >= 0; nl = chunk.indexOf(0x0a)) {
+				let line = chunk.subarray(0, nl);
+				if (pieces.length > 0) {
+					// Let go of the pieces before the caller works on the line: a second copy of a large line adds up.
+					line = Buffer.concat([...pieces, line]);
+					pieces = [];
+				}
+				yield line;
+				chunk = chunk.subarray(nl + 1);
+			}
+			if (chunk.length > 0) pieces.push(Buffer.from(chunk));
+		}
+		if (pieces.length > 0) yield Buffer.concat(pieces);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/** The agent each task call in a parent session started, by task name; the first call of a name wins. */
+function spawnedAgents(parentFile: string): Map<string, string> {
+	const out = new Map<string, string>();
+	for (const raw of fileLines(parentFile) ?? []) {
+		if (!raw.includes('"task"')) continue;
 		let d: Record<string, unknown> | null;
 		try {
-			d = asObj(JSON.parse(line) as unknown);
+			d = asObj(JSON.parse(raw.toString("utf8")) as unknown);
 		} catch {
 			continue;
 		}
@@ -318,19 +360,16 @@ function spawnedAgent(parentFile: string, stem: string): string | null {
 			const tasks = args && Array.isArray(args.tasks) ? args.tasks : [];
 			for (const item of tasks) {
 				const task = asObj(item);
-				if (task && task.name === stem && typeof task.agent === "string" && task.agent) return task.agent;
+				if (task && typeof task.name === "string" && typeof task.agent === "string" && task.agent && !out.has(task.name)) out.set(task.name, task.agent);
 			}
 		}
 	}
-	return null;
+	return out;
 }
-function build(file: string, cfg: Config, mtime: number, agentsDir: string): Run | null {
-	let text: string;
-	try {
-		text = readFileSync(file, "utf8");
-	} catch {
-		return null;
-	}
+/** `spawned` holds the parents read so far in this listing: many subs share one large parent. */
+function build(file: string, cfg: Config, mtime: number, agentsDir: string, spawned: Map<string, Map<string, string>>, cut = (_role: string, text: string) => text): Run | null {
+	const lines = fileLines(file);
+	if (!lines) return null;
 	const stem = basename(file).slice(0, -6);
 	// A herdr-spawned helper's dated file carries the spawn-name marker (plan 20261205_1947);
 	// seeing it flips both below so the file builds as a named sub.
@@ -362,7 +401,8 @@ function build(file: string, cfg: Config, mtime: number, agentsDir: string): Run
 	const ambiguousMessages = new Set<string>();
 	let ordinal = 0;
 
-	for (const line of text.split("\n")) {
+	for (const raw of lines) {
+		const line = raw.toString("utf8");
 		ordinal++;
 		if (!line.trim()) continue;
 		let d: Record<string, unknown>;
@@ -454,20 +494,22 @@ function build(file: string, cfg: Config, mtime: number, agentsDir: string): Run
 				messageKey,
 				role: typeof m.role === "string" ? m.role : "",
 				cost: lineCost,
-				text: pyDumpsPrefix(m.content ?? "", 20000),
+				text: cut(typeof m.role === "string" ? m.role : "", pyDumpsPrefix(m.content ?? "", 20000)),
 				ts,
 			});
 		} else if (m.role === "user" && !messages.length) {
 			// A sub keeps only its first user message: results (src/core/results.ts) price the run
 			// by the plan path that message names.
-			messages.push({ messageKey, role: "user", cost: lineCost, text: pyDumpsPrefix(m.content ?? "", 20000), ts });
+			messages.push({ messageKey, role: "user", cost: lineCost, text: cut("user", pyDumpsPrefix(m.content ?? "", 20000)), ts });
 		}
 	}
 
 	for (const message of messages) if (message.messageKey && ambiguousMessages.has(message.messageKey)) delete message.messageKey;
 
 	if (!sawProviderModel && model === "unknown" && !isMain && parentSession) {
-		const fromFile = frontmatterModel(spawnedAgent(parentSession, stem) ?? "", agentsDir);
+		let agents = spawned.get(parentSession);
+		if (!agents) spawned.set(parentSession, agents = spawnedAgents(parentSession));
+		const fromFile = frontmatterModel(agents.get(stem) ?? "", agentsDir);
 		if (fromFile) {
 			model = fromFile;
 			scoreModel = fromFile;
@@ -577,9 +619,10 @@ function readMain(file: string): MainSession {
 
 export function ompRunSource(root: string, cfg: Config): RunSource {
 	return {
-		listRuns(since: number, opts?: { subOnly?: boolean }): Run[] {
+		listRuns(since: number, opts?: { subOnly?: boolean; text?: (role: string, text: string) => string }): Run[] {
 			const files = [...jsonlAt(root, 1), ...jsonlAt(root, 2)];
 			const runs: Run[] = [];
+			const spawned = new Map<string, Map<string, string>>();
 			for (const file of files) {
 				let mtime: number;
 				try {
@@ -596,7 +639,7 @@ export function ompRunSource(root: string, cfg: Config): RunSource {
 						continue;
 					}
 				}
-				const run = build(file, cfg, mtime, agentsDirOf(root, cfg));
+				const run = build(file, cfg, mtime, agentsDirOf(root, cfg), spawned, opts?.text);
 				if (run) runs.push(run);
 			}
 			return runs;
@@ -607,6 +650,7 @@ export function ompRunSource(root: string, cfg: Config): RunSource {
 		listRunEvidence(since: number, opts?: { subOnly?: boolean }): Run[] {
 			const files = [...jsonlAt(root, 1), ...jsonlAt(root, 2)];
 			const runs: Run[] = [];
+			const spawned = new Map<string, Map<string, string>>();
 			for (const file of files) {
 				let mtime: number;
 				try {
@@ -618,7 +662,7 @@ export function ompRunSource(root: string, cfg: Config): RunSource {
 				const dated = /^\d{4}/.test(basename(file).slice(0, -6));
 				if (dated && !opts?.subOnly) continue;
 				try {
-					const run = evidenceOf(file, mtime, dated) ?? (dated ? null : build(file, cfg, mtime, agentsDirOf(root, cfg)));
+					const run = evidenceOf(file, mtime, dated) ?? (dated ? null : build(file, cfg, mtime, agentsDirOf(root, cfg), spawned));
 					if (run) runs.push(run);
 				} catch {
 					continue;

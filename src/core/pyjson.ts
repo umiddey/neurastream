@@ -12,31 +12,9 @@ export class PyFloat {
 	constructor(public value: number) {}
 }
 
-function pyEscape(ch: string): string {
-	const c = ch.codePointAt(0)!;
-	if (ch === '"') return '\\"';
-	if (ch === "\\") return "\\\\";
-	if (ch === "\b") return "\\b";
-	if (ch === "\f") return "\\f";
-	if (ch === "\n") return "\\n";
-	if (ch === "\r") return "\\r";
-	if (ch === "\t") return "\\t";
-	if (c < 0x20 || c > 0x7e) {
-		if (c > 0xffff) {
-			const u = c - 0x10000;
-			const hi = 0xd800 + (u >> 10);
-			const lo = 0xdc00 + (u & 0x3ff);
-			return `\\u${hi.toString(16).padStart(4, "0")}\\u${lo.toString(16).padStart(4, "0")}`;
-		}
-		return `\\u${c.toString(16).padStart(4, "0")}`;
-	}
-	return ch;
-}
-
+/** Python's ensure_ascii form. Whole-string calls: a string grown letter by letter keeps a node per letter. */
 function pyString(s: string): string {
-	let out = '"';
-	for (const ch of s) out += pyEscape(ch);
-	return `${out}"`;
+	return JSON.stringify(s).replace(/[\x7f-\uffff]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 
 function pyNumber(n: number, asFloat: boolean): string {
@@ -73,12 +51,8 @@ export function pyDumpsPrefix(value: unknown, limit: number): string {
 		out += text.length <= limit - out.length ? text : text.slice(0, limit - out.length);
 	}
 	function string(text: string): void {
-		append('"');
-		for (const ch of text) {
-			if (out.length >= limit) return;
-			append(pyEscape(ch));
-		}
-		append('"');
+		// Escaping never shortens, so the letters past the room left cannot reach the output.
+		append(pyString(text.length < limit ? text : text.slice(0, limit)));
 	}
 	function visit(v: unknown): void {
 		if (out.length >= limit) return;

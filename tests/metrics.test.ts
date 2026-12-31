@@ -690,7 +690,11 @@ test("metrics report over Main, helper, unknown, same-id and undated runs prints
 	// The ledger holds a2 twice, so its key is ambiguous and its usage must stay "unknown".
 	const main = runs.find(r => r.id === "MAIN 10-00-00")!;
 	main.messages.push({ ...main.messages.find(m => m.messageKey?.endsWith("#id:a2"))! });
-	const source: RunSource = { listRuns: since => runs.filter(r => r.lastWriteAt >= since), mainSession: () => null };
+	const source: RunSource = {
+		listRuns: (since, opts) => runs.filter(r => r.lastWriteAt >= since)
+			.map(r => ({ ...r, messages: r.messages.map(m => ({ ...m, text: opts?.text ? opts.text(m.role, m.text) : m.text })) })),
+		mainSession: () => null,
+	};
 	const log = spyOn(console, "log").mockImplementation(() => {});
 	try {
 		expect(reportCmd(cfg, source, ["--days", String(DAYS)], NOW)).toBe(0);

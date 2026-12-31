@@ -11,7 +11,7 @@ import type { Config } from "../../core/config.ts";
 import type { DumpRef, RelatedTrace, Run, TraceEvent, TraceRun, TraceSource, TraceUsage } from "../../core/adapter.ts";
 import type { DumpParts, DumpTokens } from "../../core/trace-bloat.ts";
 import type { SpawnBrief } from "../../core/trace-briefs.ts";
-import { bufferHasJsonToken, fileHasJsonToken, jsonlAt, makeJsonTokenMatcher, parseTs, runIdOf, defaultRunSource } from "./sessions.ts";
+import { bufferHasJsonToken, fileHasJsonToken, fileLines, jsonlAt, makeJsonTokenMatcher, parseTs, runIdOf, defaultRunSource } from "./sessions.ts";
 import { asObj } from "../../core/pyjson.ts";
 import { collectTraceRuns, createTraceSource } from "../shared.ts";
 import { readEvents } from "../../core/agent-score.ts";
@@ -50,17 +50,12 @@ function textOf(content: unknown): string {
 
 /** Every trace event in one session file, in file order. */
 export function parseTraceFile(file: string, runId: string): TraceEvent[] {
-	let text: string;
-	try {
-		text = readFileSync(file, "utf8");
-	} catch {
-		return [];
-	}
 	const out: TraceEvent[] = [];
 	const seenMessages = new Set<string>();
 	const ambiguousMessages = new Set<string>();
 	let ordinal = 0;
-	for (const line of text.split("\n")) {
+	for (const raw of fileLines(file) ?? []) {
+		const line = raw.toString("utf8");
 		ordinal++;
 		if (!line.trim()) continue;
 		let parsed: unknown;
@@ -353,44 +348,7 @@ export function spawnBriefsIn(file: string, _runId: string): SpawnBrief[] {
 			if (callId) calls.push({ ts, callId, args: asObj(p.arguments) ?? {} });
 		}
 	};
-	let fd: number;
-	try {
-		fd = openSync(file, "r");
-	} catch {
-		return [];
-	}
-	try {
-		const buffer = Buffer.allocUnsafe(65536);
-		const pieces: Buffer[] = [];
-		let carryBytes = 0;
-		for (;;) {
-			const count = readSync(fd, buffer, 0, buffer.length, null);
-			if (count === 0) break;
-			let chunk = buffer.subarray(0, count);
-			while (chunk.length > 0) {
-				const nl = chunk.indexOf(0x0a);
-				if (nl < 0) {
-					pieces.push(Buffer.from(chunk));
-					carryBytes += chunk.length;
-					break;
-				}
-				let raw: Buffer;
-				if (pieces.length === 0) {
-					raw = chunk.subarray(0, nl);
-				} else {
-					if (nl > 0) pieces.push(chunk.subarray(0, nl));
-					raw = Buffer.concat(pieces, carryBytes + nl);
-					pieces.length = 0;
-					carryBytes = 0;
-				}
-				if (raw.length) processLine(raw);
-				chunk = chunk.subarray(nl + 1);
-			}
-		}
-		if (pieces.length > 0) processLine(Buffer.concat(pieces, carryBytes));
-	} finally {
-		closeSync(fd);
-	}
+	for (const raw of fileLines(file) ?? []) if (raw.length) processLine(raw);
 	const out: SpawnBrief[] = [];
 	for (const e of calls) {
 		const res = results.get(e.callId);

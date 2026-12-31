@@ -254,14 +254,25 @@ function stemTime(stem: string): number | null {
 	return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5])).getTime() / 1000;
 }
 
-/** Stems named in a text, in order of first mention. */
-function namedStems(text: string, stems: string[]): string[] {
-	const hits: [string, number][] = [];
+/** Finds the stems a text names, in order of first mention. Dated stems are looked up at each date stamp: one pass per text, not one per stem. */
+export function stemFinder(stems: Iterable<string>): (text: string) => string[] {
+	const dated = new Map<string, string[]>();
+	const undated: string[] = [];
 	for (const s of stems) {
-		const at = text.indexOf(s);
-		if (at >= 0) hits.push([s, at]);
+		const stamp = /^\d{8}_\d{4}_/.exec(s)?.[0];
+		if (stamp === undefined) undated.push(s);
+		else dated.set(stamp, [...(dated.get(stamp) ?? []), s]);
 	}
-	return hits.toSorted((a, b) => a[1] - b[1]).map(([s]) => s);
+	return text => {
+		const hits = new Map<string, number>();
+		for (const m of text.matchAll(/(?=(\d{8}_\d{4}_))/g))
+			for (const s of dated.get(m[1]!) ?? []) if (!hits.has(s) && text.startsWith(s, m.index)) hits.set(s, m.index);
+		for (const s of undated) {
+			const at = text.indexOf(s);
+			if (at >= 0) hits.set(s, at);
+		}
+		return [...hits].toSorted((a, b) => a[1] - b[1]).map(([s]) => s);
+	};
 }
 
 /**
@@ -279,7 +290,7 @@ export function prepareCosts(runs: Run[], keys: string[], events: EpisodeScoreEv
 	}));
 	const keyOf = new Map<string, string>();
 	for (const k of keys) keyOf.set(k.slice(k.lastIndexOf("/") + 1), k);
-	const stems = [...keyOf.keys()];
+	const stemsIn = stemFinder(keyOf.keys());
 	const main: PreparedCosts["main"] = [];
 	const subs: PreparedCosts["subs"] = [];
 	for (const run of listed) {
@@ -290,7 +301,7 @@ export function prepareCosts(runs: Run[], keys: string[], events: EpisodeScoreEv
 		const first = run.messages.find(m => m.role === "user");
 		const episode = matchRunEvidence(episodes, { agent: run.id, launchStart: run.launchStart, plan: run.plan, phase: run.phase });
 		const explicit = episode?.plan ? `${episode.repo}/${path.basename(episode.plan, ".md")}` : undefined;
-		const named = !explicit && first ? namedStems(first.text, stems)[0] : undefined;
+		const named = !explicit && first ? stemsIn(first.text)[0] : undefined;
 		const key = explicit ? (keys.includes(explicit) ? explicit : undefined) : named ? keyOf.get(named) : undefined;
 		subs.push({ run, enteredAt: first?.ts ?? run.startedAt ?? run.lastWriteAt, key: key ?? null, direct: key !== undefined && explicit !== undefined });
 	}
@@ -338,8 +349,9 @@ export function attributeWindow(prep: PreparedCosts, from: number, to: number): 
 			else estimated += s.run.cost;
 		}
 	}
+	const stemsIn = stemFinder(prep.keyOf.keys());
 	for (const h of hours.values()) {
-		const named = namedStems(h.text, [...prep.keyOf.keys()]);
+		const named = stemsIn(h.text);
 		if (!named.length) overhead += h.cost;
 		else
 			for (const s of named) {
@@ -912,13 +924,12 @@ export function activityWindow(prep: PreparedActivity, from: number, to: number)
 	}
 	const cancelled = new Set(prep.ledger.plans.filter(p => p.cancelled).map(p => `${p.repo}/${p.stem}`));
 	const hourKeys = new Map<number, Set<string>>();
+	const stemsIn = stemFinder(prep.ledger.costs.keyOf.keys());
 	for (const message of prep.ledger.costs.main) {
 		if (!inside(message.ts)) continue;
 		const hour = Math.floor(message.ts! / HOUR);
 		const keys = hourKeys.get(hour) ?? new Set<string>();
-		for (const [stem, key] of prep.ledger.costs.keyOf) {
-			if (message.text.includes(stem)) keys.add(stemCopies.get(stem) === 1 ? key : "");
-		}
+		for (const stem of stemsIn(message.text)) keys.add(stemCopies.get(stem) === 1 ? prep.ledger.costs.keyOf.get(stem)! : "");
 		hourKeys.set(hour, keys);
 	}
 	for (const attempt of prep.attempts) {

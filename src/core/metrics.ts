@@ -548,7 +548,7 @@ function blocks(raw: string): Block[] {
 }
 
 /** True when a message stops on a question; one that goes on with a tool call is a working note. */
-function endsAsking(raw: string): boolean {
+export function endsAsking(raw: string): boolean {
 	const last = blocks(raw).at(-1);
 	return last?.type === "text" && last.text.trimEnd().endsWith("?");
 }
