@@ -400,6 +400,40 @@ function worktreeBranch(wt: string | null, run: CommandRunner): string | null {
 }
 
 /**
+ * The open MRs of `repos`, from the cache while it is fresh, else asked from the forge and stored.
+ * The cache has one time stamp for all repos, so a refresh of a stale cache drops the repos it did
+ * not ask: an old list must never pass as fresh.
+ */
+export function openMrLists(repos: Iterable<string>, cfg: Config, run: CommandRunner): { openMrs: Map<string, OpenMr[]>; hasOrigin: Set<string> } {
+	const cache = readMrCache(cfg.paths);
+	const now = nowSec();
+	const next: MrCache = now - cache.at < cfg.review.mr_cache_minutes * 60 ? cache : { at: now, repos: {} };
+	const openMrs = new Map<string, OpenMr[]>();
+	const hasOrigin = new Set<string>();
+	let dirty = false;
+	for (const repo of new Set(repos)) {
+		const stored = next.repos[repo];
+		if (stored) {
+			openMrs.set(repo, stored);
+			hasOrigin.add(repo);
+			continue;
+		}
+		const listed = listOpenMrs(repo, run);
+		if (!listed.ok) {
+			log(cfg.paths.guard_log, `pending-work: ${repo}: ${listed.why}; the open-MR check is skipped`);
+			if (listed.why !== "no origin remote") hasOrigin.add(repo); // forge down still enforces the branch check
+			continue;
+		}
+		openMrs.set(repo, listed.mrs);
+		hasOrigin.add(repo);
+		next.repos[repo] = listed.mrs;
+		dirty = true;
+	}
+	if (dirty) writeMrCache(next, cfg);
+	return { openMrs, hasOrigin };
+}
+
+/**
  * P3 (plan 20261028_1600): done-but-not-merged work must be named by the brief before a spawn
  * runs on its plan. (a) open MRs of the plan's repo that the plan mentions (mr-sweep's lister and
  * `mentioned`; the list is cached `review.mr_cache_minutes`); (b) the plan's `Branch:` line or its
@@ -410,29 +444,7 @@ function worktreeBranch(wt: string | null, run: CommandRunner): string | null {
 export function pendingWorkProblem(named: string[], brief: string, cfg: Config, run: CommandRunner = defaultRunner): string | null {
 	const plans = q.activePlans(cfg.paths).filter(p => named.includes(p.file));
 	if (!plans.length) return null;
-	const cache = readMrCache(cfg.paths);
-	const fresh = nowSec() - cache.at < cfg.review.mr_cache_minutes * 60;
-	const openMrs = new Map<string, OpenMr[]>();
-	const hasOrigin = new Set<string>();
-	let cacheDirty = false;
-	for (const repo of new Set(plans.map(p => p.repo))) {
-		if (fresh && cache.repos[repo]) {
-			openMrs.set(repo, cache.repos[repo]);
-			hasOrigin.add(repo);
-			continue;
-		}
-		const listed = listOpenMrs(repo, run);
-		if (!listed.ok) {
-			log(cfg.paths.guard_log, `pending-work: ${repo}: ${listed.why}; the open-MR check is skipped`);
-			if (listed.why !== "no origin remote") hasOrigin.add(repo); // forge down still enforces (b)
-			continue;
-		}
-		openMrs.set(repo, listed.mrs);
-		hasOrigin.add(repo);
-		cache.repos[repo] = listed.mrs;
-		cacheDirty = true;
-	}
-	if (cacheDirty) writeMrCache({ at: nowSec(), repos: cache.repos }, cfg);
+	const { openMrs, hasOrigin } = openMrLists(plans.map(p => p.repo), cfg, run);
 	const unlanded = hasOrigin.size ? new Set(unlandedRows(run(["wip-check"], {}).stdout).map(r => r.branch)) : null;
 	for (const p of plans) {
 		// (a) only MRs the plan itself mentions are pending work here: the sweep already flags

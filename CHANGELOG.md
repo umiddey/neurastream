@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.91
+
+### Fixed
+
+- A plan whose merge request is already open no longer blocks helpers on lower plans because of an old list. The list of open merge requests had one time stamp for all projects, so refreshing one project made the old lists of the others look fresh. Now old lists are dropped, and the higher plans' projects are looked up before a helper is refused.
+
 ## 0.3.90
 
 ### Fixed
