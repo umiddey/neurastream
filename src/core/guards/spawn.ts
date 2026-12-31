@@ -20,7 +20,7 @@ import { claimStoreFor, pathId, routeTeam, teamDir, type TeamEntry } from "../te
 import { auditReportProblem, auditRoleReport, plannerPlanProblem, plannerRolePlan, recordPlannerSpawn } from "./planner.ts";
 import { overlapAdvice, type OverlapLaunch } from "./overlap.ts";
 import { reuseMapBriefProblems } from "./plan-edit.ts";
-import { isReviewSpawn, pendingWorkProblem, readMrCache, recordReviewSpawn, reviewPassProblem, reviewRole } from "./review.ts";
+import { isReviewSpawn, openMrLists, pendingWorkProblem, readMrCache, recordReviewSpawn, reviewPassProblem, reviewRole } from "./review.ts";
 import {
 	ALLOW,
 	briefBudget,
@@ -182,8 +182,8 @@ export function readyPlans(plans: Plan[], dependencies: q.QueueDependencies, sta
  * (then it is not idle at all) or a `Priority skip: <path> — owner: "<words>"` line whose quoted
  * words (≥ 4, normalised) appear in one of `messages` (the owner's recorded words of the last
  * 24 h; `now` is the current unix seconds). A higher plan whose branch carries an open MR in the
- * cached forge list (fresh within `review.mr_cache_minutes`; the one list the main-start sweep
- * and pendingWorkProblem maintain — never queried here) is landing, not idle: no proof needed.
+ * cached forge list (fresh within `review.mr_cache_minutes`; never queried here, priorityGate
+ * refreshes it before a refusal) is landing, not idle: no proof needed.
  * A stale cache proves nothing, so the refusal stands (I-20261029-435). In tier full (`cfg`) a
  * `Priority skip: <path> — Main: "<reason>"` line with ≥ 4 words is proof too; without `cfg` the
  * refusal behaviour is the pre-tier one. Any other skip line is refused.
@@ -234,10 +234,18 @@ export function priorityProblem(plans: Plan[], named: string[], staffed: string[
 	return skips.length ? { skips } : null;
 }
 
-/** Load staffing and the owner's recorded words, run the pure priority gate and log its outcome; the refusal comes back with the caller's label, or null. P8 (I-20261031-353): the plans a Main-authored brief reviews drop out first — a plan waiting for its reviewer is not a priority slot, so a call naming only reviewed plans passes with no skip line; implementer plans keep the gate. */
-function priorityGate(named: string[], runningJobs: string[] | undefined, brief: string, cfg: Config, label: string, agent: string, spawner: Spawner): string | null {
+/** Load staffing and the owner's recorded words, run the pure priority gate and log its outcome; the refusal comes back with the caller's label, or null. P8 (I-20261031-353): the plans a Main-authored brief reviews drop out first — a plan waiting for its reviewer is not a priority slot, so a call naming only reviewed plans passes with no skip line; implementer plans keep the gate. Before a refusal stands, the open MRs of the higher plans' repos are looked up, so a plan that is landing is not called idle for want of a list. */
+function priorityGate(named: string[], runningJobs: string[] | undefined, brief: string, cfg: Config, label: string, agent: string, spawner: Spawner, run: CommandRunner): string | null {
 	const implementer = named.filter(f => !isReviewSpawn(f, brief, agent, cfg, spawner));
-	const outcome = priorityProblem(q.activePlans(cfg.paths), implementer, runningJobs === undefined ? undefined : staffedPlans(readStaffing(cfg.paths), runningJobs), brief, readOwnerMessages(cfg.paths), nowSec(), cfg);
+	const plans = q.activePlans(cfg.paths);
+	const staffed = runningJobs === undefined ? undefined : staffedPlans(readStaffing(cfg.paths), runningJobs);
+	const judge = () => priorityProblem(plans, implementer, staffed, brief, readOwnerMessages(cfg.paths), nowSec(), cfg);
+	let outcome = judge();
+	if (outcome?.problem) {
+		const higher = plans.slice(0, plans.findIndex(p => implementer.includes(p.file)));
+		openMrLists(higher.filter(p => p.branch).map(p => p.repo), cfg, run);
+		outcome = judge();
+	}
 	if (outcome?.unknown) log(cfg.paths.guard_log, "PRIORITY unknown jobs");
 	for (const s of outcome?.skips ?? []) log(cfg.paths.guard_log, `PRIORITY skip ${s.plan}: ${s.why}`);
 	return outcome?.problem ? `${label}: ${outcome.problem}` : null;
@@ -744,6 +752,7 @@ export function spawnProblem(
 		String((tasks[0] && (tasks[0].name ?? tasks[0].agent)) ?? "task"),
 		String((tasks[0] && tasks[0].agent) ?? "task"),
 		spawner,
+		runner,
 	);
 	if (gate) problems.push(gate);
 	const inc = incidentSpawnProblem("spawn", JSON.stringify(input), files, cfg);
@@ -895,7 +904,7 @@ function checkSpawnRules(e: SpawnEvent, cfg: Config, runner: CommandRunner = def
 		for (const p of reuseMapBriefProblems(e.brief, plannerFor, cfg, graph)) problems.push(`${e.agent}: ${p}`);
 	const [why, named] = delegatedPlanner || auditFor ? [null, [] as string[]] : planGate(e.brief, e.agent, cfg);
 	if (why) problems.push(why);
-	const gate = priorityGate(named, e.runningJobs, e.brief, cfg, e.agent, e.agent, "main");
+	const gate = priorityGate(named, e.runningJobs, e.brief, cfg, e.agent, e.agent, "main", runner);
 	if (gate) problems.push(gate);
 	const pendingWork = pendingWorkProblem(named, e.brief, cfg, runner);
 	if (pendingWork) problems.push(pendingWork);

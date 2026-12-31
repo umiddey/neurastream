@@ -14,7 +14,9 @@ import type { InjectEvent, SpawnEvent, ToolEvent } from "../src/core/adapter.ts"
 import type { Config } from "../src/core/config.ts";
 import { loadConfig } from "../src/core/config.ts";
 import { checkInject, checkPlanEdit, checkSpawn, checkTool, helperPlan, priorityProblem, readStaffing, readStaffingEntries, recordSpawns, staffedPlans, taskLaunch } from "../src/core/guards.ts";
+import { openMrLists } from "../src/core/guards/review.ts";
 import { ownerSaid } from "../src/core/incidents.ts";
+import type { CommandRunner } from "../src/core/mr-sweep.ts";
 import { activePlans, closeLog, type Plan } from "../src/core/queue/lib.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "nsar-guard-priority-"));
@@ -420,6 +422,31 @@ test("priorityProblem: a stale cache proves no MR, forge unreachable still refus
 	const plans = plansWithHighMr();
 	writeMrCacheFile(NOW - (cfg.review.mr_cache_minutes + 1) * 60);
 	expect(priorityProblem(plans, [MID], [], "", [], NOW, cfg)?.problem).toContain(`higher plan ${HIGH} (rank 1) is idle`);
+});
+
+/** A forge whose one open MR carries `branch`; wip-check has nothing to report. */
+function forgeWith(branch: string): CommandRunner {
+	return args => {
+		const stdout = args[0] === "git" ? "git@gitlab.example:acme/toy.git\n"
+			: args[0] === "glab" ? JSON.stringify([{ iid: 7, state: "opened", source_branch: branch, title: "t" }]) : "";
+		return { code: 0, stdout, stderr: "", missing: false };
+	};
+}
+
+test("a stale MR list is asked again before a landing higher plan is called idle", () => {
+	plansWithHighMr();
+	refresh(MID);
+	writeMrCacheFile(0, []);
+	expect(checkSpawn(spawnEv(`Work ${MID} on P1`, []), cfg, forgeWith("feat/other")).reason).toContain(`higher plan ${HIGH} (rank 1) is idle`);
+	writeMrCacheFile(0, []);
+	expect(checkSpawn(spawnEv(`Work ${MID} on P1`, []), cfg, forgeWith("feat/high")).reason ?? "").not.toContain("is idle");
+});
+
+test("refreshing a stale MR list for one repo does not make another repo's old list fresh", () => {
+	const old = [{ forge: "gitlab", number: 1, token: "!1", branch: "feat/old", title: "old" }];
+	writeFileSync(join(STATE, "mr-cache.json"), JSON.stringify({ at: 0, repos: { "/repo/other": old } }));
+	openMrLists(["/repo/asked"], cfg, forgeWith("feat/new"));
+	expect(openMrLists(["/repo/other"], cfg, forgeWith("feat/new")).openMrs.get("/repo/other")?.map(mr => mr.branch)).toEqual(["feat/new"]);
 });
 
 // --- P8 (plan 20261028_1600, I-20261031-353): a review spawn skips the priority gate ---
